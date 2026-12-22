@@ -7090,13 +7090,13 @@ mod tests {
         // and other plans present. Must recover to Balanced, never abort.
         let schemes = vec![
             (
-                "10e12cd8-df88-4aae-b466-98ebf4f1f9e5".to_string(),
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
                 "AetherMode Maximum".to_string(),
             ),
             (BALANCED_GUID.to_string(), "Balanced".to_string()),
             (
-                "86d865d3-3fd8-460a-9fe3-142bbcff351e".to_string(),
-                "KAWA EXTREME".to_string(),
+                "11111111-2222-3333-4444-555555555555".to_string(),
+                "Custom Plan".to_string(),
             ),
         ];
         assert_eq!(
@@ -7114,7 +7114,7 @@ mod tests {
         // Non-mode active plan: fresh snapshot of it.
         assert_eq!(plan_backup("Balanced", false, &schemes), BackupPlan::Fresh);
         assert_eq!(
-            plan_backup("KAWA EXTREME", false, &schemes),
+            plan_backup("Custom Plan", false, &schemes),
             BackupPlan::Fresh
         );
         // No Balanced: recover to any known non-mode plan.
