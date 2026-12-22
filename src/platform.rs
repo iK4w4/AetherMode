@@ -456,19 +456,11 @@ pub fn already_running() -> bool {
     false
 }
 
-/// True when the platform can blend the window with the desktop behind it.
-/// Checked before the window is created, because the swapchain alpha has to
-/// be requested up front. A false answer means the opaque palette is used.
+/// Round the window corners after creation. Flat design: no backdrop,
+/// the window is opaque. Returns the hwnd (0 when unavailable).
 #[cfg(not(windows))]
-pub fn glass_supported() -> bool {
-    false
-}
-
-/// Apply the window backdrop after creation. Returns (glass active, hwnd).
-/// On a platform without a backdrop the window stays opaque.
-#[cfg(not(windows))]
-pub fn init_window(_requested: bool, _hwnd: isize) -> (bool, isize) {
-    (false, 0)
+pub fn init_window(_hwnd: isize) -> isize {
+    0
 }
 
 /// Match the native title bar to the app theme.
@@ -3529,6 +3521,7 @@ mod win {
                         report
                             .verify
                             .push(format!("{}: AC={} DC={} OK", s.name, ac, dc));
+                        report.manual.push(format!("{}: {}", s.name, s.why));
                     }
                 }
                 None => {
@@ -4059,98 +4052,23 @@ mod win {
         }
     }
 
-    /// True when the window can really blend with the desktop: DWM
-    /// composition is on and the desktop window manager accepts the acrylic
-    /// backdrop attribute. Checked before the window is created so the
-    /// swapchain can ask for an alpha channel. A false answer means the app
-    /// runs with fully opaque surfaces, which is the safe fallback.
-    pub fn glass_supported() -> bool {
-        use windows_sys::Win32::Graphics::Dwm::*;
-        unsafe {
-            let mut enabled: windows_sys::core::BOOL = 0;
-            if DwmIsCompositionEnabled(&mut enabled) != 0 || enabled == 0 {
-                return false;
-            }
-            // The backdrop attribute needs Windows 11 22H2 (build 22621).
-            // Probe it on a throwaway window: if the call is rejected the
-            // attribute is not supported on this build.
-            let class = wide("STATIC");
-            let title = wide("");
-            let probe = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                title.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            if probe.is_null() {
-                return false;
-            }
-            let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
-            let hr = DwmSetWindowAttribute(
-                probe,
-                DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                &backdrop as *const i32 as *const _,
-                std::mem::size_of::<i32>() as u32,
-            );
-            DestroyWindow(probe);
-            hr == 0
-        }
-    }
-
-    /// Apply the glass backdrop to the real window after creation.
-    /// Returns (glass active, hwnd). When the backdrop cannot be applied the
-    /// window keeps its opaque frame and the caller uses the opaque palette.
-    pub fn init_window(requested: bool, hwnd: isize) -> (bool, isize) {
+    /// Round the window corners after creation. Flat design: no backdrop
+    /// material, the window is opaque. Returns the hwnd.
+    pub fn init_window(hwnd: isize) -> isize {
         use windows_sys::Win32::Graphics::Dwm::*;
         if hwnd == 0 {
-            return (false, 0);
+            return 0;
         }
-        let h = hwnd as HWND;
-        // Round the window corners and match the title bar to the theme.
         unsafe {
             let pref: i32 = DWMWCP_ROUND;
             DwmSetWindowAttribute(
-                h,
+                hwnd as HWND,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                 &pref as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
             );
         }
-        if !requested {
-            return (false, hwnd);
-        }
-        unsafe {
-            let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
-            let hr = DwmSetWindowAttribute(
-                h,
-                DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                &backdrop as *const i32 as *const _,
-                std::mem::size_of::<i32>() as u32,
-            );
-            if hr != 0 {
-                return (false, hwnd);
-            }
-            // Extend the frame so the client area covers the whole window
-            // and the backdrop shows through the translucent surfaces.
-            let margins = windows_sys::Win32::UI::Controls::MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
-            if DwmExtendFrameIntoClientArea(h, &margins) != 0 {
-                return (false, hwnd);
-            }
-            (true, hwnd)
-        }
+        hwnd
     }
 
     /// Match the native title bar to the app theme.
@@ -4173,6 +4091,6 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    already_running, apply, current_mode, detect_with_config, drift_check, glass_supported,
-    init_window, read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme,
+    already_running, apply, current_mode, detect_with_config, drift_check, init_window,
+    read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme,
 };

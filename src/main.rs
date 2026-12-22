@@ -16,8 +16,8 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use theme::{
     BtnKind, Palette, ThemeKind, F, G1, G2, G3, G4, G5, G6, H_CHIP, H_CTRL, H_CTRL_SM,
-    H_GAUGE_CARD, H_GRAPH_CARD, H_HEADER, H_HERO, H_STATUS, PAD_CARD, PAD_INSET, R_CARD, R_CTRL,
-    SIDEBAR_W,
+    H_GRAPH_CARD, H_HEADER, H_MODE_CARD, H_STATUS, H_STAT_CARD, PAD_CARD, PAD_INSET, R_CARD,
+    R_CTRL, SIDEBAR_W,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,8 +114,6 @@ struct App {
     target: Mode,
     theme_kind: ThemeKind,
     pal: Palette,
-    /// True when the window really blends with the desktop (alpha backdrop).
-    glass: bool,
     /// Native window handle, for title-bar theming. 0 when unavailable.
     hwnd: isize,
     state: platform::AppState,
@@ -199,10 +197,10 @@ fn text_to_list(text: &str) -> Vec<String> {
 }
 
 impl App {
-    fn new(ctx: egui::Context, already_running: bool, glass: bool, hwnd: isize) -> Self {
+    fn new(ctx: egui::Context, already_running: bool, hwnd: isize) -> Self {
         let state = platform::load_state();
         let theme_kind = ThemeKind::from_label(&state.theme);
-        let pal = theme::palette(theme_kind, glass);
+        let pal = theme::palette(theme_kind);
         theme::apply_visuals(&ctx, &pal);
         let first_run = !state.scan_seen && !already_running;
         let logo = ctx.load_texture(
@@ -242,7 +240,6 @@ impl App {
             target: Mode::Maximum,
             theme_kind,
             pal,
-            glass,
             hwnd,
             state,
             modal: Modal::None,
@@ -306,12 +303,6 @@ impl App {
                 LogLevel::Warn,
             );
         }
-        if !glass {
-            app.push_log(
-                "Window backdrop unavailable: using opaque surfaces.".into(),
-                LogLevel::Info,
-            );
-        }
         for note in notes {
             app.push_log(note, LogLevel::Warn);
         }
@@ -344,7 +335,7 @@ impl App {
         );
         if let Ok(theme) = std::env::var("AETHERMODE_DEMO_THEME") {
             self.theme_kind = ThemeKind::from_label(&theme);
-            self.pal = theme::palette(self.theme_kind, self.glass);
+            self.pal = theme::palette(self.theme_kind);
             theme::apply_visuals(&self.ctx, &self.pal);
         }
         self.first_detect_done = true;
@@ -1194,7 +1185,7 @@ impl App {
 
     fn set_theme(&mut self, kind: ThemeKind) {
         self.theme_kind = kind;
-        self.pal = theme::palette(kind, self.glass);
+        self.pal = theme::palette(kind);
         theme::apply_visuals(&self.ctx, &self.pal);
         self.state.theme = kind.label().into();
         platform::save_state(&self.state);
@@ -1290,7 +1281,7 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
             theme::paint_left_centered(
                 painter,
                 r.left(),
-                r.top() + 54.0,
+                r.top() + 48.0,
                 &tile.value,
                 theme::font_id(F::Sb, vsize),
                 p.text,
@@ -1301,9 +1292,9 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                     egui::Rect::from_min_size(
                         egui::Pos2::new(
                             r.left(),
-                            r.top() + if tile.chips.is_empty() { 72.0 } else { 64.0 },
+                            r.top() + if tile.chips.is_empty() { 68.0 } else { 60.0 },
                         ),
-                        egui::vec2(r.width(), 20.0),
+                        egui::vec2(r.width(), 16.0),
                     ),
                     &tile.detail,
                     theme::font_id(F::Reg, 13.0),
@@ -1343,7 +1334,7 @@ fn mini_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
         }
         let start = row * cols;
         let count = (tiles.len() - start).min(cols);
-        card_row(ui, p, count, 92.0, G2, |ui, i| {
+        card_row(ui, p, count, 100.0, G3, |ui, i| {
             let tile = &tiles[start + i];
             let r = ui.max_rect();
             let painter = ui.painter();
@@ -1379,7 +1370,7 @@ fn mini_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
             theme::paint_left_centered(
                 painter,
                 text_x,
-                r.top() + 30.0,
+                r.top() + 32.0,
                 &tile.value,
                 theme::font_id(F::Sb, vsize),
                 p.text,
@@ -1639,8 +1630,8 @@ impl eframe::App for App {
                 egui::Frame::none()
                     .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin {
-                        left: G5,
-                        right: G5,
+                        left: G6,
+                        right: G6,
                         top: G4,
                         bottom: G4,
                     }),
@@ -1743,53 +1734,57 @@ impl App {
             .frame(
                 egui::Frame::none()
                     .fill(p.sidebar)
-                    .inner_margin(egui::Margin::same(G2)),
+                    .inner_margin(egui::Margin {
+                        left: G4,
+                        right: G4,
+                        top: G5,
+                        bottom: G4,
+                    }),
             )
             .show(ctx, |ui| {
-                let compact = ui.available_height() < 720.0;
-                // Brand lockup: atom badge over one-line wordmark, the
-                // two halves measured and centred as one group.
-                let (brand_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), if compact { 66.0 } else { 84.0 }),
+                // Hairline divider on the sidebar's right edge.
+                let full = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(full.right() + G4 - 0.5, full.top() - G5),
+                        egui::Pos2::new(full.right() + G4 - 0.5, full.bottom() + G4),
+                    ],
+                    Stroke::new(1.0_f32, p.border),
+                );
+                // Brand lockup, left-aligned: icon, name, credit under it.
+                let (brand, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 44.0),
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter();
-                let badge = egui::Rect::from_center_size(
-                    egui::Pos2::new(
-                        brand_rect.center().x,
-                        brand_rect.top() + if compact { 20.0 } else { 24.0 },
-                    ),
-                    egui::vec2(44.0, 44.0),
+                let badge = egui::Rect::from_min_size(
+                    brand.min + egui::vec2(0.0, G1),
+                    egui::vec2(36.0, 36.0),
                 );
-                painter.circle_filled(badge.center(), 26.0, p.glow.gamma_multiply(0.35));
                 painter.image(
                     self.logo.id(),
                     badge,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                let word_font = theme::font_id(F::Sb, 14.0);
-                let aether_w = theme::text_width(ui, "Aether", word_font.clone());
-                let mode_w = theme::text_width(ui, "Mode", word_font.clone());
-                let word_x = brand_rect.center().x - (aether_w + mode_w) * 0.5;
-                let word_y = brand_rect.top() + if compact { 50.0 } else { 64.0 };
+                let text_x = brand.left() + 36.0 + G3;
                 theme::paint_left_centered(
                     painter,
-                    word_x,
-                    word_y,
-                    "Aether",
-                    word_font.clone(),
+                    text_x,
+                    brand.top() + 14.0,
+                    "AetherMode",
+                    theme::font_id(F::Sb, 16.0),
                     p.text,
                 );
                 theme::paint_left_centered(
                     painter,
-                    word_x + aether_w,
-                    word_y,
-                    "Mode",
-                    word_font,
-                    p.accent_text,
+                    text_x,
+                    brand.top() + 34.0,
+                    "by iK4w4",
+                    theme::font_id(F::Reg, 11.5),
+                    p.faint,
                 );
-                ui.add_space(if compact { G1 } else { G3 });
+                ui.add_space(G6);
 
                 for (tab, glyph) in [
                     (Tab::Dashboard, icons::ATOM),
@@ -1809,39 +1804,76 @@ impl App {
                         self.state.tab = tab.id_label().into();
                         platform::save_state(&self.state);
                     }
-                    ui.add_space(if compact { 2.0 } else { G1 });
+                    ui.add_space(G1);
                 }
 
-                // Footer pinned to the bottom: theme switch + label as
-                // one centred group, credit buttons, version. Every row
-                // is an exact rect so all three share one centre line.
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                // Footer pinned to the bottom, left-aligned like the brand:
+                // credit buttons, Dark/Light switch, version.
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     let full_w = ui.available_width();
                     let (vrow, _) =
                         ui.allocate_exact_size(egui::vec2(full_w, 16.0), egui::Sense::hover());
-                    theme::paint_centered(
+                    theme::paint_left_centered(
                         ui.painter(),
-                        vrow.center(),
+                        vrow.left() + G3,
+                        vrow.center().y,
                         &format!("v{APP_VERSION}"),
-                        theme::font_id(F::Reg, 11.0),
-                        p.faint,
-                    );
-                    ui.add_space(G1);
-                    let (brow, _) =
-                        ui.allocate_exact_size(egui::vec2(full_w, 16.0), egui::Sense::hover());
-                    theme::paint_centered(
-                        ui.painter(),
-                        brow.center(),
-                        "by iK4w4",
-                        theme::font_id(F::Reg, 11.0),
+                        theme::font_id(F::Reg, 11.5),
                         p.faint,
                     );
                     ui.add_space(G2);
+                    // Switch row: label left at the nav label x, switch
+                    // right after it. Only the switch itself is clickable
+                    // and focusable, so the ring hugs the exact control.
+                    let (trow, _) = ui.allocate_exact_size(
+                        egui::vec2(full_w, theme::H_SWITCH),
+                        egui::Sense::hover(),
+                    );
+                    let label = if self.theme_kind == ThemeKind::Dark {
+                        "Dark"
+                    } else {
+                        "Light"
+                    };
+                    let label_font = theme::font_id(F::Med, 12.5);
+                    let label_w = theme::text_width(ui, label, label_font.clone());
+                    let label_x = trow.left() + G3;
+                    theme::paint_left_centered(
+                        ui.painter(),
+                        label_x,
+                        trow.center().y,
+                        label,
+                        label_font,
+                        p.dim,
+                    );
+                    let sw_rect = egui::Rect::from_min_size(
+                        egui::Pos2::new(label_x + label_w + G3, trow.top()),
+                        egui::vec2(theme::W_SWITCH, theme::H_SWITCH),
+                    );
+                    let mut dark = self.theme_kind == ThemeKind::Dark;
+                    let mut sw_child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(sw_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let (_, sw) =
+                        sw_child.allocate_exact_size(sw_rect.size(), egui::Sense::click());
+                    let t = ui.ctx().animate_bool(egui::Id::new("theme-switch"), dark);
+                    theme::paint_switch(ui.painter(), sw_rect, &p, t, true, sw.has_focus());
+                    if sw.clicked() {
+                        dark = !dark;
+                        self.set_theme(if dark {
+                            ThemeKind::Dark
+                        } else {
+                            ThemeKind::Light
+                        });
+                    }
+                    if sw.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.add_space(G3);
                     let (crow, _) =
                         ui.allocate_exact_size(egui::vec2(full_w, 32.0), egui::Sense::hover());
                     let btn = 32.0;
-                    let group_w = btn * 2.0 + G2;
-                    let gx = crow.center().x - group_w * 0.5;
                     for (i, (glyph, hover, url)) in [
                         (
                             icons::GITHUB_LOGO,
@@ -1858,7 +1890,7 @@ impl App {
                     .enumerate()
                     {
                         let rect = egui::Rect::from_min_size(
-                            egui::Pos2::new(gx + i as f32 * (btn + G2), crow.top()),
+                            egui::Pos2::new(crow.left() + G2 + i as f32 * (btn + G2), crow.top()),
                             egui::vec2(btn, btn),
                         );
                         let mut child = ui.new_child(
@@ -1873,57 +1905,6 @@ impl App {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         }
                     }
-                    ui.add_space(G3);
-                    // Switch + label group: label left, switch right,
-                    // centred together on the sidebar centre line.
-                    let (trow, _) = ui.allocate_exact_size(
-                        egui::vec2(full_w, theme::H_SWITCH),
-                        egui::Sense::hover(),
-                    );
-                    let label = if self.theme_kind == ThemeKind::Dark {
-                        "Dark"
-                    } else {
-                        "Light"
-                    };
-                    let label_font = theme::font_id(F::Med, 12.0);
-                    let label_w = theme::text_width(ui, label, label_font.clone());
-                    let group_w = label_w + G2 + theme::W_SWITCH;
-                    let gx = trow.center().x - group_w * 0.5;
-                    theme::paint_left_centered(
-                        ui.painter(),
-                        gx,
-                        trow.center().y,
-                        label,
-                        label_font,
-                        p.dim,
-                    );
-                    let sw_rect = egui::Rect::from_min_size(
-                        egui::Pos2::new(gx + label_w + G2, trow.top()),
-                        egui::vec2(theme::W_SWITCH, theme::H_SWITCH),
-                    );
-                    let mut light = self.theme_kind == ThemeKind::Light;
-                    // Child allocation (same pattern as the credit
-                    // buttons): a bare interact in the bottom-up footer
-                    // never received clicks.
-                    let mut sw_child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(trow)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    );
-                    let (_, sw) = sw_child.allocate_exact_size(trow.size(), egui::Sense::click());
-                    let t = ui.ctx().animate_bool(egui::Id::new("theme-switch"), light);
-                    theme::paint_switch(ui.painter(), sw_rect, &p, t, true, sw.has_focus());
-                    if sw.clicked() {
-                        light = !light;
-                        self.set_theme(if light {
-                            ThemeKind::Light
-                        } else {
-                            ThemeKind::Dark
-                        });
-                    }
-                    if sw.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
                 });
             });
     }
@@ -1936,92 +1917,133 @@ impl App {
                 egui::Frame::none()
                     .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin {
-                        left: G5,
-                        right: G5,
+                        left: G6,
+                        // Right edge aligns with the cards: content margin
+                        // plus the reserved scrollbar gutter.
+                        right: G6 + theme::SCROLL_GUTTER,
                         top: G2,
                         bottom: G2,
                     }),
             )
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
-                let painter = ui.painter();
                 theme::paint_left_centered(
-                    painter,
+                    ui.painter(),
                     full.left(),
-                    full.center().y - 4.0,
+                    full.center().y,
                     self.tab.title(),
-                    theme::font_id(F::Sb, 20.0),
+                    theme::font_id(F::Sb, 24.0),
                     p.text,
                 );
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::Pos2::new(full.left(), full.center().y + 12.0),
-                        egui::vec2(36.0, 3.0),
-                    ),
-                    1.5,
-                    p.reactor,
-                );
-                // Chips, laid out right-to-left inside the remaining width.
+                // Flat chips, right-aligned: machine + power, admin,
+                // verified. Laid out right-to-left so the verified chip
+                // keeps the right edge and lesser chips drop first when
+                // the window is narrow. Title keeps 200 px clear.
+                let title_w = theme::text_width(ui, self.tab.title(), theme::font_id(F::Sb, 24.0));
                 let mut right = full.right();
-                let chip = |ui: &mut egui::Ui, glyph: &str, text: &str, right: &mut f32| -> bool {
-                    let font = theme::font_id(F::Med, 12.0);
-                    let tw = theme::text_width(ui, text, font);
-                    let w = tw + 14.0 + G2 + G3 * 2.0;
-                    if *right - w < full.left() + 200.0 {
-                        return false;
+                let mut place = |_ui: &mut egui::Ui, w: f32| -> Option<egui::Rect> {
+                    if right - w < full.left() + title_w + G6 {
+                        return None;
                     }
                     let rect = egui::Rect::from_min_size(
-                        egui::Pos2::new(*right - w, full.center().y - H_CHIP * 0.5),
+                        egui::Pos2::new(right - w, full.center().y - H_CHIP * 0.5),
                         egui::vec2(w, H_CHIP),
                     );
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    );
-                    theme::chip(&mut child, &p, Some(glyph), text);
-                    *right -= w + G2;
-                    true
+                    right -= w + G2;
+                    Some(rect)
                 };
-                if self.demo_seed {
-                    chip(ui, icons::INFO, "Demo", &mut right);
+                let chip_w = |ui: &egui::Ui, glyph: Option<&str>, text: &str| -> f32 {
+                    let font = theme::font_id(F::Med, 12.0);
+                    let tw = theme::text_width(ui, text, font);
+                    let gw = glyph
+                        .map(|g| {
+                            theme::text_width(
+                                ui,
+                                g,
+                                egui::FontId::new(14.0, egui::FontFamily::Name("Phosphor".into())),
+                            ) + G2
+                        })
+                        .unwrap_or(0.0);
+                    tw + gw + G3 * 2.0
+                };
+                // Verified chip, only when a report really exists.
+                if let Some(r) = &self.last_report {
+                    if r.verify_checked > 0 {
+                        let ok_all = r.verify_ok == r.verify_checked;
+                        let text = format!("Verified {}/{}", r.verify_ok, r.verify_checked);
+                        let w = chip_w(ui, None, &text);
+                        if let Some(rect) = place(ui, w) {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            theme::chip_tone(
+                                &mut child,
+                                &p,
+                                None,
+                                &text,
+                                if ok_all { p.success } else { p.warning },
+                            );
+                        }
+                    }
                 }
                 match &self.hw {
                     Some(hw) => {
-                        chip(
-                            ui,
-                            icons::SHIELD_CHECK,
-                            if hw.elevated {
-                                "Admin: Yes"
-                            } else {
-                                "Admin: No"
-                            },
-                            &mut right,
-                        );
-                        let (glyph, text) = match (hw.on_ac, hw.battery_percent) {
-                            (Some(true), Some(b)) => (icons::PLUG_CHARGING, format!("AC {b}%")),
-                            (Some(true), None) => (icons::PLUG, "AC".to_string()),
-                            (Some(false), Some(b)) => {
-                                (icons::BATTERY_HIGH, format!("Battery {b}%"))
-                            }
-                            (Some(false), None) => (icons::BATTERY_HIGH, "Battery".to_string()),
-                            (None, Some(b)) => (icons::BATTERY_HIGH, format!("{b}%")),
-                            (None, None) => (icons::BATTERY_HIGH, "Power unknown".to_string()),
+                        let admin = if hw.elevated {
+                            "Admin: Yes"
+                        } else {
+                            "Admin: No"
                         };
-                        chip(ui, glyph, &text, &mut right);
-                        // Short machine name (brand + product), measured
-                        // whole: it is shown complete or not at all, never
-                        // cut with an ellipsis.
-                        let model = short_machine_name(&hw.manufacturer, &hw.model);
-                        let glyph = match hw.machine_kind() {
-                            ChassisKind::Desktop => icons::DESKTOP_TOWER,
-                            ChassisKind::Handheld => icons::GAME_CONTROLLER,
-                            _ => icons::LAPTOP,
+                        let w = chip_w(ui, None, admin);
+                        if let Some(rect) = place(ui, w) {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            theme::chip(&mut child, &p, None, admin);
+                        }
+                        let power = match (hw.on_ac, hw.battery_percent) {
+                            (Some(true), Some(b)) => format!("AC {b}%"),
+                            (Some(true), None) => "AC".to_string(),
+                            (Some(false), Some(b)) => format!("Battery {b}%"),
+                            (Some(false), None) => "Battery".to_string(),
+                            (None, Some(b)) => format!("{b}%"),
+                            (None, None) => "Power unknown".to_string(),
                         };
-                        chip(ui, glyph, &model, &mut right);
+                        let machine = format!("{} \u{00b7} {}", hw.machine_kind().label(), power);
+                        let w = chip_w(ui, None, &machine);
+                        if let Some(rect) = place(ui, w) {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            theme::chip(&mut child, &p, None, &machine);
+                        }
                     }
                     None => {
-                        chip(ui, icons::LAPTOP, "Scanning...", &mut right);
+                        let w = chip_w(ui, None, "Scanning...");
+                        if let Some(rect) = place(ui, w) {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            theme::chip(&mut child, &p, None, "Scanning...");
+                        }
+                    }
+                }
+                if self.demo_seed {
+                    let w = chip_w(ui, None, "Demo");
+                    if let Some(rect) = place(ui, w) {
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        theme::chip(&mut child, &p, None, "Demo");
                     }
                 }
             });
@@ -2035,14 +2057,24 @@ impl App {
                 egui::Frame::none()
                     .fill(p.sidebar)
                     .inner_margin(egui::Margin {
-                        left: G5,
-                        right: G5,
+                        left: G6,
+                        right: G6 + theme::SCROLL_GUTTER,
                         top: G1,
                         bottom: G1,
                     }),
             )
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(full.left() - G6, full.top() - G1 + 0.5),
+                        egui::Pos2::new(
+                            full.right() + G6 + theme::SCROLL_GUTTER,
+                            full.top() - G1 + 0.5,
+                        ),
+                    ],
+                    Stroke::new(1.0_f32, p.border),
+                );
                 let (dot, text) = if self.busy {
                     (p.accent, self.progress_label.clone())
                 } else if let Some(t) = &self.toast {
@@ -2121,7 +2153,7 @@ impl App {
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 44.0), egui::Sense::hover());
                 let painter = ui.painter();
-                theme::raised_surface(painter, rect, R_CTRL, &p, p.raised, p.border_strong, 4.0);
+                theme::raised_surface(painter, rect, R_CARD, &p, p.card, p.border_strong, 0.0);
                 theme::paint_centered(
                     painter,
                     egui::Pos2::new(rect.left() + G4 + 8.0, rect.center().y),
@@ -2221,12 +2253,7 @@ impl App {
                     .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
                     .rounding(R_CARD)
                     .inner_margin(egui::Margin::same(G5))
-                    .shadow(egui::epaint::Shadow {
-                        offset: egui::vec2(0.0, 12.0),
-                        blur: 32.0,
-                        spread: 0.0,
-                        color: p.shadow,
-                    }),
+                    .shadow(egui::epaint::Shadow::NONE),
             )
             .min_width(440.0)
             .max_width(440.0)
@@ -2993,607 +3020,282 @@ impl App {
             .as_ref()
             .map(|h| h.machine_kind().is_portable())
             .unwrap_or(true);
+        let desktop = hw
+            .as_ref()
+            .map(|h| h.machine_kind() == ChassisKind::Desktop)
+            .unwrap_or(false);
+        let hybrid = hw
+            .as_ref()
+            .map(|h| h.cpu_perf_cores.is_some() && h.cpu_eff_cores.is_some())
+            .unwrap_or(false);
         let width = ui.available_width();
         let side_by_side = width >= 760.0;
 
-        // Derived, honest hero facts.
-        let target_hz = hw
+        // Why-lines, derived from the real SmartSafe table (power_settings)
+        // and this panel: boost/EPP AC-DC, parking, refresh, Energy Saver,
+        // fans. Nothing here claims a value the apply does not write.
+        let max_hz = hw
             .as_ref()
-            .and_then(|h| choose_refresh(self.target, &self.cfg, &h.display_rates_hz));
-        let brightness = match self.target {
-            Mode::Maximum => self.cfg.maximum_brightness,
-            Mode::Efficient => self.cfg.efficient_brightness,
-        };
-        let vendor_label = match &hw {
-            Some(h) => vendor_profile_label(
-                h.brand(),
-                h.machine_kind(),
-                self.target,
-                self.cfg.show_vendor_guidance,
-            ),
-            None => "manual vendor profile".into(),
-        };
-        let (headline, summary) =
-            hero_copy(self.target, portable, target_hz, brightness, &vendor_label);
-        let ring = ring_state(
-            self.busy,
-            self.progress,
-            self.last_report.as_ref().map(|r| r.verify_ok),
-            self.last_report.as_ref().map(|r| r.verify_checked),
-        );
-        // Direct fraction: animate_value_with_time requests repaints at
-        // display rate while easing, which at one sample a second kept
-        // the whole window repainting near-continuously.
-        let ring_fraction = ring.fraction;
-        let mode_word = if self.detecting && hw.is_none() {
-            "SCANNING".to_string()
-        } else {
-            self.current.label().to_uppercase()
-        };
-        let ring_sub = {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(h) = &hw {
-                if h.display_current_hz > 0 {
-                    parts.push(format!("{} Hz", h.display_current_hz));
-                }
-            }
-            // Ring describes the current mode, not the selected target.
-            let current_vendor = match (&hw, self.current) {
-                (Some(h), CurrentMode::Maximum) => vendor_profile_label(
-                    h.brand(),
-                    h.machine_kind(),
-                    Mode::Maximum,
-                    self.cfg.show_vendor_guidance,
-                ),
-                (Some(h), CurrentMode::Efficient) => vendor_profile_label(
-                    h.brand(),
-                    h.machine_kind(),
-                    Mode::Efficient,
-                    self.cfg.show_vendor_guidance,
-                ),
-                _ => vendor_label.clone(),
-            };
-            parts.push(
-                match current_vendor.as_str() {
-                    "no laptop vendor profile" => "Desktop",
-                    "vendor guidance off in Settings" => "Profile off",
-                    _ => "Manual",
-                }
-                .into(),
-            );
-            parts.push("Fan off".into());
-            parts.join(" · ")
-        };
+            .and_then(|h| choose_refresh(Mode::Maximum, &self.cfg, &h.display_rates_hz));
+        let eff_hz = hw
+            .as_ref()
+            .and_then(|h| choose_refresh(Mode::Efficient, &self.cfg, &h.display_rates_hz));
+        let max_lines = mode_card_lines(Mode::Maximum, desktop, hybrid, max_hz);
+        let eff_lines = mode_card_lines(Mode::Efficient, desktop, hybrid, eff_hz);
+        let _ = portable;
 
-        // ---- Hero: reactor ring left, headline + pills + apply right.
-        // Heights are exact and the right column distributes its slack
-        // evenly between blocks, so there is no dead space at any width.
-        let hero_h = if width >= 1020.0 {
-            H_HERO
-        } else if side_by_side {
-            456.0
+        // ---- Two Mode Cards, side by side or stacked when narrow.
+        // Equal width, equal height, same inner grid in both cards:
+        // radio at +20, title and why-lines at +52, lines every 24 px.
+        let gap = G4;
+        let card_w = if side_by_side {
+            (width - gap) / 2.0
         } else {
-            720.0
+            width
         };
-        let (hero_rect, _) =
-            ui.allocate_exact_size(egui::vec2(width, hero_h), egui::Sense::hover());
-        ui.painter().add(theme::card_shape(hero_rect, &p));
-        let inner = hero_rect.shrink(PAD_CARD);
-        let ring_col_w = if side_by_side {
-            (inner.width() * 0.36).clamp(288.0, 368.0)
+        let cards_h = if side_by_side {
+            H_MODE_CARD
         } else {
-            inner.width()
+            H_MODE_CARD * 2.0 + gap
         };
-        let ring_col_h = if side_by_side { inner.height() } else { 320.0 };
-        // Since (top) and Arc (bottom) share the column's left edge; the
-        // ring is centred in the space between them.
-        let label_h = 20.0;
-        let ring_d = ring_col_w
-            .min(ring_col_h - label_h * 2.0 - G2)
-            .min(theme::RING_MAX);
-        let ring_rect = egui::Rect::from_center_size(
-            egui::Pos2::new(
-                inner.left() + ring_col_w * 0.5,
-                inner.top() + ring_col_h * 0.5,
-            ),
-            egui::vec2(ring_d, ring_d),
-        );
-        let ring_resp = ui.interact(
-            ring_rect,
-            ui.id().with("reactor-ring-hover"),
-            egui::Sense::hover(),
-        );
+        let (cards_rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, cards_h), egui::Sense::hover());
+        for (i, (mode, title, lines)) in [
+            (Mode::Maximum, "Maximum", &max_lines),
+            (Mode::Efficient, "Efficient", &eff_lines),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let painter = ui.painter();
-            let ring_color = match self.current {
-                CurrentMode::Efficient => p.success,
-                CurrentMode::Mixed => p.warning,
-                _ => p.reactor,
-            };
-            theme::paint_reactor_ring(
-                painter,
-                ring_rect,
-                &p,
-                ring_fraction,
-                ring_color,
-                ring_resp.hovered(),
-            );
-            let center = ring_rect.center();
-            // Mode word scaled to the measured inner diameter: it always
-            // keeps clear air between the letters and the ring.
-            let inner_r = theme::ring_inner_radius(ring_rect);
-            let inner_d = inner_r * 2.0;
-            // Chord width at a given offset from the ring centre: text
-            // must fit the chord where it actually sits, not the full
-            // inner diameter, or its ends touch the ring stroke.
-            let chord = |dy: f32| 2.0 * (inner_r * inner_r - dy * dy).max(0.0).sqrt() * 0.92;
-            let base_size = 40.0;
-            let word_w = theme::text_width(ui, &mode_word, theme::font_id(F::Sb, base_size));
-            let word_size =
-                (base_size * (chord(28.0) / word_w.max(1.0)).min(1.0)).clamp(24.0, 40.0);
-            theme::paint_centered(
-                painter,
-                egui::Pos2::new(center.x, center.y - 28.0),
-                &mode_word,
-                theme::font_id(F::Sb, word_size),
-                p.text,
-            );
-            painter.rect_filled(
-                egui::Rect::from_center_size(
-                    egui::Pos2::new(center.x, center.y + 2.0),
-                    egui::vec2((inner_d * 0.52).min(120.0), 2.0),
-                ),
-                1.0,
-                ring_color.gamma_multiply(0.7),
-            );
-            theme::paint_centered(
-                painter,
-                egui::Pos2::new(center.x, center.y + 20.0),
-                "P O W E R   M O D E",
-                theme::font_id(F::Med, 11.5),
-                p.dim,
-            );
-            // Sub-line shrinks to fit the chord, never elides.
-            let sub_base = 12.5;
-            let sub_w = theme::text_width(ui, &ring_sub, theme::font_id(F::Reg, sub_base));
-            let sub_size = (sub_base * (chord(42.0) / sub_w.max(1.0)).min(1.0)).max(9.5);
-            theme::paint_centered(
-                painter,
-                egui::Pos2::new(center.x, center.y + 42.0),
-                &ring_sub,
-                theme::font_id(F::Reg, sub_size),
-                p.faint,
-            );
-            // Arc meaning, aligned with Since on the column's left edge.
-            painter.circle_filled(
-                egui::Pos2::new(inner.left() + 4.0, inner.top() + ring_col_h - label_h * 0.5),
-                3.0,
-                ring_color,
-            );
-            theme::paint_left_centered(
-                painter,
-                inner.left() + G3,
-                inner.top() + ring_col_h - label_h * 0.5,
-                &ring.label,
-                theme::font_id(F::Reg, 12.0),
-                p.dim,
-            );
-            if let Some(last) = &self.state.last_mode {
-                if last == self.current.label() && !self.state.last_apply_time.is_empty() {
-                    theme::paint_left_centered(
-                        painter,
-                        inner.left() + G3,
-                        inner.top() + label_h * 0.5,
-                        &format!("Since {}", self.state.last_apply_time),
-                        theme::font_id(F::Reg, 12.0),
-                        p.faint,
-                    );
-                }
-            }
-        }
-
-        // Right hero column.
-        let right_rect = if side_by_side {
-            egui::Rect::from_min_max(
-                egui::Pos2::new(inner.left() + ring_col_w + G4, inner.top()),
-                inner.max,
-            )
-        } else {
-            egui::Rect::from_min_max(
-                egui::Pos2::new(inner.left(), inner.top() + ring_col_h + G3),
-                inner.max,
-            )
-        };
-        let mut right = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(right_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        right.set_clip_rect(ui.clip_rect().intersect(right_rect));
-        right.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
-        {
-            let ui = &mut right;
-            let head_h = theme::wrapped_height(
-                ui,
-                &headline,
-                theme::font_id(F::Sb, 30.0),
-                ui.available_width(),
-            )
-            .max(36.0);
-            let sum_h = theme::wrapped_height(
-                ui,
-                &summary,
-                theme::font_id(F::Reg, 13.5),
-                ui.available_width(),
-            )
-            .max(20.0);
-            let caption_h = if hw.is_some() && !elevated {
-                32.0
-            } else {
-                20.0
-            };
-            let fixed = 16.0 + head_h + sum_h + theme::H_SEG + 52.0 + theme::H_APPLY + caption_h;
-            let gap = ((right_rect.height() - fixed) / 6.0).clamp(G1, G6);
-            // Eyebrow.
-            let (eb, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::hover());
-            ui.painter().rect_filled(
+            let rect = if side_by_side {
                 egui::Rect::from_min_size(
-                    egui::Pos2::new(eb.left(), eb.center().y - 1.0),
-                    egui::vec2(24.0, 2.0),
-                ),
-                1.0,
-                p.reactor,
-            );
-            theme::paint_left_centered(
-                ui.painter(),
-                eb.left() + 32.0,
-                eb.center().y,
-                "R E A C T O R   C O C K P I T",
-                theme::font_id(F::Sb, 11.5),
-                p.accent_text,
-            );
-            ui.add_space(gap);
-            let (hr, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), head_h),
-                egui::Sense::hover(),
-            );
-            theme::paint_wrapped(
-                ui.painter(),
-                hr,
-                &headline,
-                theme::font_id(F::Sb, 30.0),
-                p.text,
-            );
-            ui.add_space(gap);
-            let (sr, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), sum_h),
-                egui::Sense::hover(),
-            );
-            theme::paint_wrapped(
-                ui.painter(),
-                sr,
-                &summary,
-                theme::font_id(F::Reg, 13.5),
-                p.dim,
-            );
-            ui.add_space(gap);
-
-            // Segmented pills + verified badge side by side.
-            let row_w = ui.available_width();
-            let badge_w = if row_w >= 600.0 { 156.0 } else { 0.0 };
-            let pills_w = row_w - badge_w - if badge_w > 0.0 { G4 } else { 0.0 };
-            let (row_rect, _) =
-                ui.allocate_exact_size(egui::vec2(row_w, theme::H_SEG), egui::Sense::hover());
-            let mut pills_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(egui::Rect::from_min_size(
-                        row_rect.min,
-                        egui::vec2(pills_w, theme::H_SEG),
-                    ))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            if let Some(left) = theme::segmented_pills(
-                &mut pills_ui,
-                &p,
-                icons::LIGHTNING,
-                "MAXIMUM",
-                "Peak Performance",
-                icons::LEAF,
-                "EFFICIENT",
-                "Balanced · Quiet",
-                self.target == Mode::Maximum,
-                !self.busy,
-            ) {
-                self.target = if left { Mode::Maximum } else { Mode::Efficient };
-            }
-            if badge_w > 0.0 {
-                let badge = egui::Rect::from_min_size(
-                    egui::Pos2::new(row_rect.right() - badge_w, row_rect.top()),
-                    egui::vec2(badge_w, theme::H_SEG),
-                );
-                let painter = ui.painter();
-                // Divider between pills and badge, centred in the gap.
-                painter.line_segment(
-                    [
-                        egui::Pos2::new(badge.left() - G2, badge.top() + G2),
-                        egui::Pos2::new(badge.left() - G2, badge.bottom() - G2),
-                    ],
-                    Stroke::new(1.0_f32, p.border),
-                );
-                match &self.last_report {
-                    Some(r) if r.verify_checked > 0 => {
-                        let ok_all = r.verify_ok == r.verify_checked;
-                        let color = if ok_all { p.success } else { p.warning };
-                        let cy = badge.center().y - 10.0;
-                        painter.circle_stroke(
-                            egui::Pos2::new(badge.left() + 20.0, cy),
-                            16.0,
-                            Stroke::new(2.5_f32, color),
-                        );
-                        theme::paint_centered(
-                            painter,
-                            egui::Pos2::new(badge.left() + 20.0, cy),
-                            if ok_all { icons::CHECK } else { icons::WARNING },
-                            egui::FontId::new(18.0, egui::FontFamily::Name("Phosphor".into())),
-                            color,
-                        );
-                        theme::paint_left_centered(
-                            painter,
-                            badge.left() + 44.0,
-                            cy - 10.0,
-                            if ok_all { "Verified" } else { "Mismatches" },
-                            theme::font_id(F::Med, 12.0),
-                            p.dim,
-                        );
-                        theme::paint_left_centered(
-                            painter,
-                            badge.left() + 44.0,
-                            cy + 10.0,
-                            &format!("{}/{}", r.verify_ok, r.verify_checked),
-                            theme::font_id(F::Sb, 22.0),
-                            p.accent_text,
-                        );
-                        // Dot row aligned under the text column, spanning
-                        // exactly to the badge's right edge.
-                        let dots = r.verify_checked.min(12);
-                        if dots > 1 {
-                            let count_w = theme::text_width(
-                                ui,
-                                &format!("{}/{}", r.verify_ok, r.verify_checked),
-                                theme::font_id(F::Sb, 22.0),
-                            );
-                            let x0 = badge.left() + 46.0;
-                            let x1 = (x0 + count_w).min(badge.right() - 4.0);
-                            // Any failure leaves at least the last dot
-                            // unfilled: 25/26 must not read as full.
-                            let filled_count = if ok_all {
-                                dots
-                            } else {
-                                (((r.verify_ok as f32 / r.verify_checked as f32) * dots as f32)
-                                    .floor() as usize)
-                                    .min(dots - 1)
-                            };
-                            for i in 0..dots {
-                                let filled = i < filled_count;
-                                painter.circle_filled(
-                                    egui::Pos2::new(
-                                        x0 + (x1 - x0) * (i as f32 / (dots - 1) as f32),
-                                        badge.bottom() - 8.0,
-                                    ),
-                                    2.0,
-                                    if filled { p.reactor } else { p.reactor_dim },
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        let cy = badge.center().y - 10.0;
-                        painter.circle_stroke(
-                            egui::Pos2::new(badge.left() + 20.0, cy),
-                            16.0,
-                            Stroke::new(2.0_f32, p.faint),
-                        );
-                        theme::paint_centered(
-                            painter,
-                            egui::Pos2::new(badge.left() + 20.0, cy),
-                            icons::INFO,
-                            egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
-                            p.faint,
-                        );
-                        theme::paint_wrapped(
-                            painter,
-                            egui::Rect::from_min_size(
-                                egui::Pos2::new(badge.left() + 44.0, badge.top() + G2),
-                                egui::vec2(badge_w - 44.0, theme::H_SEG - G2),
-                            ),
-                            "Not verified yet. Apply a mode.",
-                            theme::font_id(F::Reg, 12.0),
-                            p.dim,
-                        );
-                    }
-                }
-            }
-            ui.add_space(gap);
-
-            // Derived stat row: equal columns, divider on each column
-            // boundary, same inset for every column after the first.
-            let profile_stat = match vendor_label.as_str() {
-                "no laptop vendor profile" => "None".to_string(),
-                "vendor guidance off in Settings" => "Profile off".to_string(),
-                "manual vendor profile" => "Manual".to_string(),
-                other => other.to_string(),
+                    egui::Pos2::new(
+                        cards_rect.left() + i as f32 * (card_w + gap),
+                        cards_rect.top(),
+                    ),
+                    egui::vec2(card_w, H_MODE_CARD),
+                )
+            } else {
+                egui::Rect::from_min_size(
+                    egui::Pos2::new(
+                        cards_rect.left(),
+                        cards_rect.top() + i as f32 * (H_MODE_CARD + gap),
+                    ),
+                    egui::vec2(card_w, H_MODE_CARD),
+                )
             };
-            // Second stat: brightness where a panel backlight exists,
-            // the honest GPU state on a desktop (never a fake value).
-            let gpu_stat = match &hw {
-                Some(h) => {
-                    match gpu_state(h.machine_kind(), &h.gpus, &h.display_gpus, &self.sensors) {
-                        GpuState::Active | GpuState::Integrated => "Active".into(),
-                        GpuState::NotMeasured => "Not measured".into(),
-                        GpuState::None => "Unknown".into(),
-                    }
-                }
-                None => "Scanning".into(),
-            };
-            let fan_label = fan_boost_label();
-            let stats: [(&str, String); 4] = [
-                (
-                    "REFRESH",
-                    target_hz
-                        .map(|h| format!("{h} Hz"))
-                        .unwrap_or_else(|| "Panel".into()),
-                ),
-                if portable {
-                    ("BRIGHTNESS", format!("{brightness}%"))
+            let selected = self.target == mode;
+            let active = matches!(
+                (mode, self.current),
+                (Mode::Maximum, CurrentMode::Maximum) | (Mode::Efficient, CurrentMode::Efficient)
+            );
+            let resp = ui.interact(
+                rect,
+                ui.id().with(("mode-card", i)),
+                if self.busy {
+                    egui::Sense::hover()
                 } else {
-                    ("GPU", gpu_stat)
+                    egui::Sense::click()
                 },
-                ("PROFILE", profile_stat),
-                ("FAN", fan_label),
-            ];
-            let stat_w = ui.available_width() / 4.0;
-            let (stats_rect, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
-            for (i, (label, value)) in stats.iter().enumerate() {
-                let col_x = stats_rect.left() + i as f32 * stat_w;
-                if i > 0 {
-                    ui.painter().line_segment(
-                        [
-                            egui::Pos2::new(col_x, stats_rect.top() + G1),
-                            egui::Pos2::new(col_x, stats_rect.bottom() - G1),
-                        ],
-                        Stroke::new(1.0_f32, p.border),
-                    );
-                }
-                let text_x = col_x + if i > 0 { G3 } else { 0.0 };
-                let text_w = stat_w - if i > 0 { G3 } else { 0.0 } - G2;
+            );
+            if !self.busy
+                && (resp.clicked()
+                    || (resp.has_focus()
+                        && ui.input(|inp| {
+                            inp.key_pressed(egui::Key::Enter) || inp.key_pressed(egui::Key::Space)
+                        })))
+            {
+                self.target = mode;
+            }
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                R_CARD,
+                if !selected && resp.hovered() && !self.busy {
+                    p.hover
+                } else {
+                    p.card
+                },
+            );
+            painter.rect_stroke(
+                rect,
+                R_CARD,
+                Stroke::new(
+                    if selected { 1.5_f32 } else { 1.0_f32 },
+                    if selected { p.accent } else { p.border },
+                ),
+            );
+            theme::focus_ring(painter, rect, R_CARD, resp.has_focus(), &p);
+            // Radio circle, dead-centred on the title line.
+            let title_cy = rect.top() + PAD_CARD + 16.0;
+            let radio_c = egui::Pos2::new(rect.left() + PAD_CARD + 10.0, title_cy);
+            painter.circle_stroke(
+                radio_c,
+                10.0,
+                Stroke::new(2.0_f32, if selected { p.accent } else { p.faint }),
+            );
+            if selected {
+                painter.circle_filled(radio_c, 5.0, p.accent);
+            }
+            let text_x = rect.left() + PAD_CARD + 32.0;
+            theme::paint_left_centered(
+                painter,
+                text_x,
+                title_cy,
+                title,
+                theme::font_id(F::Sb, 24.0),
+                if selected { p.text } else { p.dim },
+            );
+            if active {
+                theme::paint_elided(
+                    painter,
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.center().x, rect.top() + PAD_CARD),
+                        egui::Pos2::new(rect.right() - PAD_CARD, rect.top() + PAD_CARD + 32.0),
+                    ),
+                    "Active",
+                    theme::font_id(F::Med, 12.5),
+                    p.success,
+                    true,
+                );
+            }
+            // Why-lines: dash and text share one x in both cards, rows on
+            // a fixed 24 px pitch, elided inside the card, never over it.
+            for (row, line) in lines.iter().enumerate() {
+                let cy = rect.top() + PAD_CARD + 32.0 + G3 + 12.0 + row as f32 * 24.0;
                 theme::paint_left_centered(
-                    ui.painter(),
+                    painter,
                     text_x,
-                    stats_rect.top() + 10.0,
-                    label,
-                    theme::font_id(F::Sb, 10.5),
+                    cy,
+                    "\u{2014}",
+                    theme::font_id(F::Reg, 13.0),
                     p.faint,
                 );
-                // Value shrinks to its column instead of eliding.
-                let vbase = 17.0;
-                let vw = theme::text_width(ui, value, theme::font_id(F::Sb, vbase));
-                let vsize = (vbase * (text_w / vw.max(1.0)).min(1.0)).max(10.0);
-                theme::paint_left_centered(
-                    ui.painter(),
-                    text_x,
-                    stats_rect.top() + 36.0,
-                    value,
-                    theme::font_id(F::Sb, vsize),
-                    p.text,
+                theme::paint_elided(
+                    painter,
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(text_x + G5, cy - 12.0),
+                        egui::Pos2::new(rect.right() - PAD_CARD, cy + 12.0),
+                    ),
+                    line,
+                    theme::font_id(F::Reg, 13.0),
+                    p.dim,
+                    false,
                 );
             }
-            ui.add_space(gap);
-
-            // Giant APPLY with progress in place.
-            let apply_enabled = !self.busy && !self.detecting && hw.is_some() && elevated;
-            let label = match self.target {
-                Mode::Maximum => "APPLY MAXIMUM",
-                Mode::Efficient => "APPLY EFFICIENT",
-            };
-            let resp = theme::apply_button(
-                ui,
-                &p,
-                label,
-                apply_enabled,
-                if self.busy { Some(self.progress) } else { None },
-                &self.progress_label.clone(),
-            );
-            let resp = if hw.is_some() && !elevated {
-                resp.on_hover_text("Relaunch as administrator first")
-            } else {
-                resp
-            };
-            if resp.clicked() {
-                if self.target == Mode::Maximum && on_battery {
-                    self.modal = Modal::MaxOnBattery;
-                } else {
-                    let mode = self.target;
-                    self.apply(mode);
-                }
-            }
-            ui.add_space(gap);
-            // Caption centred under the button, same centre line.
-            if hw.is_some() && !elevated {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::icon_rt(
-                        icons::SHIELD_WARNING,
-                        false,
-                        15.0,
-                        p.warning,
-                    ));
-                    ui.label(theme::rt(
-                        "Not administrator. Applying is blocked.",
-                        F::Med,
-                        12.5,
-                        p.warning,
-                    ));
-                    if theme::button_icon(
-                        ui,
-                        &p,
-                        BtnKind::Secondary,
-                        Some(icons::ARROW_CLOCKWISE),
-                        "Relaunch as administrator",
-                        0.0,
-                        H_CTRL_SM,
-                        !self.busy,
-                    )
-                    .clicked()
-                    {
-                        match platform::relaunch_elevated() {
-                            Ok(()) => {
-                                self.push_log(
-                                    "Elevated copy launched; closing this window.".into(),
-                                    LogLevel::Ok,
-                                );
-                                self.close_confirmed = true;
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            Err(e) => self.toast(format!("Elevation failed: {e}"), false),
-                        }
-                    }
-                });
-            } else {
-                let (caption, color) = if on_battery && self.target == Mode::Maximum {
-                    (
-                        "On battery: Maximum drains fast. Efficient is recommended.",
-                        p.warning,
-                    )
-                } else if on_battery && self.target == Mode::Efficient {
-                    ("On battery: Efficient is the right mode.", p.success)
-                } else if self.settings_dirty() {
-                    (
-                        "Unsaved settings save first · backup taken · verified after.",
-                        p.faint,
-                    )
-                } else {
-                    (
-                        "Settings save first · backup taken · every value verified after.",
-                        p.faint,
-                    )
-                };
-                let (cr, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), caption_h),
-                    egui::Sense::hover(),
-                );
-                theme::paint_centered(
-                    ui.painter(),
-                    cr.center(),
-                    caption,
-                    theme::font_id(F::Reg, 12.5),
-                    color,
-                );
+            if !self.busy && resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
         ui.add_space(G4);
 
-        // ---- Instrument strip: four arc gauges, real data only.
+        // ---- Full-width Apply, progress in place while busy.
+        let apply_enabled = !self.busy && !self.detecting && hw.is_some() && elevated;
+        let label = match self.target {
+            Mode::Maximum => "Apply Maximum",
+            Mode::Efficient => "Apply Efficient",
+        };
+        let resp = theme::apply_button(
+            ui,
+            &p,
+            label,
+            apply_enabled,
+            if self.busy { Some(self.progress) } else { None },
+            &self.progress_label.clone(),
+        );
+        let resp = if hw.is_some() && !elevated {
+            resp.on_hover_text("Relaunch as administrator first")
+        } else {
+            resp
+        };
+        if resp.clicked() {
+            if self.target == Mode::Maximum && on_battery {
+                self.modal = Modal::MaxOnBattery;
+            } else {
+                let mode = self.target;
+                self.apply(mode);
+            }
+        }
+        ui.add_space(G2);
+        // Caption centred under the button, or the admin relaunch row.
+        if hw.is_some() && !elevated {
+            let (row, _) =
+                ui.allocate_exact_size(egui::vec2(width, H_CTRL_SM), egui::Sense::hover());
+            let warn = "Not administrator. Applying is blocked.";
+            let font = theme::font_id(F::Med, 12.5);
+            let warn_w = theme::text_width(ui, warn, font.clone());
+            let btn_label = "Relaunch as administrator";
+            let btn_w = theme::text_width(ui, btn_label, theme::font_id(F::Med, 13.0))
+                + 16.0
+                + G2
+                + G3 * 2.0;
+            let group_w = warn_w + G3 + btn_w;
+            let gx = row.center().x - group_w * 0.5;
+            theme::paint_left_centered(ui.painter(), gx, row.center().y, warn, font, p.warning);
+            let btn_rect = egui::Rect::from_min_size(
+                egui::Pos2::new(gx + warn_w + G3, row.top()),
+                egui::vec2(btn_w, H_CTRL_SM),
+            );
+            let mut btn_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(btn_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            if theme::button_icon(
+                &mut btn_ui,
+                &p,
+                BtnKind::Secondary,
+                Some(icons::ARROW_CLOCKWISE),
+                btn_label,
+                btn_w,
+                H_CTRL_SM,
+                !self.busy,
+            )
+            .clicked()
+            {
+                match platform::relaunch_elevated() {
+                    Ok(()) => {
+                        self.push_log(
+                            "Elevated copy launched; closing this window.".into(),
+                            LogLevel::Ok,
+                        );
+                        self.close_confirmed = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.toast(format!("Elevation failed: {e}"), false),
+                }
+            }
+        } else {
+            let (caption, color) = if on_battery && self.target == Mode::Maximum {
+                (
+                    "On battery: Maximum drains fast. Efficient is recommended.",
+                    p.warning,
+                )
+            } else if on_battery && self.target == Mode::Efficient {
+                ("On battery: Efficient is the right mode.", p.success)
+            } else if self.settings_dirty() {
+                (
+                    "Unsaved settings save first \u{00b7} backup taken \u{00b7} verified after.",
+                    p.faint,
+                )
+            } else {
+                (
+                    "Settings save first \u{00b7} backup taken \u{00b7} every value verified after.",
+                    p.faint,
+                )
+            };
+            let (cr, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
+            theme::paint_centered(
+                ui.painter(),
+                cr.center(),
+                caption,
+                theme::font_id(F::Reg, 12.5),
+                color,
+            );
+        }
+        ui.add_space(G4);
+
+        // ---- Four flat stat cards, real data only.
         self.gauge_strip(ui, &hw, width);
         ui.add_space(G4);
 
@@ -3692,7 +3394,7 @@ impl App {
                     });
                 });
                 ui.add_space(G3);
-                theme::progress_bar(ui, &p, self.progress, p.reactor);
+                theme::progress_bar(ui, &p, self.progress, p.accent);
                 ui.add_space(G3);
                 for line in self
                     .log
@@ -4130,15 +3832,11 @@ impl App {
         let p = self.pal;
         let s = self.sensors.clone();
         struct Gauge {
-            glyph: &'static str,
             label: String,
             value: String,
             sub: String,
             fraction: Option<f32>,
             color: egui::Color32,
-            /// Dashed-arc designed state (asleep / not measured), not a
-            /// missing value.
-            designed_idle: bool,
         }
         let kind = hw
             .as_ref()
@@ -4154,22 +3852,24 @@ impl App {
             match slot {
                 GaugeKind::CpuLoad => match s.cpu_load_percent {
                     Some(l) => Gauge {
-                        glyph: icons::CPU,
                         label: "CPU LOAD".into(),
                         value: format!("{l:.0}%"),
-                        sub: format!("{cpu_name} · Windows"),
+                        sub: cpu_name.clone(),
                         fraction: Some(gauge_fraction(l, 0.0, 100.0)),
-                        color: p.reactor,
-                        designed_idle: false,
+                        color: if l >= 90.0 {
+                            p.danger
+                        } else if l >= 75.0 {
+                            p.warning
+                        } else {
+                            p.accent
+                        },
                     },
                     None => Gauge {
-                        glyph: icons::CPU,
                         label: "CPU LOAD".into(),
                         value: "Measuring".into(),
-                        sub: format!("{cpu_name} · Windows"),
+                        sub: cpu_name.clone(),
                         fraction: None,
                         color: p.faint,
-                        designed_idle: true,
                     },
                 },
                 GaugeKind::Gpu => {
@@ -4187,50 +3887,40 @@ impl App {
                     match state {
                         GpuState::Active => match s.gpu_load_percent {
                             Some(l) => Gauge {
-                                glyph: icons::GRAPHICS_CARD,
                                 label: "GPU LOAD".into(),
                                 value: format!("{l:.0}%"),
-                                sub: format!("{name} · busiest engine"),
+                                sub: name.clone(),
                                 fraction: Some(gauge_fraction(l, 0.0, 100.0)),
-                                color: p.reactor,
-                                designed_idle: false,
+                                color: p.accent,
                             },
                             None => Gauge {
-                                glyph: icons::GRAPHICS_CARD,
                                 label: "GPU".into(),
                                 value: "Active".into(),
-                                sub: format!("{name} · driving display"),
+                                sub: name.clone(),
                                 fraction: None,
                                 color: p.success,
-                                designed_idle: false,
                             },
                         },
                         GpuState::NotMeasured => Gauge {
-                            glyph: icons::GRAPHICS_CARD,
                             label: "GPU".into(),
                             value: "Not measured".into(),
-                            sub: format!("{name} · may be asleep, not polled"),
+                            sub: format!("{name} · not polled"),
                             fraction: None,
                             color: p.faint,
-                            designed_idle: true,
                         },
                         GpuState::Integrated => Gauge {
-                            glyph: icons::GRAPHICS_CARD,
                             label: "GPU".into(),
                             value: "Active".into(),
-                            sub: format!("{name} · integrated"),
+                            sub: name.clone(),
                             fraction: None,
                             color: p.success,
-                            designed_idle: false,
                         },
                         GpuState::None => Gauge {
-                            glyph: icons::GRAPHICS_CARD,
                             label: "GPU".into(),
                             value: "Unknown".into(),
                             sub: "no GPU detected".into(),
                             fraction: None,
                             color: p.faint,
-                            designed_idle: true,
                         },
                     }
                 }
@@ -4241,7 +3931,6 @@ impl App {
                     let on_ac = s.on_ac.or_else(|| hw.as_ref().and_then(|h| h.on_ac));
                     let health = hw.as_ref().and_then(|h| h.battery_health);
                     Gauge {
-                        glyph: icons::BATTERY_HIGH,
                         label: "BATTERY".into(),
                         value: pct
                             .map(|b| format!("{b}%"))
@@ -4257,8 +3946,11 @@ impl App {
                             _ => "Source unknown".into(),
                         },
                         fraction: pct.map(|b| gauge_fraction(b as f32, 0.0, 100.0)),
-                        color: p.success,
-                        designed_idle: pct.is_none(),
+                        color: match pct {
+                            Some(b) if b <= 20 => p.danger,
+                            Some(b) if b <= 40 => p.warning,
+                            _ => p.success,
+                        },
                     }
                 }
                 GaugeKind::Display => {
@@ -4270,48 +3962,50 @@ impl App {
                         None => (0, 0),
                     };
                     Gauge {
-                        glyph: icons::MONITOR,
                         label: "DISPLAY".into(),
                         value: if hz > 0 {
                             format!("{hz} Hz")
                         } else {
                             "Unknown".into()
                         },
-                        sub: if hz_max > 0 {
-                            format!("Panel max {hz_max} Hz · no battery")
-                        } else {
-                            "No battery (desktop)".into()
+                        sub: match hw {
+                            Some(h) if h.display_width > 0 && h.display_height > 0 => {
+                                format!("{} \u{00d7} {}", h.display_width, h.display_height)
+                            }
+                            _ if hz_max > 0 => format!("Panel max {hz_max} Hz"),
+                            _ => "No battery (desktop)".into(),
                         },
                         fraction: if hz > 0 && hz_max > 0 {
                             Some(gauge_fraction(hz as f32, 0.0, hz_max as f32))
                         } else {
                             None
                         },
-                        color: p.reactor,
-                        designed_idle: hz == 0,
+                        color: p.accent,
                     }
                 }
                 GaugeKind::Ram => match s.ram_used_percent {
                     Some(r) => Gauge {
-                        glyph: icons::MEMORY,
                         label: "RAM".into(),
                         value: format!("{r:.0}%"),
                         sub: match (s.ram_used_gb, s.ram_total_gb) {
-                            (Some(u), Some(t)) => format!("{u:.1} / {t:.0} GB used"),
+                            (Some(u), Some(t)) => format!("{u:.1} / {t:.0} GB"),
                             _ => "Windows memory".into(),
                         },
                         fraction: Some(gauge_fraction(r, 0.0, 100.0)),
-                        color: p.reactor,
-                        designed_idle: false,
+                        color: if r >= 90.0 {
+                            p.danger
+                        } else if r >= 60.0 {
+                            p.warning
+                        } else {
+                            p.accent
+                        },
                     },
                     None => Gauge {
-                        glyph: icons::MEMORY,
                         label: "RAM".into(),
                         value: "Measuring".into(),
                         sub: "Windows memory".into(),
                         fraction: None,
                         color: p.faint,
-                        designed_idle: true,
                     },
                 },
             }
@@ -4321,66 +4015,72 @@ impl App {
         let rows = 4 / cols;
         for row in 0..rows {
             if row > 0 {
-                ui.add_space(G3);
+                ui.add_space(G4);
             }
-            card_row(ui, &p, cols, H_GAUGE_CARD, G3, |ui, i| {
+            // Flat stat cards: caps label, thin bar top-right, big value,
+            // one sub line. Every card shares the same y for label, value
+            // and sub, so the row reads on three straight lines.
+            card_row(ui, &p, cols, H_STAT_CARD, G4, |ui, i| {
                 let g = &gauges[row * cols + i];
                 let r = ui.max_rect();
-                theme::paint_centered(
-                    ui.painter(),
-                    egui::Pos2::new(r.left() + 8.0, r.top() + 8.0),
-                    g.glyph,
-                    egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
-                    p.accent_text,
-                );
+                let painter = ui.painter();
                 theme::paint_left_centered(
-                    ui.painter(),
-                    r.left() + 24.0,
+                    painter,
+                    r.left(),
                     r.top() + 8.0,
                     &g.label,
-                    theme::font_id(F::Sb, 11.5),
+                    theme::font_id(F::Sb, 11.0),
                     p.dim,
                 );
-                // Arc sized to the card: radius from the smaller of the
-                // column width and the space between header and footer,
-                // so every gauge has identical geometry and no dead ring.
-                // The arc block (header, arc, footer) is centred as one
-                // group in the card, so top and bottom air match.
-                let radius = (theme::GAUGE_ARC * 0.5)
-                    .min(r.width() * 0.5 - G2)
-                    .min(r.height() * 0.5 - G2);
-                let center = egui::Pos2::new(r.center().x, r.center().y);
-                // Direct fraction, no easing animation: egui value
-                // animation repaints at display rate, and four gauges
-                // easing after every sample was a main idle-CPU cost.
-                let animated = g.fraction;
-                theme::paint_gauge_arc_state(
-                    ui.painter(),
-                    center,
-                    radius,
-                    &p,
-                    animated,
-                    g.color,
-                    g.designed_idle,
+                // Thin flat bar, right-aligned on the label line. No
+                // measured fraction = a state dot on an empty track,
+                // never a fake fill.
+                let bar_w = (r.width() * 0.42).clamp(40.0, 96.0);
+                let bar = egui::Rect::from_min_size(
+                    egui::Pos2::new(r.right() - bar_w, r.top() + 5.0),
+                    egui::vec2(bar_w, 6.0),
                 );
-                // Value optically centred in the arc opening, sized to
-                // fit the inner chord instead of a length guess.
+                painter.rect_filled(bar, 3.0, p.inset);
+                painter.rect_stroke(bar, 3.0, Stroke::new(1.0_f32, p.border));
+                match g.fraction {
+                    Some(f) if f > 0.0 => {
+                        let fill_w = (bar.width() * f.clamp(0.0, 1.0)).max(6.0).min(bar.width());
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(bar.min, egui::vec2(fill_w, 6.0)),
+                            3.0,
+                            g.color,
+                        );
+                    }
+                    _ => {
+                        painter.circle_filled(
+                            egui::Pos2::new(bar.left() + 3.0, bar.center().y),
+                            3.0,
+                            g.color,
+                        );
+                    }
+                }
+                // Big value shrinks to the card instead of eliding.
                 let vbase = 28.0;
                 let vw = theme::text_width(ui, &g.value, theme::font_id(F::Sb, vbase));
-                let vsize = (vbase * ((radius * 1.55) / vw.max(1.0)).min(1.0)).max(17.0);
-                theme::paint_centered(
-                    ui.painter(),
-                    egui::Pos2::new(center.x, center.y - 4.0),
+                let vsize = (vbase * (r.width() / vw.max(1.0)).min(1.0)).max(16.0);
+                theme::paint_left_centered(
+                    painter,
+                    r.left(),
+                    r.top() + 36.0,
                     &g.value,
                     theme::font_id(F::Sb, vsize),
                     p.text,
                 );
-                theme::paint_centered(
-                    ui.painter(),
-                    egui::Pos2::new(r.center().x, r.bottom() - 10.0),
+                theme::paint_elided(
+                    painter,
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(r.left(), r.bottom() - 16.0),
+                        egui::vec2(r.width(), 16.0),
+                    ),
                     &g.sub,
                     theme::font_id(F::Reg, 12.0),
                     p.dim,
+                    false,
                 );
             });
         }
@@ -4400,9 +4100,9 @@ impl App {
         let use_discharge =
             discharge_fresh && last_t(&self.discharge_samples) >= last_t(&self.cpu_load_samples);
         let (title, unit) = if use_discharge {
-            ("LIVE DISCHARGE", "W")
+            ("Live discharge", "W")
         } else {
-            ("LIVE CPU LOAD", "%")
+            ("Live CPU load", "%")
         };
         // Fixed 60 s window + stable zero-anchored axis + smoothed
         // resample, all computed once per frame from real samples.
@@ -4527,7 +4227,7 @@ impl App {
         };
         let row_h = graph_h.max(table_h);
         let col_w = if side_by_side {
-            (width - G3) / 2.0
+            (width - G4) / 2.0
         } else {
             width
         };
@@ -4536,20 +4236,13 @@ impl App {
             ui.painter().add(theme::card_shape(rect, &p));
             let inner = rect.shrink(PAD_CARD);
             let painter = ui.painter();
-            theme::paint_centered(
-                painter,
-                egui::Pos2::new(inner.left() + 8.0, inner.top() + 8.0),
-                icons::CHART_LINE,
-                egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
-                p.accent_text,
-            );
             theme::paint_left_centered(
                 painter,
-                inner.left() + 22.0,
+                inner.left(),
                 inner.top() + 8.0,
                 title,
-                theme::font_id(F::Sb, 11.5),
-                p.dim,
+                theme::font_id(F::Sb, 14.0),
+                p.text,
             );
             let now_label = match last_value {
                 Some(v) if unit == "%" => format!("Now {v:.1}%"),
@@ -4563,8 +4256,8 @@ impl App {
                     egui::Pos2::new(inner.right(), inner.top() + 16.0),
                 ),
                 &now_label,
-                theme::font_id(F::Med, 11.5),
-                p.faint,
+                theme::font_id(F::Reg, 12.0),
+                p.dim,
                 true,
             );
             let plot = egui::Rect::from_min_max(
@@ -4611,9 +4304,9 @@ impl App {
                         egui::Pos2::new(centre.x - 16.0 + i as f32 * 16.0, centre.y + 4.0),
                         4.0,
                         if i < real_in_window.min(3) {
-                            p.reactor
+                            p.accent
                         } else {
-                            p.reactor_dim
+                            p.border_strong
                         },
                     );
                 }
@@ -4659,39 +4352,32 @@ impl App {
             ui.painter().add(theme::card_shape(rect, &p));
             let inner = rect.shrink(PAD_CARD);
             let painter = ui.painter();
-            theme::paint_centered(
-                painter,
-                egui::Pos2::new(inner.left() + 8.0, inner.top() + 8.0),
-                icons::SHIELD_CHECK,
-                egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
-                p.accent_text,
-            );
             theme::paint_left_centered(
                 painter,
-                inner.left() + 22.0,
+                inner.left(),
                 inner.top() + 8.0,
-                "VERIFIED VALUES",
-                theme::font_id(F::Sb, 11.5),
-                p.dim,
+                "Verified values",
+                theme::font_id(F::Sb, 14.0),
+                p.text,
             );
             // Header badge only when true.
             let badge_text = match &self.last_report {
                 Some(r) if r.verify_checked > 0 && r.verify_ok == r.verify_checked => Some((
-                    format!("{}/{} PASSED", r.verify_ok, r.verify_checked),
+                    format!("{}/{} passed", r.verify_ok, r.verify_checked),
                     p.success,
                 )),
                 Some(r) if r.verify_checked > 0 => Some((
-                    format!("{}/{} PASSED", r.verify_ok, r.verify_checked),
+                    format!("{}/{} passed", r.verify_ok, r.verify_checked),
                     p.warning,
                 )),
-                _ if drift_bad > 0 => Some((format!("{drift_bad} DRIFT"), p.warning)),
+                _ if drift_bad > 0 => Some((format!("{drift_bad} drift"), p.warning)),
                 _ => None,
             };
             if let Some((text, color)) = badge_text {
                 let font = theme::font_id(F::Sb, 11.0);
                 let tw = theme::text_width(ui, &text, font.clone());
                 let badge = egui::Rect::from_min_size(
-                    egui::Pos2::new(inner.right() - tw - G4, inner.top()),
+                    egui::Pos2::new(inner.right() - tw - G4, inner.top() - 2.0),
                     egui::vec2(tw + G4, 20.0),
                 );
                 painter.rect_filled(badge, 10.0, theme::tint(&p, color));
@@ -4877,19 +4563,16 @@ impl App {
         if side_by_side {
             let (row_rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
-            // Graph keeps its own height when the table expands; only
-            // the collapsed pair is equal-height.
+            // Equal height always: both cards end on the same line,
+            // expanded table included (the plot simply gets taller).
             draw_graph(
                 ui,
-                egui::Rect::from_min_size(
-                    row_rect.min,
-                    egui::vec2(col_w, graph_h.max(row_h.min(H_GRAPH_CARD))),
-                ),
+                egui::Rect::from_min_size(row_rect.min, egui::vec2(col_w, row_h)),
             );
             draw_table(
                 ui,
                 egui::Rect::from_min_size(
-                    egui::Pos2::new(row_rect.left() + col_w + G3, row_rect.top()),
+                    egui::Pos2::new(row_rect.left() + col_w + G4, row_rect.top()),
                     egui::vec2(col_w, row_h),
                 ),
                 &mut toggle_clicked,
@@ -6315,15 +5998,15 @@ impl App {
             });
         };
         let max_lines = [
-            "Full CPU boost, no core parking",
+            "Full boost plugged in, bounded on battery",
             "Panel refresh rate, up to its maximum",
-            "Background apps on, startup apps as listed",
+            "Every setting applied for a reason",
             "Fans follow temperature, never max",
         ];
         let eff_lines = [
-            "Boost off, idle cores park",
+            "Saves where it pays, stays responsive",
             "Lower refresh and brightness",
-            "Background apps off, browser savers on",
+            "Browser savers on, useful apps kept",
             "Discrete GPU left to sleep where hybrid",
         ];
         if width >= 980.0 {
@@ -6442,10 +6125,6 @@ fn main() -> eframe::Result<()> {
         width: 64,
         height: 64,
     });
-    // Real transparency: ask for an alpha-capable window and a backdrop
-    // material. If the platform cannot provide it, the app still runs and
-    // falls back to opaque surfaces (see `glass` below).
-    let glass_requested = platform::glass_supported();
     // Debug-only render size override for UI proof screenshots.
     #[cfg(debug_assertions)]
     let inner_size = std::env::var("AETHERMODE_DEMO_SIZE")
@@ -6463,7 +6142,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([940.0, 620.0])
             .with_title(APP_NAME)
             .with_icon(icon)
-            .with_transparent(glass_requested),
+            .with_transparent(false),
         ..Default::default()
     };
     eframe::run_native(
@@ -6471,12 +6150,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
-            let hwnd = window_handle_of(cc);
-            let (glass, hwnd) = platform::init_window(glass_requested, hwnd);
+            let hwnd = platform::init_window(window_handle_of(cc));
             Ok(Box::new(App::new(
                 cc.egui_ctx.clone(),
                 already_running,
-                glass,
                 hwnd,
             )))
         }),

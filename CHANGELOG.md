@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+### Changed
+
+- **Smart and safe modes** — every setting now earns its place: Maximum is full performance plugged in and bounded on battery, Efficient saves where it pays without crippling responsiveness.
+- **AC and DC differ** — boost, parking, timers, brightness and device saving follow the power source instead of one blanket value for both.
+- **Safety bounds** — a closed lid on battery always sleeps, Energy Saver never runs on AC, and device saving never goes to maximum.
+- **Reasons shown** — the plan preview and the apply log say why each setting is applied on this machine.
+- **Flat mode cards** — the dashboard is two plain Maximum and Efficient cards with four honest reason lines each, flat stat cards, and no glass, glow or shadows anywhere.
+
+### Fixed
+
+- **No more forced extras** — background apps, hardware GPU scheduling, menu delay and browser saver policies are no longer forced on or off without a power reason; useful startup apps stay on in both modes.
+- **Efficient refresh** — a high-refresh panel steps down to a smooth rate instead of dropping straight to 60 Hz.
+
 ## 0.1.0
 
 ### Added

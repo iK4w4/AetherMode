@@ -25,7 +25,7 @@
 </p>
 
 ![Dashboard](screenshots/dashboard-dark.png)
-*Dashboard — current mode, live load, verified values.*
+*Dashboard — Maximum and Efficient mode cards, live load, verified values.*
 
 ## Download
 
@@ -41,12 +41,14 @@ Not code-signed yet, so SmartScreen may warn: **More info → Run anyway**.
 
 | | Maximum | Efficient |
 |---|---|---|
-| CPU | Full boost, no core parking | Boost off, parking on |
-| Display | Highest refresh the panel offers | Lower refresh, dimmer |
-| Timers | No sleep, no screen-off | Sleep and screen-off on |
-| Background apps | On | Off |
+| CPU | Full boost plugged in, bounded on battery | Boost on AC, off on battery, cores park when idle |
+| Display | Highest refresh the panel offers | Smooth lower refresh, dimmer on battery |
+| Timers | No sleep on AC, safe timers on battery | Sleep and screen-off on |
+| Lid | Do nothing only docked on AC | Always sleeps |
 | Fans | Automatic curve, never forced | Automatic curve, never forced |
 
+Every setting is applied for a reason, shown in the app and the log.
+Nothing is turned on or off just because the mode changed.
 Rows that do not fit your machine are skipped, with the reason shown.
 A desktop has no battery or lid, so those settings are never touched.
 
@@ -59,7 +61,7 @@ A desktop has no battery or lid, so those settings are never touched.
 | **Rollback** | One click back to the exact state before the first apply |
 | **Drift check** | Names every value that no longer matches the mode |
 | **Diagnostics** | Problems found with evidence and the next step, exportable report |
-| **Live dashboard** | CPU and GPU load, RAM, refresh rate, battery — real readings only |
+| **Live dashboard** | Mode cards with the reason for each setting, CPU and GPU load, RAM, refresh rate, battery — real readings only |
 | **Auto-update** | Checks GitHub at startup, installs only when you click Update |
 | **Standalone** | Calls no other app or tool. Windows APIs only |
 

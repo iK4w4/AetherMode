@@ -222,7 +222,7 @@ pub fn short_machine_name(manufacturer: &str, model: &str) -> String {
 }
 
 /// Short CPU name: the model token, not the marketing line.
-/// "12th Gen Intel(R) Core(TM) i7-12700H" -> "i7-12700H".
+/// "13th Gen Intel(R) Core(TM) i7-13700H" -> "i7-13700H".
 pub fn short_cpu_name(raw: &str) -> String {
     let cleaned = strip_trademark_marks(raw);
     let tokens = clean_tokens(&cleaned);
@@ -323,7 +323,7 @@ pub fn short_cpu_name(raw: &str) -> String {
 }
 
 /// Short GPU name: family + model, no vendor or form-factor filler.
-/// "NVIDIA GeForce RTX 3070 Ti Laptop GPU" -> "RTX 3070 Ti".
+/// "NVIDIA GeForce RTX 4070 Ti Laptop GPU" -> "RTX 4070 Ti".
 pub fn short_gpu_name(raw: &str) -> String {
     let cleaned = strip_trademark_marks(raw);
     let tokens = clean_tokens(&cleaned);
@@ -550,324 +550,117 @@ const SUB_WIFI: &str = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1";
 /// only where config or hardware demands it (brightness from config, lid and
 /// battery rows marked portable-only so a desktop skips them with a reason).
 pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
-    let (cpu_max, boost, epp, park_e, park_p, hetero, sched, cool, boost_pol) = match mode {
-        Mode::Maximum => (100, 2, 0, 100, 100, 0, 2, 1, 100),
-        Mode::Efficient => (99, 0, 100, 25, 0, 4, 4, 0, 0),
-    };
-    let (standby, monitor, disk, hibernate, lid, es_ac, es_dc, bright, usb, pcie, wifi) = match mode
-    {
-        Mode::Maximum => (0, 0, 0, 0, 0, 0, 0, cfg.maximum_brightness, 0, 0, 0),
-        Mode::Efficient => (
+    // Smart + safe rule: every value earns its place, and AC/DC differ.
+    // Maximum is full performance plugged in, bounded on battery so it
+    // cannot cook in a bag or drain flat. Efficient saves where it pays
+    // (boost heat, refresh, brightness, idle timers) without stacking
+    // every cripple at once: one boost lever per power source, EPP never
+    // pinned to an extreme on AC, responsiveness kept.
+    let max = mode == Mode::Maximum;
+    // (ac, dc) pairs.
+    let cpu_max = (100, 100);
+    let boost = if max { (2, 1) } else { (1, 0) };
+    let epp = if max { (0, 25) } else { (50, 75) };
+    let park_e = if max { (100, 50) } else { (25, 25) };
+    let park_p = if max { (100, 50) } else { (25, 0) };
+    let hetero = if max { (0, 0) } else { (4, 4) };
+    let sched = if max { (2, 2) } else { (4, 4) };
+    let cool = if max { (1, 1) } else { (0, 0) };
+    let boost_pol = if max { (100, 50) } else { (25, 0) };
+    let standby = if max {
+        (0, 1800)
+    } else {
+        (
+            (cfg.efficient_standby_minutes * 60).max(1800),
             cfg.efficient_standby_minutes * 60,
-            cfg.efficient_monitor_minutes * 60,
-            60,
-            // Hibernate never pre-empts the chosen standby timer.
-            (cfg.efficient_standby_minutes * 60 + 1800).max(3600),
-            1,
-            0,
-            100,
-            cfg.efficient_brightness,
-            1,
-            2,
-            2,
-        ),
+        )
     };
-    let s = |name, subgroup, setting, ac, dc, class1, why| PowerSetting {
+    let monitor = if max {
+        (0, 600)
+    } else {
+        (
+            (cfg.efficient_monitor_minutes * 60).max(600),
+            cfg.efficient_monitor_minutes * 60,
+        )
+    };
+    // Disk spin-down only pays on spinning disks and costs wake latency;
+    // a short timer is wear for nothing, so the floor is minutes, not 60 s.
+    let disk = if max { (0, 0) } else { (600, 300) };
+    let hibernate = if max {
+        (0, 3600)
+    } else {
+        ((standby.0 + 1800).max(3600), (standby.1 + 1800).max(3600))
+    };
+    // Lid: do-nothing only plugged in (docked/external screen). On
+    // battery a closed lid always sleeps: heat in a bag is the risk.
+    let lid = if max { (0, 1) } else { (1, 1) };
+    // Energy Saver: never on AC. Maximum only as a low-battery guard;
+    // Efficient from half charge, not from 100% (that cripples all day).
+    let es = if max { (0, 20) } else { (0, 50) };
+    let bright = if max {
+        (cfg.maximum_brightness, cfg.maximum_brightness.min(80))
+    } else {
+        (cfg.efficient_brightness.max(60), cfg.efficient_brightness)
+    };
+    // Devices: full speed plugged in where latency is felt; moderate
+    // saving on battery, never maximum saving (wake latency, drops).
+    let usb = if max { (0, 1) } else { (1, 1) };
+    let pcie = if max { (0, 1) } else { (1, 1) };
+    let wifi = if max { (0, 1) } else { (1, 2) };
+    // Wake timers: important-only on AC (updates still land), off on
+    // battery so nothing wakes the machine in a bag.
+    let wake = (2, 0);
+    let s = |name, subgroup, setting, v: (u32, u32), class1, why| PowerSetting {
         name,
         subgroup,
         setting,
-        ac,
-        dc,
+        ac: v.0,
+        dc: v.1,
         class1,
         portable_only: false,
         why,
     };
-    // Same row, but only meaningful on a machine with a battery or a lid.
-    let p = |name, subgroup, setting, ac, dc, class1, why| PowerSetting {
+    let p = |name, subgroup, setting, v: (u32, u32), class1, why| PowerSetting {
         name,
         subgroup,
         setting,
-        ac,
-        dc,
+        ac: v.0,
+        dc: v.1,
         class1,
         portable_only: true,
         why,
     };
     vec![
-        // CPU. Minimum state stays 5% in BOTH modes: 100% floor is idle heat,
-        // not performance.
-        s(
-            "CPU min E-cores %",
-            SUB_PROCESSOR,
-            "893dee8e-2bef-41e0-89c6-b55d0929964c",
-            5,
-            5,
-            false,
-            "idle floor stays low; boost handles bursts",
-        ),
-        s(
-            "CPU min P-cores %",
-            SUB_PROCESSOR,
-            "893dee8e-2bef-41e0-89c6-b55d0929964d",
-            5,
-            5,
-            true,
-            "idle floor stays low; boost handles bursts",
-        ),
-        s(
-            "CPU max E-cores %",
-            SUB_PROCESSOR,
-            "bc5038f7-23e0-4960-96da-33abaf5935ec",
-            cpu_max,
-            cpu_max,
-            false,
-            "Maximum: full boost. Efficient: 99 caps boost with boost mode off",
-        ),
-        s(
-            "CPU max P-cores %",
-            SUB_PROCESSOR,
-            "bc5038f7-23e0-4960-96da-33abaf5935ed",
-            cpu_max,
-            cpu_max,
-            true,
-            "Maximum: full boost. Efficient: 99 caps boost with boost mode off",
-        ),
-        s(
-            "Boost mode",
-            SUB_PROCESSOR,
-            "be337238-0d82-4146-a960-4f3749d470c7",
-            boost,
-            boost,
-            false,
-            "2 aggressive / 0 disabled (Microsoft values 0-2 only)",
-        ),
-        s(
-            "EPP E-cores",
-            SUB_PROCESSOR,
-            "36687f9e-e3a5-4dbf-b1dc-15eb381c6863",
-            epp,
-            epp,
-            false,
-            "0 favor performance / 100 favor energy saving",
-        ),
-        s(
-            "EPP P-cores",
-            SUB_PROCESSOR,
-            "36687f9e-e3a5-4dbf-b1dc-15eb381c6864",
-            epp,
-            epp,
-            true,
-            "0 favor performance / 100 favor energy saving",
-        ),
-        s(
-            "Parking min E-cores %",
-            SUB_PROCESSOR,
-            "0cc5b647-c1df-4637-891a-dec35c318583",
-            park_e,
-            park_e,
-            false,
-            "Maximum: no parking. Efficient: park most E-cores",
-        ),
-        s(
-            "Parking min P-cores %",
-            SUB_PROCESSOR,
-            "0cc5b647-c1df-4637-891a-dec35c318584",
-            park_p,
-            park_p,
-            true,
-            "Maximum: no parking. Efficient: park P-cores first",
-        ),
-        s(
-            "Hetero parking policy",
-            SUB_PROCESSOR,
-            "7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5",
-            hetero,
-            hetero,
-            false,
-            "0 standard / 4 hetero parking",
-        ),
-        s(
-            "Scheduling policy",
-            SUB_PROCESSOR,
-            "93b8b6dc-0698-4d1c-9ee4-0644e900c85d",
-            sched,
-            sched,
-            false,
-            "2 prefer performant cores / 4 prefer efficient cores",
-        ),
-        s(
-            "Cooling policy",
-            SUB_PROCESSOR,
-            "94d3a615-a899-4ac5-ae2b-e4d8f634367f",
-            cool,
-            cool,
-            false,
-            "1 active cooling / 0 passive (fans last)",
-        ),
-        s(
-            "Boost policy %",
-            SUB_PROCESSOR,
-            "45bcc044-d885-43e2-8605-ee0ec6e96b59",
-            boost_pol,
-            boost_pol,
-            false,
-            "boost bias toward performance / toward saving",
-        ),
-        s(
-            "Idle disable",
-            SUB_PROCESSOR,
-            "5d76a2ca-e8c0-402f-a133-2158492d58ad",
-            0,
-            0,
-            false,
-            "CPU idle states always allowed: thermal headroom",
-        ),
-        s(
-            "Freq cap E-cores MHz",
-            SUB_PROCESSOR,
-            "75b0ae3f-bce0-45a7-8c89-c9611c25e100",
-            0,
-            0,
-            false,
-            "0 = no frequency cap",
-        ),
-        s(
-            "Freq cap P-cores MHz",
-            SUB_PROCESSOR,
-            "75b0ae3f-bce0-45a7-8c89-c9611c25e101",
-            0,
-            0,
-            true,
-            "0 = no frequency cap",
-        ),
-        s(
-            "Parking max E-cores %",
-            SUB_PROCESSOR,
-            "ea062031-0e34-4ff1-9b6d-eb1059334028",
-            100,
-            100,
-            false,
-            "all cores available when load needs them",
-        ),
-        s(
-            "Parking max P-cores %",
-            SUB_PROCESSOR,
-            "ea062031-0e34-4ff1-9b6d-eb1059334029",
-            100,
-            100,
-            true,
-            "all cores available when load needs them",
-        ),
-        // Timers / lid / Energy Saver / brightness. Seconds; 0 = never.
-        s(
-            "Standby timeout s",
-            SUB_SLEEP,
-            "29f6c1db-86da-48c5-9fdb-f2b67b1f44da",
-            standby,
-            standby,
-            false,
-            "Maximum never sleeps / Efficient sleeps",
-        ),
-        s(
-            "Monitor timeout s",
-            SUB_VIDEO,
-            "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e",
-            monitor,
-            monitor,
-            false,
-            "Maximum screen stays / Efficient screen off",
-        ),
-        s(
-            "Disk timeout s",
-            SUB_DISK,
-            "6738e2c4-e8a5-4a42-b16a-e040e769756e",
-            disk,
-            disk,
-            false,
-            "disk idle policy",
-        ),
-        s(
-            "Hibernate timeout s",
-            SUB_SLEEP,
-            "9d7815a6-7ee4-497e-8888-515a05f02364",
-            hibernate,
-            hibernate,
-            false,
-            "hibernate timer",
-        ),
-        s(
-            "Wake timers",
-            SUB_SLEEP,
-            "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d",
-            0,
-            0,
-            false,
-            "no wake timers in either mode",
-        ),
-        p(
-            "Lid action",
-            SUB_BUTTONS,
-            "5ca83367-6e45-459f-a27b-476b1d01c936",
-            lid,
-            lid,
-            false,
-            "0 do nothing / 1 sleep",
-        ),
-        p(
-            "Energy Saver threshold %",
-            SUB_ENERGYSAVER,
-            "e69653ca-cf7f-4f05-aa73-cb833fa90ad4",
-            es_ac,
-            es_dc,
-            false,
-            "Efficient: battery-only, never on AC. Maximum: off",
-        ),
-        p(
-            "Energy Saver brightness %",
-            SUB_ENERGYSAVER,
-            "13d09884-f74e-474a-a852-b6bde8ad03a8",
-            100,
-            100,
-            false,
-            "100 = no double-dim on top of plan brightness",
-        ),
-        p(
-            "Plan brightness %",
-            SUB_VIDEO,
-            "aded5e82-b909-4619-9949-f5d71dac0bcb",
-            bright,
-            bright,
-            false,
-            "panel brightness for the mode",
-        ),
-        // Devices.
-        s(
-            "USB selective suspend",
-            SUB_USB,
-            "48e6b7a6-50f5-4782-a5d4-53bb8f07e226",
-            usb,
-            usb,
-            false,
-            "0 disabled (no USB wake lag) / 1 enabled",
-        ),
-        s(
-            "PCIe link state",
-            SUB_PCIE,
-            "ee12f906-d277-404b-b6da-e5fa1a576df5",
-            pcie,
-            pcie,
-            false,
-            "0 off / 2 maximum savings (dGPU link can sleep)",
-        ),
-        s(
-            "Wi-Fi power saving",
-            SUB_WIFI,
-            "12bbebe6-58d6-4636-95bb-3217ef867c1a",
-            wifi,
-            wifi,
-            false,
-            "0 max performance / 2 medium saving (not max: ping/drop risk)",
-        ),
+        s("CPU min E-cores %", SUB_PROCESSOR, "893dee8e-2bef-41e0-89c6-b55d0929964c", (5, 5), false, "Why: idle floor stays low in both modes; a high floor is heat, not speed"),
+        s("CPU min P-cores %", SUB_PROCESSOR, "893dee8e-2bef-41e0-89c6-b55d0929964d", (5, 5), true, "Why: idle floor stays low in both modes; a high floor is heat, not speed"),
+        s("CPU max E-cores %", SUB_PROCESSOR, "bc5038f7-23e0-4960-96da-33abaf5935ec", cpu_max, false, "Why: ceiling stays 100; boost mode is the single heat lever, not a stacked cap"),
+        s("CPU max P-cores %", SUB_PROCESSOR, "bc5038f7-23e0-4960-96da-33abaf5935ed", cpu_max, true, "Why: ceiling stays 100; boost mode is the single heat lever, not a stacked cap"),
+        s("Boost mode", SUB_PROCESSOR, "be337238-0d82-4146-a960-4f3749d470c7", boost, false, "Why: Maximum aggressive plugged in, enabled on battery; Efficient enabled on AC, off on battery where boost heat costs most"),
+        s("EPP E-cores", SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", epp, false, "Why: performance bias only where power is free; never pinned to 100, responsiveness kept"),
+        s("EPP P-cores", SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6864", epp, true, "Why: performance bias only where power is free; never pinned to 100, responsiveness kept"),
+        s("Parking min E-cores %", SUB_PROCESSOR, "0cc5b647-c1df-4637-891a-dec35c318583", park_e, false, "Why: no parking plugged in for latency; idle cores may park on battery or in Efficient"),
+        s("Parking min P-cores %", SUB_PROCESSOR, "0cc5b647-c1df-4637-891a-dec35c318584", park_p, true, "Why: P-cores awake plugged in; park first when saving, they cost the most power"),
+        s("Hetero parking policy", SUB_PROCESSOR, "7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5", hetero, false, "Why: hybrid CPUs only matter here; Efficient parks by core class, Maximum does not"),
+        s("Scheduling policy", SUB_PROCESSOR, "93b8b6dc-0698-4d1c-9ee4-0644e900c85d", sched, false, "Why: work goes to fast cores for Maximum, efficient cores for Efficient"),
+        s("Cooling policy", SUB_PROCESSOR, "94d3a615-a899-4ac5-ae2b-e4d8f634367f", cool, false, "Why: Maximum cools actively before slowing; Efficient slows first, fans stay quiet, curve always automatic"),
+        s("Boost policy %", SUB_PROCESSOR, "45bcc044-d885-43e2-8605-ee0ec6e96b59", boost_pol, false, "Why: boost bias matches the power source, full only plugged in"),
+        s("Idle disable", SUB_PROCESSOR, "5d76a2ca-e8c0-402f-a133-2158492d58ad", (0, 0), false, "Why: guardrail, CPU idle states always allowed so heat can leave"),
+        s("Freq cap E-cores MHz", SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e100", (0, 0), false, "Why: guardrail, clears any leftover frequency cap from other tools"),
+        s("Freq cap P-cores MHz", SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e101", (0, 0), true, "Why: guardrail, clears any leftover frequency cap from other tools"),
+        s("Parking max E-cores %", SUB_PROCESSOR, "ea062031-0e34-4ff1-9b6d-eb1059334028", (100, 100), false, "Why: guardrail, every core can wake when real load arrives"),
+        s("Parking max P-cores %", SUB_PROCESSOR, "ea062031-0e34-4ff1-9b6d-eb1059334029", (100, 100), true, "Why: guardrail, every core can wake when real load arrives"),
+        s("Standby timeout s", SUB_SLEEP, "29f6c1db-86da-48c5-9fdb-f2b67b1f44da", standby, false, "Why: never-sleep only plugged in; on battery even Maximum sleeps, Efficient sooner"),
+        s("Monitor timeout s", SUB_VIDEO, "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", monitor, false, "Why: screen stays only plugged in; the panel is the biggest battery cost"),
+        s("Disk timeout s", SUB_DISK, "6738e2c4-e8a5-4a42-b16a-e040e769756e", disk, false, "Why: minutes, not seconds; spin-down pays slowly and wake latency is real"),
+        s("Hibernate timeout s", SUB_SLEEP, "9d7815a6-7ee4-497e-8888-515a05f02364", hibernate, false, "Why: hibernate after standby so a sleeping machine stops draining"),
+        s("Wake timers", SUB_SLEEP, "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d", wake, false, "Why: important wakes only on AC for updates; nothing wakes it on battery"),
+        p("Lid action", SUB_BUTTONS, "5ca83367-6e45-459f-a27b-476b1d01c936", lid, false, "Why: lid do-nothing only plugged in and docked; on battery closed always sleeps, no heat in a bag"),
+        p("Energy Saver threshold %", SUB_ENERGYSAVER, "e69653ca-cf7f-4f05-aa73-cb833fa90ad4", es, false, "Why: never on AC; Maximum guard at low battery, Efficient from half charge"),
+        p("Energy Saver brightness %", SUB_ENERGYSAVER, "13d09884-f74e-474a-a852-b6bde8ad03a8", (100, 100), false, "Why: no double-dim on top of the plan brightness already chosen"),
+        p("Plan brightness %", SUB_VIDEO, "aded5e82-b909-4619-9949-f5d71dac0bcb", bright, false, "Why: bright plugged in, bounded on battery where the panel drains most"),
+        s("USB selective suspend", SUB_USB, "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", usb, false, "Why: off plugged in so peripherals never drop; on when saving, idle ports cost power"),
+        s("PCIe link state", SUB_PCIE, "ee12f906-d277-404b-b6da-e5fa1a576df5", pcie, false, "Why: off plugged in for GPU/NVMe latency; moderate saving otherwise, never maximum"),
+        s("Wi-Fi power saving", SUB_WIFI, "12bbebe6-58d6-4636-95bb-3217ef867c1a", wifi, false, "Why: full speed plugged in; medium on battery, maximum saving risks ping and drops"),
     ]
 }
 
@@ -1208,27 +1001,6 @@ pub fn registry_plan(
     let mut w = vec![
         RegWrite {
             hive: "HKCU",
-            key: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications".into(),
-            value: "GlobalUserDisabled".into(),
-            val: if max { None } else { d(1) },
-            label: "Background apps global".into(),
-        },
-        RegWrite {
-            hive: "HKCU",
-            key: r"Software\Microsoft\Windows\CurrentVersion\Search".into(),
-            value: "BackgroundAppGlobalToggle".into(),
-            val: d(if max { 1 } else { 0 }),
-            label: "Background apps toggle".into(),
-        },
-        RegWrite {
-            hive: "HKLM",
-            key: r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling".into(),
-            value: "PowerThrottlingOff".into(),
-            val: d(if max { 1 } else { 0 }),
-            label: "Power throttling".into(),
-        },
-        RegWrite {
-            hive: "HKCU",
             key: r"Software\Microsoft\GameBar".into(),
             value: "AutoGameModeEnabled".into(),
             val: d(1),
@@ -1255,30 +1027,9 @@ pub fn registry_plan(
             val: d(0),
             label: "App capture off".into(),
         },
-        RegWrite {
-            hive: "HKLM",
-            key: r"SOFTWARE\Policies\Microsoft\Windows\GameDVR".into(),
-            value: "AllowGameDVR".into(),
-            val: d(0),
-            label: "Game DVR policy off".into(),
-        },
-        RegWrite {
-            hive: "HKLM",
-            key: r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers".into(),
-            value: "HwSchMode".into(),
-            val: d(2),
-            label: "Hardware GPU scheduling on (restart to take effect)".into(),
-        },
-        RegWrite {
-            hive: "HKCU",
-            key: r"Control Panel\Desktop".into(),
-            value: "MenuShowDelay".into(),
-            val: Some(RegVal::Str(if max { "0".into() } else { "400".into() })),
-            label: "Menu delay".into(),
-        },
     ];
     if cfg.apply_browser_policies {
-        let (saver, mem, batt, bg) = if max { (0, 0, 0, 1) } else { (1, 2, 2, 0) };
+        let (saver, mem, batt, bg) = (1, 2, 2, 0); // Efficient values; Maximum removes policies, restoring browser defaults
         for key in [
             browsers
                 .chrome
@@ -1300,7 +1051,7 @@ pub fn registry_plan(
                     hive: "HKLM",
                     key: key.into(),
                     value: value.into(),
-                    val: d(v),
+                    val: if max { None } else { d(v) },
                     label: format!("Browser policy {value}"),
                 });
             }
@@ -1329,14 +1080,14 @@ pub fn registry_plan(
                     hive: "HKLM",
                     key: edge.into(),
                     value: "EfficiencyModeEnabled".into(),
-                    val: d(if max { 0 } else { 1 }),
+                    val: if max { None } else { d(1) },
                     label: "Edge efficiency enabled".into(),
                 });
                 w.push(RegWrite {
                     hive: "HKLM",
                     key: edge.into(),
                     value: "EfficiencyMode".into(),
-                    val: d(if max { 1 } else { 5 }),
+                    val: if max { None } else { d(5) },
                     label: "Edge efficiency mode".into(),
                 });
                 w.push(RegWrite {
@@ -1366,7 +1117,7 @@ pub fn registry_plan(
                     hive: "HKLM",
                     key: edge.into(),
                     value: "BatterySaverModeAvailability".into(),
-                    val: d(if max { 0 } else { 1 }),
+                    val: if max { None } else { d(1) },
                     label: "Edge battery saver availability".into(),
                 });
                 w.push(RegWrite {
@@ -1392,7 +1143,7 @@ pub fn registry_plan(
 /// Startup-approval flips. `run_exists(hive, run_key, app)` reports whether a
 /// Run entry of that exact name exists; nothing is created for missing apps.
 pub fn startup_writes(
-    mode: Mode,
+    _mode: Mode,
     cfg: &Config,
     run_exists: &dyn Fn(&str, &str, &str) -> bool,
 ) -> Vec<RegWrite> {
@@ -1455,7 +1206,7 @@ pub fn startup_writes(
         }
     };
     for app in &cfg.useful_startup_apps {
-        handle(app, mode == Mode::Maximum);
+        handle(app, true); // useful = user said needed: never disabled for a mode
     }
     for app in &cfg.junk_startup_apps {
         handle(app, false);
@@ -2022,14 +1773,15 @@ pub fn choose_refresh(mode: Mode, cfg: &Config, available: &[u32]) -> Option<u32
             }
         }
         Mode::Efficient => {
-            if rates.contains(&cfg.efficient_refresh_hz) {
+            // Smart bound: halving a high-refresh panel saves real power;
+            // dropping 240 Hz straight to 60 throws away smoothness for
+            // little extra. A non-default config value is the user's word.
+            if cfg.efficient_refresh_hz != 60 && rates.contains(&cfg.efficient_refresh_hz) {
                 Some(cfg.efficient_refresh_hz)
+            } else if let Some(r) = rates.iter().copied().rev().find(|r| *r <= 120) {
+                Some(r)
             } else {
-                rates
-                    .iter()
-                    .copied()
-                    .find(|r| *r >= 50)
-                    .or_else(|| rates.first().copied())
+                rates.first().copied()
             }
         }
     }
@@ -4032,54 +3784,13 @@ pub fn gauge_plan(kind: ChassisKind, has_battery: bool, sensors: &Sensors) -> [G
     [GaugeKind::CpuLoad, GaugeKind::Gpu, third, GaugeKind::Ram]
 }
 
-/// Fraction 0..1 for an arc gauge. NaN, infinity and out-of-range inputs
+/// Fraction 0..1 for a stat bar. NaN, infinity and out-of-range inputs
 /// clamp instead of painting garbage.
 pub fn gauge_fraction(value: f32, lo: f32, hi: f32) -> f32 {
     if !value.is_finite() || !lo.is_finite() || !hi.is_finite() || hi <= lo {
         return 0.0;
     }
     ((value - lo) / (hi - lo)).clamp(0.0, 1.0)
-}
-
-/// What the reactor ring arc encodes right now, with its honest label.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RingState {
-    pub fraction: f32,
-    pub label: String,
-}
-
-/// Ring arc selection: apply progress while busy, else the verified
-/// fraction from the last report, else an empty track that says why.
-pub fn ring_state(
-    busy: bool,
-    progress: f32,
-    verify_ok: Option<usize>,
-    verify_checked: Option<usize>,
-) -> RingState {
-    if busy {
-        let f = if progress.is_finite() {
-            progress.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        return RingState {
-            fraction: f,
-            label: format!("Arc: apply progress {:.0}%", f * 100.0),
-        };
-    }
-    match (verify_ok, verify_checked) {
-        (Some(ok), Some(checked)) if checked > 0 => {
-            let ok = ok.min(checked);
-            RingState {
-                fraction: gauge_fraction(ok as f32, 0.0, checked as f32),
-                label: format!("Arc: verified values {ok}/{checked}"),
-            }
-        }
-        _ => RingState {
-            fraction: 0.0,
-            label: "Arc: no apply yet this session".into(),
-        },
-    }
 }
 
 /// Zero-anchored axis top for non-negative series (CPU %, discharge W):
@@ -4511,63 +4222,43 @@ impl SampleBuffer {
 
 /// Headline + honest summary for the hero, derived from mode, chassis and
 /// config. Desktop Efficient never claims battery savings.
-pub fn hero_copy(
-    mode: Mode,
-    portable: bool,
-    target_hz: Option<u32>,
-    brightness: u32,
-    vendor_profile: &str,
-) -> (String, String) {
-    let hz = target_hz
-        .map(|h| format!("{h} Hz"))
-        .unwrap_or_else(|| "refresh unchanged".into());
-    match (mode, portable) {
-        (Mode::Maximum, true) => (
-            "Unleash full performance.".into(),
-            format!(
-                "Full CPU boost, no core parking, {hz}, {brightness}% brightness, {vendor_profile}. Fans follow temperature, never forced max."
-            ),
-        ),
-        (Mode::Maximum, false) => (
-            "Unleash full performance.".into(),
-            format!(
-                "Full CPU boost, no core parking, {hz}, {vendor_profile}. Fans follow temperature, never forced max."
-            ),
-        ),
-        (Mode::Efficient, true) => (
-            "Quiet, cool, longer battery.".into(),
-            format!(
-                "Boost off, cores park, {hz}, {brightness}% brightness, {vendor_profile}. Background apps off, GPU preferences per Settings."
-            ),
-        ),
-        (Mode::Efficient, false) => (
-            "Quiet and cool.".into(),
-            format!(
-                "Boost ceiling lowered, cores park, {hz}, {vendor_profile}. Background apps off, fans on their automatic curve."
-            ),
-        ),
+/// The four why-lines on a dashboard Mode Card. Every line is derived from
+/// the real `power_settings` table and this panel's chosen refresh rate:
+/// boost/EPP per power source, parking, Energy Saver, fans automatic.
+/// A desktop never gets a battery line; a portable never gets an AC-only
+/// claim dressed up as the whole story.
+pub fn mode_card_lines(mode: Mode, desktop: bool, hybrid: bool, hz: Option<u32>) -> [String; 4] {
+    match mode {
+        Mode::Maximum => [
+            "Boost aggressive, EPP 0 on AC".into(),
+            "No core parking on AC, devices full power".into(),
+            match hz {
+                Some(h) => format!("{h} Hz, never sleep on AC"),
+                None => "Panel refresh, never sleep on AC".into(),
+            },
+            "Fans automatic, never forced".into(),
+        ],
+        Mode::Efficient if desktop => [
+            "Boost enabled, EPP 50 on AC".into(),
+            match hz {
+                Some(h) => format!("Idle cores park, screen {h} Hz"),
+                None => "Idle cores park, lower refresh".into(),
+            },
+            "Devices save power, sleep timers on".into(),
+            "Quiet, not crippled, fans automatic".into(),
+        ],
+        Mode::Efficient => [
+            "Boost off on battery, EPP 75".into(),
+            match (hybrid, hz) {
+                (true, Some(h)) => format!("P-cores park first, screen {h} Hz"),
+                (true, None) => "P-cores park first, lower refresh".into(),
+                (false, Some(h)) => format!("Idle cores park, screen {h} Hz"),
+                (false, None) => "Idle cores park, lower refresh".into(),
+            },
+            "Energy Saver from 50% battery".into(),
+            "Quiet, not crippled on AC".into(),
+        ],
     }
-}
-
-/// Vendor profile wording for the hero: always manual guidance, because
-/// this app calls no other app. Never faked as applied.
-pub fn vendor_profile_label(
-    brand: Brand,
-    kind: ChassisKind,
-    mode: Mode,
-    guidance_enabled: bool,
-) -> String {
-    if kind == ChassisKind::Desktop {
-        return "no laptop vendor profile".into();
-    }
-    if !guidance_enabled {
-        return "vendor guidance off in Settings".into();
-    }
-    let _ = mode;
-    if brand == Brand::Unknown {
-        return "manual profile steps".into();
-    }
-    "manual vendor profile".into()
 }
 
 // ------------------------------------------------------------------ skim
@@ -4601,16 +4292,16 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
     rows.push(plan_row(
         "CPU boost",
         if max {
-            "Full boost, no cap".into()
+            "Full boost AC, bounded DC".into()
         } else {
-            "Boost off, cap 99%".into()
+            "Boost on AC, off on battery".into()
         },
         true,
     ));
     rows.push(plan_row(
         "Core parking",
         if max {
-            "All cores stay awake".into()
+            "Awake AC, park on battery".into()
         } else {
             "Idle cores park".into()
         },
@@ -4666,7 +4357,7 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
         rows.push(plan_row(
             "Lid",
             if max {
-                "Lid close does nothing".into()
+                "Lid: docked AC only, sleeps DC".into()
             } else {
                 "Lid close sleeps".into()
             },
@@ -4685,7 +4376,7 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
     rows.push(plan_row(
         "Sleep timers",
         if max {
-            "Never sleeps, screen stays".into()
+            "Never sleep AC, safe timers DC".into()
         } else {
             format!(
                 "Sleep {}, screen {}, hibernate {} min",
@@ -4779,9 +4470,9 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
     rows.push(plan_row(
         "Devices",
         if max {
-            "USB, PCIe, Wi-Fi full".into()
+            "Full speed AC, moderate DC".into()
         } else {
-            "USB, PCIe, Wi-Fi save".into()
+            "Moderate saving, never maximum".into()
         },
         true,
     ));
@@ -4886,8 +4577,8 @@ pub fn split_os_build(os: &str) -> (String, String) {
 /// repaints at a low animation cadence and scrolls the fixed graph
 /// window between samples, so motion stays smooth while samples stay
 /// honest and idle CPU stays in the under-1% class. (Twice-a-second
-/// samples plus 30 fps full-window repaints measured 6.4% CPU in Task
-/// Manager on an i5-13400F; that cost bought nothing visible.)
+/// samples plus 30 fps full-window repaints measured several percent CPU in Task
+/// Manager on a desktop; that cost bought nothing visible.)
 pub fn sensor_cadence() -> std::time::Duration {
     std::time::Duration::from_millis(1000)
 }
@@ -4957,6 +4648,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smart_safe_bounds_hold() {
+        let cfg = Config::default();
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let s = power_settings(mode, &cfg);
+            let get = |n: &str| s.iter().find(|x| x.name == n).unwrap();
+            // Closed lid on battery always sleeps; Energy Saver never on AC.
+            assert_eq!(get("Lid action").dc, 1, "{mode:?}");
+            assert_eq!(get("Energy Saver threshold %").ac, 0, "{mode:?}");
+            // Every setting carries its reason.
+            assert!(s.iter().all(|x| x.why.starts_with("Why:")), "{mode:?}");
+            // No maximum device saving anywhere.
+            assert!(get("PCIe link state").dc <= 1);
+            assert!(get("Wi-Fi power saving").dc <= 2);
+        }
+        let m = power_settings(Mode::Maximum, &cfg);
+        let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        assert!(
+            gm("Standby timeout s").dc > 0,
+            "Maximum still sleeps on battery"
+        );
+        assert!(gm("Monitor timeout s").dc > 0);
+        assert!(gm("Plan brightness %").dc <= 80);
+    }
+
+    #[test]
     fn standard_values_maximum() {
         let cfg = Config::default();
         let s = power_settings(Mode::Maximum, &cfg);
@@ -4977,21 +4693,18 @@ mod tests {
         let s = power_settings(Mode::Efficient, &cfg);
         assert_eq!(s.len(), 30);
         let get = |n: &str| s.iter().find(|x| x.name == n).unwrap().clone();
-        assert_eq!(get("CPU max P-cores %").ac, 99);
-        assert_eq!(get("Boost mode").ac, 0);
-        assert_eq!(get("EPP E-cores").ac, 100);
+        // Smart Efficient: one boost lever per source, no stacked cripples.
+        assert_eq!(get("CPU max P-cores %").ac, 100);
+        assert_eq!((get("Boost mode").ac, get("Boost mode").dc), (1, 0));
+        assert_eq!((get("EPP E-cores").ac, get("EPP E-cores").dc), (50, 75));
         assert_eq!(get("Parking min E-cores %").ac, 25);
-        assert_eq!(get("Parking min P-cores %").ac, 0);
-        assert_eq!(get("Standby timeout s").ac, 900);
-        assert_eq!(get("Monitor timeout s").ac, 300);
-        // Only AC != DC setting in the whole table.
+        assert_eq!(get("Parking min P-cores %").dc, 0);
+        assert_eq!(get("Standby timeout s").dc, 900);
+        assert_eq!(get("Monitor timeout s").dc, 300);
         let es = get("Energy Saver threshold %");
-        assert_eq!((es.ac, es.dc), (0, 100));
-        for x in &s {
-            if x.name != "Energy Saver threshold %" {
-                assert_eq!(x.ac, x.dc, "{}", x.name);
-            }
-        }
+        assert_eq!((es.ac, es.dc), (0, 50));
+        // AC and DC genuinely differ where the reason differs.
+        assert!(s.iter().filter(|x| x.ac != x.dc).count() >= 10);
     }
 
     #[test]
@@ -5013,7 +4726,7 @@ mod tests {
         let cfg = Config::default();
         let rates = [60, 120, 240];
         assert_eq!(choose_refresh(Mode::Maximum, &cfg, &rates), Some(240));
-        assert_eq!(choose_refresh(Mode::Efficient, &cfg, &rates), Some(60));
+        assert_eq!(choose_refresh(Mode::Efficient, &cfg, &rates), Some(120));
         assert_eq!(choose_refresh(Mode::Efficient, &cfg, &[48, 90]), Some(90));
         assert_eq!(choose_refresh(Mode::Maximum, &cfg, &[]), None);
     }
@@ -5127,7 +4840,7 @@ mod tests {
             choose_refresh(Mode::Efficient, &cfg, &[48, 60, 240]),
             Some(60)
         );
-        assert_eq!(choose_refresh(Mode::Efficient, &cfg, &[30, 48]), Some(30));
+        assert_eq!(choose_refresh(Mode::Efficient, &cfg, &[30, 48]), Some(48));
         assert_eq!(
             choose_refresh(Mode::Efficient, &cfg, &[240, 60, 60]),
             Some(60)
@@ -5335,9 +5048,9 @@ mod tests {
 
     #[test]
     fn hybrid_hint_matches_intel_hybrid_generations_only() {
-        assert!(hybrid_cpu_hint("12th Gen Intel(R) Core(TM) i7-12700H"));
+        assert!(hybrid_cpu_hint("13th Gen Intel(R) Core(TM) i7-13700H"));
         assert!(hybrid_cpu_hint("13th Gen Intel(R) Core(TM) i9-13980HX"));
-        assert!(hybrid_cpu_hint("Intel(R) Core(TM) i7-12700H"));
+        assert!(hybrid_cpu_hint("Intel(R) Core(TM) i7-13700H"));
         assert!(hybrid_cpu_hint("Intel(R) Core(TM) Ultra 7 155H"));
         assert!(hybrid_cpu_hint("14th Gen Intel(R) Core(TM) i5-14450HX"));
         assert!(!hybrid_cpu_hint("Intel(R) Core(TM) i7-10750H"));
@@ -5384,8 +5097,9 @@ mod tests {
                         && x.value == "BatterySaverModeAvailability"
                         && x.val.is_some()
                 });
-                assert_eq!(has_legacy, legacy, "major {major:?} legacy");
-                assert_eq!(has_modern, modern, "major {major:?} modern");
+                let expect = mode == Mode::Efficient;
+                assert_eq!(has_legacy, legacy && expect, "major {major:?} legacy");
+                assert_eq!(has_modern, modern && expect, "major {major:?} modern");
                 assert!(!(has_legacy && has_modern), "both generations set");
             }
         }
@@ -5436,45 +5150,42 @@ mod tests {
         for w in [&max, &eff] {
             assert_eq!(find(w, "AutoGameModeEnabled").val, Some(RegVal::Dword(1)));
             assert_eq!(find(w, "AllowAutoGameMode").val, Some(RegVal::Dword(1)));
-            assert_eq!(find(w, "HwSchMode").val, Some(RegVal::Dword(2)));
+            assert!(
+                !w.iter().any(|x| x.value == "HwSchMode"),
+                "HAGS is the user/driver choice, never forced"
+            );
             assert_eq!(find(w, "GameDVR_Enabled").val, Some(RegVal::Dword(0)));
             assert_eq!(find(w, "AppCaptureEnabled").val, Some(RegVal::Dword(0)));
-            assert_eq!(find(w, "AllowGameDVR").val, Some(RegVal::Dword(0)));
+            assert!(
+                !w.iter().any(|x| x.value == "AllowGameDVR"),
+                "no policy overreach"
+            );
         }
-        assert_eq!(find(&max, "GlobalUserDisabled").val, None);
-        assert_eq!(find(&eff, "GlobalUserDisabled").val, Some(RegVal::Dword(1)));
-        assert_eq!(
-            find(&max, "BackgroundAppGlobalToggle").val,
-            Some(RegVal::Dword(1))
+        assert!(!max.iter().any(|x| x.value == "GlobalUserDisabled"));
+        assert!(
+            !eff.iter().any(|x| x.value == "GlobalUserDisabled"),
+            "background apps never globally disabled"
         );
-        assert_eq!(
-            find(&eff, "BackgroundAppGlobalToggle").val,
-            Some(RegVal::Dword(0))
+        assert!(
+            !max.iter().any(|x| x.value == "PowerThrottlingOff"),
+            "no proven foreground gain, never forced"
         );
-        assert_eq!(find(&max, "PowerThrottlingOff").val, Some(RegVal::Dword(1)));
-        assert_eq!(find(&eff, "PowerThrottlingOff").val, Some(RegVal::Dword(0)));
-        assert_eq!(
-            find(&max, "MenuShowDelay").val,
-            Some(RegVal::Str("0".into()))
-        );
-        assert_eq!(
-            find(&eff, "MenuShowDelay").val,
-            Some(RegVal::Str("400".into()))
-        );
+        assert!(!eff.iter().any(|x| x.value == "PowerThrottlingOff"));
         assert_eq!(
             find(&eff, "HighEfficiencyModeEnabled").val,
             Some(RegVal::Dword(1))
         );
         assert_eq!(
             find(&max, "HighEfficiencyModeEnabled").val,
-            Some(RegVal::Dword(0))
+            None,
+            "Maximum removes saver policies"
         );
         assert_eq!(
             find(&eff, "BackgroundModeEnabled").val,
             Some(RegVal::Dword(0))
         );
         assert_eq!(find(&eff, "EfficiencyMode").val, Some(RegVal::Dword(5)));
-        assert_eq!(find(&max, "EfficiencyMode").val, Some(RegVal::Dword(1)));
+        assert_eq!(find(&max, "EfficiencyMode").val, None);
     }
 
     #[test]
@@ -5494,7 +5205,7 @@ mod tests {
         );
         assert!(!w.iter().any(|x| x.key.contains("Policies\\Google")));
         assert!(!w.iter().any(|x| x.key.contains("Microsoft\\Edge")));
-        assert!(w.iter().any(|x| x.value == "HwSchMode"));
+        assert!(!w.iter().any(|x| x.value == "HwSchMode"));
     }
 
     #[test]
@@ -5510,10 +5221,7 @@ mod tests {
         let eff = startup_writes(Mode::Efficient, &cfg, &exists);
         assert_eq!(eff.len(), 1);
         assert_eq!(eff[0].value, "ExampleApp");
-        assert_eq!(
-            eff[0].val,
-            Some(RegVal::Binary(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
-        );
+        assert_eq!(eff[0].val, None, "useful apps stay on in Efficient too");
         let max = startup_writes(Mode::Maximum, &cfg, &exists);
         assert_eq!(max.len(), 1);
         assert_eq!(max[0].val, None);
@@ -5558,13 +5266,13 @@ mod tests {
         let drift = registry_drift(&w, &|h, k, v| {
             let target = w.iter().find(|x| x.hive == h && x.key == k && x.value == v);
             match target {
-                Some(x) if x.value == "HwSchMode" => Some(RegVal::Dword(1)),
+                Some(x) if x.value == "AutoGameModeEnabled" => Some(RegVal::Dword(0)),
                 Some(x) => x.val.clone(),
                 None => None,
             }
         });
         assert_eq!(drift.len(), 1);
-        assert!(drift[0].contains("Hardware GPU scheduling"));
+        assert!(drift[0].contains("Game Mode"));
     }
 
     #[test]
@@ -5784,11 +5492,11 @@ mod tests {
         let cfg = Config::default();
         let s = power_settings(Mode::Efficient, &cfg);
         let get = |n: &str| s.iter().find(|x| x.name == n).unwrap();
-        assert_eq!(get("Boost mode").ac, 0, "boost off in Efficient");
-        assert_eq!(get("CPU max E-cores %").ac, 99);
-        assert_eq!(get("CPU max P-cores %").ac, 99);
-        assert_eq!(get("EPP E-cores").ac, 100);
-        assert_eq!(get("EPP P-cores").ac, 100);
+        assert_eq!((get("Boost mode").ac, get("Boost mode").dc), (1, 0));
+        assert_eq!(get("CPU max E-cores %").ac, 100);
+        assert_eq!(get("CPU max P-cores %").ac, 100);
+        assert_eq!((get("EPP E-cores").ac, get("EPP E-cores").dc), (50, 75));
+        assert_eq!((get("EPP P-cores").ac, get("EPP P-cores").dc), (50, 75));
         // Maximum keeps full boost and performance-biased EPP.
         let m = power_settings(Mode::Maximum, &cfg);
         let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
@@ -5823,7 +5531,7 @@ mod tests {
     }
 
     #[test]
-    fn game_mode_hags_and_dvr_are_the_same_in_both_modes() {
+    fn game_mode_and_dvr_same_hags_never_forced() {
         let cfg = Config::default();
         for mode in [Mode::Maximum, Mode::Efficient] {
             let w = registry_plan(
@@ -5837,10 +5545,10 @@ mod tests {
             );
             assert_eq!(find(&w, "AutoGameModeEnabled").val, Some(RegVal::Dword(1)));
             assert_eq!(find(&w, "AllowAutoGameMode").val, Some(RegVal::Dword(1)));
-            assert_eq!(find(&w, "HwSchMode").val, Some(RegVal::Dword(2)));
+            assert!(!w.iter().any(|x| x.value == "HwSchMode"));
             assert_eq!(find(&w, "GameDVR_Enabled").val, Some(RegVal::Dword(0)));
             assert_eq!(find(&w, "AppCaptureEnabled").val, Some(RegVal::Dword(0)));
-            assert_eq!(find(&w, "AllowGameDVR").val, Some(RegVal::Dword(0)));
+            assert!(!w.iter().any(|x| x.value == "AllowGameDVR"));
         }
     }
 
@@ -6065,7 +5773,7 @@ mod tests {
     #[test]
     fn cpu_vendor_is_read_from_the_name() {
         assert_eq!(
-            cpu_vendor("12th Gen Intel(R) Core(TM) i7-12700H"),
+            cpu_vendor("13th Gen Intel(R) Core(TM) i7-13700H"),
             CpuVendor::Intel
         );
         assert_eq!(
@@ -6217,20 +5925,6 @@ mod tests {
     }
 
     #[test]
-    fn ring_state_is_honest() {
-        let r = ring_state(true, 0.62, Some(30), Some(30));
-        assert_eq!(r.label, "Arc: apply progress 62%");
-        let r = ring_state(false, 0.0, Some(28), Some(30));
-        assert_eq!(r.label, "Arc: verified values 28/30");
-        assert!((r.fraction - 28.0 / 30.0).abs() < 0.001);
-        let r = ring_state(false, 0.0, None, None);
-        assert_eq!(r.fraction, 0.0);
-        assert!(r.label.contains("no apply yet"));
-        let r = ring_state(false, 0.0, Some(0), Some(0));
-        assert_eq!(r.fraction, 0.0, "0/0 must never read as verified");
-    }
-
-    #[test]
     fn verify_rows_parse_every_emitted_shape() {
         let lines: Vec<String> = [
             "CPU max: AC=100 DC=100 OK",
@@ -6354,8 +6048,8 @@ mod tests {
     #[test]
     fn short_cpu_and_gpu_names_keep_the_model_token() {
         assert_eq!(
-            short_cpu_name("12th Gen Intel(R) Core(TM) i7-12700H"),
-            "i7-12700H"
+            short_cpu_name("13th Gen Intel(R) Core(TM) i7-13700H"),
+            "i7-13700H"
         );
         assert_eq!(
             short_cpu_name("Intel(R) Core(TM) i5-12450H CPU @ 2.00GHz"),
@@ -6368,8 +6062,8 @@ mod tests {
         assert_eq!(short_cpu_name("AMD Ryzen 9 7945HX"), "Ryzen 9 7945HX");
         assert_eq!(short_cpu_name("Intel Core Ultra 7 155H"), "Ultra 7 155H");
         assert_eq!(
-            short_gpu_name("NVIDIA GeForce RTX 3070 Ti Laptop GPU"),
-            "RTX 3070 Ti"
+            short_gpu_name("NVIDIA GeForce RTX 4070 Ti Laptop GPU"),
+            "RTX 4070 Ti"
         );
         assert_eq!(
             short_gpu_name("NVIDIA GeForce RTX 4070 Laptop GPU"),
@@ -6379,8 +6073,8 @@ mod tests {
         assert_eq!(short_gpu_name("Intel(R) Iris(R) Xe Graphics"), "Iris Xe");
         assert_eq!(short_gpu_name("Intel(R) UHD Graphics"), "UHD");
         for name in [
-            short_cpu_name("12th Gen Intel(R) Core(TM) i7-12700H"),
-            short_gpu_name("NVIDIA GeForce RTX 3070 Ti Laptop GPU"),
+            short_cpu_name("13th Gen Intel(R) Core(TM) i7-13700H"),
+            short_gpu_name("NVIDIA GeForce RTX 4070 Ti Laptop GPU"),
         ] {
             assert!(!name.contains("...") && !name.contains('…'), "{name}");
         }
@@ -6509,44 +6203,40 @@ mod tests {
     }
 
     #[test]
-    fn hero_copy_never_claims_battery_on_desktop() {
-        let (h, s) = hero_copy(
-            Mode::Efficient,
-            false,
-            Some(60),
-            45,
-            "no laptop vendor profile",
-        );
-        assert!(!h.to_ascii_lowercase().contains("battery"));
-        assert!(!s.to_ascii_lowercase().contains("battery"));
-        assert!(s.contains("60 Hz"));
-        let (_, s) = hero_copy(Mode::Maximum, true, Some(240), 100, "manual vendor profile");
-        assert!(s.contains("240 Hz") && s.contains("100%") && s.contains("manual"));
-        let (_, s) = hero_copy(Mode::Maximum, true, None, 100, "manual vendor profile");
-        assert!(
-            s.contains("refresh unchanged"),
-            "unknown Hz must not be invented: {s}"
-        );
+    fn mode_card_lines_maximum_match_power_table() {
+        // Maximum AC: boost 2 (aggressive), EPP 0, parking min 100.
+        let max = mode_card_lines(Mode::Maximum, false, true, Some(240));
+        assert!(max[0].contains("EPP 0 on AC"));
+        assert!(max[1].contains("No core parking on AC"));
+        assert!(max[2].starts_with("240 Hz"));
+        assert!(max[3].contains("never forced"));
     }
 
     #[test]
-    fn vendor_profile_label_is_honest() {
-        // Standalone: every brand is manual, never claimed as applied.
-        for brand in [Brand::Msi, Brand::Asus, Brand::Lenovo, Brand::Unknown] {
-            assert!(
-                vendor_profile_label(brand, ChassisKind::Laptop, Mode::Maximum, true)
-                    .contains("manual"),
-                "{brand:?}"
-            );
-        }
-        assert!(
-            vendor_profile_label(Brand::Msi, ChassisKind::Desktop, Mode::Maximum, true)
-                .contains("no laptop")
-        );
-        assert!(
-            vendor_profile_label(Brand::Msi, ChassisKind::Laptop, Mode::Maximum, false)
-                .contains("off in Settings")
-        );
+    fn mode_card_lines_efficient_portable_match_power_table() {
+        // Efficient portable DC: boost 0, EPP 75, Energy Saver from 50.
+        let eff = mode_card_lines(Mode::Efficient, false, true, Some(120));
+        assert!(eff[0].contains("Boost off on battery, EPP 75"));
+        assert!(eff[1].contains("P-cores park first, screen 120 Hz"));
+        assert!(eff[2].contains("50%"));
+    }
+
+    #[test]
+    fn mode_card_lines_non_hybrid_never_claim_p_cores() {
+        let eff = mode_card_lines(Mode::Efficient, false, false, Some(60));
+        assert!(eff[1].contains("Idle cores park, screen 60 Hz"));
+        assert!(!eff.join(" ").contains("P-cores"));
+    }
+
+    #[test]
+    fn mode_card_lines_desktop_never_claim_battery() {
+        // Desktop Efficient is an AC story: boost 1, EPP 50, no battery.
+        let desk = mode_card_lines(Mode::Efficient, true, true, Some(120));
+        assert!(desk[0].contains("EPP 50 on AC"));
+        assert!(!desk.join(" ").to_lowercase().contains("battery"));
+        // Unknown panel rates never invent a Hz value.
+        let none = mode_card_lines(Mode::Maximum, true, false, None);
+        assert!(!none[2].contains("Hz,"));
     }
 
     fn sensors_with(f: impl Fn(&mut Sensors)) -> Sensors {
@@ -6600,7 +6290,7 @@ mod tests {
     fn hybrid_laptop_gpu_never_claimed_asleep() {
         let gpus = vec![
             "Intel(R) Iris(R) Xe Graphics".to_string(),
-            "NVIDIA GeForce RTX 3070 Ti Laptop GPU".to_string(),
+            "NVIDIA GeForce RTX 4070 Ti Laptop GPU".to_string(),
         ];
         let display = vec!["Intel(R) Iris(R) Xe Graphics".to_string()];
         // No own positive evidence exists standalone: NotMeasured, and
@@ -6611,7 +6301,7 @@ mod tests {
             GpuState::NotMeasured
         );
         // dGPU driving an external display: Active.
-        let display_dgpu = vec!["NVIDIA GeForce RTX 3070 Ti Laptop GPU".to_string()];
+        let display_dgpu = vec!["NVIDIA GeForce RTX 4070 Ti Laptop GPU".to_string()];
         assert_eq!(
             gpu_state(ChassisKind::Laptop, &gpus, &display_dgpu, &s),
             GpuState::Active
@@ -6679,8 +6369,8 @@ mod tests {
             "NVIDIA GeForce RTX 4070"
         ));
         assert!(gpu_name_matches(
-            "NVIDIA GeForce RTX 3070 Ti Laptop GPU",
-            "NVIDIA GeForce RTX 3070 Ti"
+            "NVIDIA GeForce RTX 4070 Ti Laptop GPU",
+            "NVIDIA GeForce RTX 4070 Ti"
         ));
         assert!(!gpu_name_matches(
             "NVIDIA GeForce RTX 4070",
@@ -6713,12 +6403,12 @@ mod tests {
         // Hybrid laptop: never, even if the dGPU drives a display.
         let hybrid = vec![
             "Intel(R) Iris(R) Xe Graphics".to_string(),
-            "NVIDIA GeForce RTX 3070 Ti Laptop GPU".to_string(),
+            "NVIDIA GeForce RTX 4070 Ti Laptop GPU".to_string(),
         ];
         assert!(!gpu_load_poll_allowed(
             ChassisKind::Laptop,
             &hybrid,
-            &["NVIDIA GeForce RTX 3070 Ti Laptop GPU".to_string()]
+            &["NVIDIA GeForce RTX 4070 Ti Laptop GPU".to_string()]
         ));
         assert!(!gpu_load_poll_allowed(ChassisKind::Laptop, &hybrid, &[]));
         assert!(!gpu_load_poll_allowed(
@@ -6864,7 +6554,7 @@ mod tests {
             model: "Laptop 15".into(),
             gpus: vec![
                 "Intel(R) Iris(R) Xe Graphics".into(),
-                "NVIDIA GeForce RTX 3070 Ti Laptop GPU".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
             ],
             display_rates_hz: vec![60, 240],
             chassis_kind: ChassisKind::Laptop,
@@ -7344,24 +7034,24 @@ mod tests {
 
     #[test]
     fn diagnose_never_flags_success_lines_mentioning_failure() {
-        // Regression, real desktop diagnostic 2026-12-22: Maximum
+        // Regression: Maximum
         // applied and verified 26/26 with 0 failed steps, the session
         // log card read "5 warnings - 0 errors", yet Problems found
         // showed an ERROR whose evidence was the [OK] registry line,
         // because diagnosis keyword-matched "failed" in plain text.
         // Exact lines from that report, with their true severities:
         let hw = Hardware {
-            manufacturer: "Gigabyte Technology Co., Ltd.".into(),
-            model: "B760M GAMING".into(),
-            cpu: "13th Gen Intel(R) Core(TM) i5-13400F".into(),
+            manufacturer: "Example Board Co.".into(),
+            model: "Example Desktop Board".into(),
+            cpu: "13th Gen Intel(R) Core(TM) i7-13700".into(),
             logical_processors: 16,
-            gpus: vec!["NVIDIA GeForce RTX 4060 Ti".into()],
+            gpus: vec!["NVIDIA GeForce RTX 4070".into()],
             ram_total_gb: 32,
             ram_sticks: 2,
             display_rates_hz: vec![165],
             elevated: true,
             chassis_kind: ChassisKind::Desktop,
-            vendor_software: vec!["Gigabyte Control Center".into()],
+            vendor_software: vec!["Example Control Center".into()],
             ..Default::default()
         };
         let cfg = Config::default();
@@ -7395,7 +7085,7 @@ mod tests {
             "success lines must produce no problems, got {problems:?}"
         );
         // The diagnostic report agrees: no ERROR in Problems found.
-        let text = diagnostic(&hw, &cfg, None, &log, "2026-12-22 21:35");
+        let text = diagnostic(&hw, &cfg, None, &log, "2026-01-01 12:00");
         assert!(text.contains("- None. Every checked subsystem reported healthy."));
         assert!(!text.contains("[ERROR] Session log"));
         // A true error-severity line still counts, whatever its wording,
