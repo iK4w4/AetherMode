@@ -1,0 +1,4178 @@
+//! Copyright (c) 2026 iK4w4. Licensed under the PolyForm Noncommercial License 1.0.0; see LICENSE.
+//!
+//! OS layer. Windows: native powrprof + registry + display APIs, no scripts,
+//! no subprocess, no external app or tool of any kind. Other OSes: honest stub
+//! so logic tests run anywhere.
+
+use crate::core::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Where config and data live. Portable first: beside the exe, so a
+/// brand-new Windows needs no install and no leftover state. If that
+/// folder is not writable (Program Files, read-only media), fall back
+/// to %LOCALAPPDATA%\AetherMode instead of failing. The choice is
+/// probed once per process and cached, so config, backups and exports
+/// always agree on one home.
+fn home_dir() -> PathBuf {
+    use std::sync::OnceLock;
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+        let beside = exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        if dir_writable(&beside) {
+            return beside;
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let fallback = PathBuf::from(local).join(APP_NAME);
+            if std::fs::create_dir_all(&fallback).is_ok() && dir_writable(&fallback) {
+                return fallback;
+            }
+        }
+        beside
+    })
+    .clone()
+}
+
+fn dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".aethermode-write-probe");
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when the portable folder beside the exe was not writable and
+/// the %LOCALAPPDATA% fallback is in use. Shown in the log at startup.
+pub fn using_fallback_home() -> bool {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    let beside = exe.parent().map(|p| p.to_path_buf());
+    beside.as_deref() != Some(home_dir().as_path())
+}
+
+pub fn data_dir() -> PathBuf {
+    let dir = home_dir().join(data_dir_name());
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Stable home for rollback backups and app state: %LOCALAPPDATA% on
+/// Windows, independent of which folder/version of the exe is running.
+/// A backup taken by one copy must be found by the next copy in a new
+/// folder — beside-the-exe storage broke exactly that. Falls back to the
+/// portable data folder when LOCALAPPDATA is unavailable. Reads also
+/// check the old beside-the-exe location (migration), writes go here.
+pub fn backup_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join(APP_NAME).join(data_dir_name());
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    data_dir()
+}
+
+/// Every folder a backup may live in, stable location first, then the
+/// legacy beside-the-exe folder. Deduplicated.
+pub fn backup_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![backup_dir()];
+    let legacy = data_dir();
+    if !dirs.contains(&legacy) {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+pub fn config_path() -> PathBuf {
+    home_dir().join(config_file_name())
+}
+
+/// Write via temp file + fsync + rename, so a crash or power cut mid-write
+/// can never leave a half-written config, state or backup behind.
+pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Load config with self-healing. A missing file gets defaults written.
+/// A broken file is backed up to .bad first; if that backup fails the
+/// original is left untouched. Other read errors never overwrite the file.
+pub fn load_config() -> (Config, Vec<String>) {
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match Config::from_toml(&text) {
+            Ok((cfg, notes)) => (cfg, notes),
+            Err(e) => {
+                let bad = unique_bad_path(&path);
+                match std::fs::copy(&path, &bad) {
+                    Ok(_) => {
+                        let cfg = Config::default();
+                        match write_atomic(&path, &cfg.to_toml()) {
+                            Ok(()) => (cfg, vec![format!(
+                                "Config was broken ({e}). Backed up to {} and defaults restored.",
+                                bad.display()
+                            )]),
+                            Err(w) => (cfg, vec![format!(
+                                "Config was broken ({e}). Backed up to {}, but writing defaults failed: {w}",
+                                bad.display()
+                            )]),
+                        }
+                    }
+                    Err(copy_err) => (Config::default(), vec![format!(
+                        "Config was broken ({e}) and backing it up failed ({copy_err}). Original file left untouched; defaults are in use for this session."
+                    )]),
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cfg = Config::default();
+            match write_atomic(&path, &cfg.to_toml()) {
+                Ok(()) => (cfg, vec![format!("Created default config at {}", path.display())]),
+                Err(w) => (cfg, vec![format!("Could not create config at {}: {w}", path.display())]),
+            }
+        }
+        Err(e) => (Config::default(), vec![format!(
+            "Config could not be read ({e}). File left untouched; defaults are in use for this session."
+        )]),
+    }
+}
+
+/// First free `.toml.bad` name beside the config: an earlier broken
+/// config backup is never overwritten by a later one.
+fn unique_bad_path(path: &std::path::Path) -> PathBuf {
+    let first = path.with_extension("toml.bad");
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let candidate = path.with_extension(format!("toml.bad{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+pub fn save_config(cfg: &Config) -> Result<(), String> {
+    let path = config_path();
+    // Self-heal must never destroy the preserved original: if the file
+    // on disk cannot be read or parsed, back it up uniquely first and
+    // abort the save when that backup fails.
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            if Config::from_toml(&text).is_err() {
+                let bad = unique_bad_path(&path);
+                std::fs::copy(&path, &bad).map_err(|e| {
+                    format!(
+                        "Existing config is broken and backing it up to {} failed ({e}); save aborted, original untouched.",
+                        bad.display()
+                    )
+                })?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Existing config could not be read ({e}); save aborted, original untouched."
+            ));
+        }
+    }
+    write_atomic(&path, &cfg.to_toml())
+}
+
+/// Small persisted UI state: last applied mode, theme, open tab.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    pub last_mode: Option<String>,
+    pub last_apply_time: String,
+    pub verify_ok: bool,
+    pub theme: String,
+    pub tab: String,
+    /// True once the first-launch scan has been shown and dismissed.
+    /// Existing installs without the field see the scan once.
+    pub scan_seen: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        AppState {
+            last_mode: None,
+            last_apply_time: String::new(),
+            verify_ok: false,
+            theme: "dark".into(),
+            tab: "dashboard".into(),
+            scan_seen: false,
+        }
+    }
+}
+
+fn state_path() -> PathBuf {
+    backup_dir().join("state.json")
+}
+
+pub fn load_state() -> AppState {
+    // Stable location first, legacy beside-the-exe state as migration.
+    for dir in backup_dirs() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("state.json")) {
+            if let Ok(state) = serde_json::from_str(&text) {
+                return state;
+            }
+        }
+    }
+    AppState::default()
+}
+
+pub fn save_state(state: &AppState) {
+    if let Ok(text) = serde_json::to_string_pretty(state) {
+        let _ = write_atomic(&state_path(), &text);
+    }
+}
+
+/// True when a rollback snapshot is actually available: the pointer file
+/// names a backup that exists, or a legacy single backup from an older
+/// version is present. A per-mode backup file with no pointer is an
+/// orphan (a failed apply cleans it up) and does not count.
+#[cfg(windows)]
+pub fn has_backup() -> bool {
+    // A backup only counts when it actually loads and validates: a
+    // corrupt snapshot must not enable a Roll back button that can
+    // only fail.
+    win::snapshot_usable()
+}
+
+#[cfg(not(windows))]
+pub fn has_backup() -> bool {
+    for dir in backup_dirs() {
+        if let Ok(mode_label) = std::fs::read_to_string(dir.join("last-backup.txt")) {
+            let label = mode_label.trim();
+            if label == "Maximum" || label == "Efficient" {
+                let path = dir.join(format!("backup-{}.json", label.to_ascii_lowercase()));
+                if path.is_file() {
+                    return true;
+                }
+            }
+        }
+        if dir.join("last-backup.json").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Local time as "YYYY-MM-DD HH:MM" for reports and the status line.
+#[cfg(windows)]
+pub fn now_string() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    )
+}
+
+#[cfg(not(windows))]
+pub fn now_string() -> String {
+    // UTC civil conversion from Unix seconds (no date crate needed).
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (hh, mm) = (tod / 3600, (tod % 3600) / 60);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+/// Open a file or folder with the system handler.
+#[cfg(windows)]
+pub fn open_path(path: &std::path::Path) -> Result<(), String> {
+    win::shell_open(&path.display().to_string())
+}
+
+#[cfg(not(windows))]
+pub fn open_path(_path: &std::path::Path) -> Result<(), String> {
+    // Standalone rule: never spawn another program, not even a file
+    // opener. The Windows build uses the Shell API on a user click.
+    Err("Opening folders needs Windows.".into())
+}
+
+// ============================ non-Windows stub ============================
+#[cfg(not(windows))]
+pub fn detect_with_config(_cfg: &Config) -> Hardware {
+    Hardware {
+        manufacturer: "Unknown".into(),
+        model: "Unknown laptop".into(),
+        cpu: std::env::consts::ARCH.into(),
+        notes: vec!["Detection and applying modes need Windows. This build is for logic tests and UI proof.".into()],
+        ..Default::default()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply(
+    mode: Mode,
+    _cfg: &Config,
+    _hw: &Hardware,
+    progress: &mut dyn FnMut(String, f32),
+) -> Report {
+    progress("Windows required".into(), 1.0);
+    Report {
+        mode: mode.label().into(),
+        steps: vec![Step {
+            name: "Apply".into(),
+            ok: false,
+            detail: "Not Windows: nothing changed.".into(),
+            summary: false,
+        }],
+        finished_at: now_string(),
+        ..Default::default()
+    }
+}
+
+/// Live sensors for the instrument strip. Non-Windows: CPU load and RAM
+/// from /proc (real readings for logic/UI proof); GPU fields stay honestly empty, and no GPU is ever polled.
+#[cfg(not(windows))]
+pub fn read_sensors(_gpu_poll_allowed: bool) -> Sensors {
+    let mut s = Sensors {
+        cpu_load_percent: linux_cpu_load(),
+        ..Default::default()
+    };
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        let get = |key: &str| -> Option<f64> {
+            text.lines()
+                .find(|l| l.starts_with(key))?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<f64>()
+                .ok()
+        };
+        if let (Some(total_kb), Some(avail_kb)) = (get("MemTotal:"), get("MemAvailable:")) {
+            if total_kb > 0.0 {
+                let used_kb = (total_kb - avail_kb).max(0.0);
+                s.ram_used_percent = Some(((used_kb / total_kb) * 100.0) as f32);
+                s.ram_used_gb = Some((used_kb / 1_048_576.0) as f32);
+                s.ram_total_gb = Some((total_kb / 1_048_576.0) as f32);
+            }
+        }
+    }
+    s
+}
+
+#[cfg(not(windows))]
+fn linux_cpu_times() -> Option<(u64, u64, u64)> {
+    // /proc/stat cpu line: user nice system idle iowait irq softirq ...
+    // Map to the (idle, kernel, user) shape cpu_load_from_times expects:
+    // kernel includes idle, matching GetSystemTimes semantics.
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let v: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse::<u64>().ok())
+        .collect();
+    if v.len() < 5 {
+        return None;
+    }
+    let idle = v[3] + v[4];
+    let user = v[0] + v[1];
+    let kernel = v[2] + idle + v.get(5).copied().unwrap_or(0) + v.get(6).copied().unwrap_or(0);
+    Some((idle, kernel, user))
+}
+
+#[cfg(not(windows))]
+fn linux_cpu_load() -> Option<f32> {
+    use std::sync::{Mutex, OnceLock};
+    type PrevTimes = Mutex<Option<(std::time::Instant, (u64, u64, u64))>>;
+    static PREV: OnceLock<PrevTimes> = OnceLock::new();
+    let cell = PREV.get_or_init(|| Mutex::new(None));
+    let now = linux_cpu_times()?;
+    if let Ok(mut guard) = cell.lock() {
+        if let Some((at, prev)) = *guard {
+            if at.elapsed() <= std::time::Duration::from_secs(15) {
+                if let Some(load) = cpu_load_from_times(prev, now) {
+                    *guard = Some((std::time::Instant::now(), now));
+                    return Some(load);
+                }
+            }
+        }
+        *guard = Some((std::time::Instant::now(), now));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let later = linux_cpu_times()?;
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((std::time::Instant::now(), later));
+    }
+    cpu_load_from_times(now, later)
+}
+
+#[cfg(not(windows))]
+pub fn drift_check(_mode: Mode, _cfg: &Config) -> Vec<String> {
+    vec!["Drift check needs Windows.".into()]
+}
+
+#[cfg(not(windows))]
+pub fn current_mode(_cfg: &Config, _kind: ChassisKind) -> CurrentMode {
+    CurrentMode::Unknown
+}
+
+#[cfg(not(windows))]
+pub fn rollback_last() -> Result<String, String> {
+    Err("Rollback needs Windows.".into())
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_elevated() -> Result<(), String> {
+    Err("Elevation needs Windows.".into())
+}
+
+#[cfg(not(windows))]
+pub fn already_running() -> bool {
+    false
+}
+
+/// True when the platform can blend the window with the desktop behind it.
+/// Checked before the window is created, because the swapchain alpha has to
+/// be requested up front. A false answer means the opaque palette is used.
+#[cfg(not(windows))]
+pub fn glass_supported() -> bool {
+    false
+}
+
+/// Apply the window backdrop after creation. Returns (glass active, hwnd).
+/// On a platform without a backdrop the window stays opaque.
+#[cfg(not(windows))]
+pub fn init_window(_requested: bool, _hwnd: isize) -> (bool, isize) {
+    (false, 0)
+}
+
+/// Match the native title bar to the app theme.
+#[cfg(not(windows))]
+pub fn set_titlebar_theme(_hwnd: isize, _dark: bool) {}
+
+// ============================ Windows ============================
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::LibraryLoader::*;
+    use windows_sys::Win32::System::Power::*;
+    use windows_sys::Win32::System::Registry::*;
+    use windows_sys::Win32::System::SystemInformation::*;
+    use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::Shell::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    pub fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(C)]
+    pub struct Guid {
+        pub d1: u32,
+        pub d2: u16,
+        pub d3: u16,
+        pub d4: [u8; 8],
+    }
+    impl Guid {
+        /// Strict parse via core::parse_guid_parts; malformed input yields
+        /// the zero GUID instead of panicking.
+        pub fn parse(s: &str) -> Guid {
+            match parse_guid_parts(s) {
+                Some((d1, d2, d3, d4)) => Guid { d1, d2, d3, d4 },
+                None => Guid {
+                    d1: 0,
+                    d2: 0,
+                    d3: 0,
+                    d4: [0; 8],
+                },
+            }
+        }
+    }
+    impl std::fmt::Display for Guid {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                self.d1,
+                self.d2,
+                self.d3,
+                self.d4[0],
+                self.d4[1],
+                self.d4[2],
+                self.d4[3],
+                self.d4[4],
+                self.d4[5],
+                self.d4[6],
+                self.d4[7]
+            )
+        }
+    }
+
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn PowerGetActiveScheme(root: *mut std::ffi::c_void, scheme: *mut *mut Guid) -> u32;
+        fn PowerSetActiveScheme(root: *mut std::ffi::c_void, scheme: *const Guid) -> u32;
+        fn PowerDuplicateScheme(
+            root: *mut std::ffi::c_void,
+            src: *const Guid,
+            dst: *mut *mut Guid,
+        ) -> u32;
+        fn PowerDeleteScheme(root: *mut std::ffi::c_void, scheme: *const Guid) -> u32;
+        fn PowerWriteACValueIndex(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            setting: *const Guid,
+            value: u32,
+        ) -> u32;
+        fn PowerWriteDCValueIndex(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            setting: *const Guid,
+            value: u32,
+        ) -> u32;
+        fn PowerReadACValueIndex(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            setting: *const Guid,
+            value: *mut u32,
+        ) -> u32;
+        fn PowerReadDCValueIndex(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            setting: *const Guid,
+            value: *mut u32,
+        ) -> u32;
+        fn PowerWriteFriendlyName(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            setting: *const Guid,
+            name: *const u8,
+            bytes: u32,
+        ) -> u32;
+        fn PowerReadFriendlyName(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            setting: *const Guid,
+            name: *mut u8,
+            bytes: *mut u32,
+        ) -> u32;
+        fn PowerEnumerate(
+            root: *mut std::ffi::c_void,
+            scheme: *const Guid,
+            sub: *const Guid,
+            accessor: u32,
+            index: u32,
+            buffer: *mut u8,
+            bytes: *mut u32,
+        ) -> u32;
+    }
+    const ACCESS_SCHEME: u32 = 16;
+    const SUB_PROCESSOR_GUID: &str = "54533251-82be-4824-96c1-47b60b740d00";
+
+    // ---------- registry helpers ----------
+    pub fn hive(name: &str) -> HKEY {
+        if name == "HKLM" {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        }
+    }
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    /// Read a value distinguishing "absent" (Ok(None)) from a real error
+    /// (Err(code)). The snapshot path must never confuse the two: treating
+    /// an unreadable value as absent would make rollback delete it.
+    pub fn reg_read_ex(hive_name: &str, key: &str, value: &str) -> Result<Option<RegVal>, u32> {
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            let rc = RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h);
+            if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc != 0 {
+                return Err(rc);
+            }
+            let wv = wide(value);
+            let mut ty: u32 = 0;
+            let mut len: u32 = 0;
+            let rc = RegQueryValueExW(
+                h,
+                wv.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            );
+            if rc == ERROR_FILE_NOT_FOUND {
+                RegCloseKey(h);
+                return Ok(None);
+            }
+            if rc != 0 {
+                RegCloseKey(h);
+                return Err(rc);
+            }
+            // Grow-retry once: the value may have grown between calls.
+            let mut buf = vec![0u8; len as usize];
+            let mut rc = RegQueryValueExW(
+                h,
+                wv.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut len,
+            );
+            if rc == ERROR_MORE_DATA {
+                buf = vec![0u8; len as usize];
+                rc = RegQueryValueExW(
+                    h,
+                    wv.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                );
+            }
+            RegCloseKey(h);
+            if rc != 0 {
+                return Err(rc);
+            }
+            buf.truncate(len as usize);
+            let text = |b: &[u8]| -> String {
+                let u16s: Vec<u16> = b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+                    .trim_end_matches('\0')
+                    .to_string()
+            };
+            Ok(Some(match ty {
+                4 => {
+                    let mut b = [0u8; 4];
+                    b[..buf.len().min(4)].copy_from_slice(&buf[..buf.len().min(4)]);
+                    RegVal::Dword(u32::from_le_bytes(b))
+                }
+                11 => {
+                    let mut b = [0u8; 8];
+                    b[..buf.len().min(8)].copy_from_slice(&buf[..buf.len().min(8)]);
+                    RegVal::Qword(u64::from_le_bytes(b))
+                }
+                1 => RegVal::Str(text(&buf)),
+                2 => RegVal::ExpandStr(text(&buf)),
+                7 => {
+                    let u16s: Vec<u16> = buf
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect();
+                    let joined = String::from_utf16_lossy(&u16s);
+                    RegVal::MultiStr(
+                        joined
+                            .split('\0')
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .collect(),
+                    )
+                }
+                _ => RegVal::Binary(buf),
+            }))
+        }
+    }
+
+    pub fn reg_read(hive_name: &str, key: &str, value: &str) -> Option<RegVal> {
+        reg_read_ex(hive_name, key, value).ok().flatten()
+    }
+
+    pub fn reg_read_string(hive_name: &str, key: &str, value: &str) -> Option<String> {
+        match reg_read(hive_name, key, value) {
+            Some(RegVal::Str(s)) | Some(RegVal::ExpandStr(s)) if !s.trim().is_empty() => Some(s),
+            Some(RegVal::Dword(d)) => Some(d.to_string()),
+            Some(RegVal::Qword(q)) => Some(q.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn reg_write(hive_name: &str, key: &str, value: &str, val: &RegVal) -> Result<(), u32> {
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            let mut disp: u32 = 0;
+            let rc = RegCreateKeyExW(
+                hive(hive_name),
+                wide(key).as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut h,
+                &mut disp,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let wide_bytes =
+                |s: &str| -> Vec<u8> { wide(s).iter().flat_map(|c| c.to_le_bytes()).collect() };
+            let (ty, bytes): (u32, Vec<u8>) = match val {
+                RegVal::Dword(d) => (4, d.to_le_bytes().to_vec()),
+                RegVal::Qword(q) => (11, q.to_le_bytes().to_vec()),
+                RegVal::Str(s) => (1, wide_bytes(s)),
+                RegVal::ExpandStr(s) => (2, wide_bytes(s)),
+                RegVal::MultiStr(parts) => {
+                    let mut joined = parts.join("\0");
+                    joined.push('\0');
+                    (7, wide_bytes(&joined))
+                }
+                RegVal::Binary(b) => (3, b.clone()),
+            };
+            // An empty buffer's pointer is an alignment address, not a valid
+            // pointer: hand the API a real byte with length 0 instead.
+            static EMPTY: u8 = 0;
+            let ptr = if bytes.is_empty() {
+                &EMPTY as *const u8
+            } else {
+                bytes.as_ptr()
+            };
+            let rc = RegSetValueExW(h, wide(value).as_ptr(), 0, ty, ptr, bytes.len() as u32);
+            RegCloseKey(h);
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+    }
+
+    pub fn reg_delete_value(hive_name: &str, key: &str, value: &str) -> Result<(), u32> {
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            let rc = RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_WRITE, &mut h);
+            if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                return Ok(()); // key absent = value absent
+            }
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = RegDeleteValueW(h, wide(value).as_ptr());
+            RegCloseKey(h);
+            if rc == 0 || rc == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+    }
+
+    pub fn reg_subkeys(hive_name: &str, key: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h) != 0 {
+                return out;
+            }
+            for i in 0..512u32 {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(
+                    h,
+                    i,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    break;
+                }
+                out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+            RegCloseKey(h);
+        }
+        out
+    }
+
+    /// Value names under a key (Run entries are values, not subkeys).
+    pub fn reg_value_names(hive_name: &str, key: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h) != 0 {
+                return out;
+            }
+            for i in 0..512u32 {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                if RegEnumValueW(
+                    h,
+                    i,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    break;
+                }
+                out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+            RegCloseKey(h);
+        }
+        out
+    }
+
+    // ---------- detection ----------
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut _ as *mut _,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// Raw SMBIOS via GetSystemFirmwareTable('RSMB'): memory devices and
+    /// chassis type. The provider signature is 'RSMB' as a big-endian DWORD
+    /// (0x52534D42); reading it little-endian silently returned no table.
+    fn smbios_info() -> SmbiosInfo {
+        unsafe {
+            let sig = u32::from_be_bytes(*b"RSMB");
+            let size = GetSystemFirmwareTable(sig, 0, std::ptr::null_mut(), 0);
+            if size == 0 || size > 1_000_000 {
+                return SmbiosInfo {
+                    ram_sticks: 0,
+                    ram_speed_mhz: 0,
+                    chassis: None,
+                    ram_type: String::new(),
+                    ram_channels: None,
+                };
+            }
+            let mut buf = vec![0u8; size as usize];
+            if GetSystemFirmwareTable(sig, 0, buf.as_mut_ptr(), size) != size {
+                return SmbiosInfo {
+                    ram_sticks: 0,
+                    ram_speed_mhz: 0,
+                    chassis: None,
+                    ram_type: String::new(),
+                    ram_channels: None,
+                };
+            }
+            // RawSMBIOSData header: 8 bytes, then the structure table.
+            let table = if buf.len() > 8 { &buf[8..] } else { &[][..] };
+            parse_smbios(table)
+        }
+    }
+
+    /// Primary (internal) panel facts: current rate, rates at the current
+    /// resolution, resolution, and how many distinct modes enumerate.
+    /// External monitors are not changed by this app and are not claimed.
+    fn display_info() -> (u32, Vec<u32>, u32, u32, u32) {
+        unsafe {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let mut current = 0;
+            if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+                // 0/1 is the Windows default-rate sentinel, not 1 Hz.
+                current = if dm.dmDisplayFrequency > 1 {
+                    dm.dmDisplayFrequency
+                } else {
+                    0
+                };
+            }
+            let (w, h, bpp, orient) = (
+                dm.dmPelsWidth,
+                dm.dmPelsHeight,
+                dm.dmBitsPerPel,
+                dm.Anonymous1.Anonymous2.dmDisplayOrientation,
+            );
+            let mut rates = Vec::new();
+            let mut modes: Vec<(u32, u32, u32)> = Vec::new();
+            for i in 0..1024u32 {
+                let mut m: DEVMODEW = std::mem::zeroed();
+                m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(std::ptr::null(), i, &mut m) == 0 {
+                    break;
+                }
+                if m.dmDisplayFrequency > 1 && m.dmPelsWidth > 0 && m.dmPelsHeight > 0 {
+                    let mode = (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency);
+                    if !modes.contains(&mode) {
+                        modes.push(mode);
+                    }
+                }
+                if m.dmPelsWidth == w
+                    && m.dmPelsHeight == h
+                    && m.dmBitsPerPel == bpp
+                    && m.Anonymous1.Anonymous2.dmDisplayOrientation == orient
+                    && m.dmDisplayFrequency > 1
+                {
+                    rates.push(m.dmDisplayFrequency);
+                }
+            }
+            rates.sort_unstable();
+            rates.dedup();
+            (current, rates, w, h, modes.len() as u32)
+        }
+    }
+
+    /// HDR / advanced-colour state from the graphics configuration registry,
+    /// when a configuration entry reports it. None means not readable.
+    fn display_hdr() -> Option<bool> {
+        // Registry configurations can cover stale or other displays.
+        // Only a unanimous answer is claimed; disagreement is unknown.
+        let base = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration";
+        let mut answer: Option<bool> = None;
+        for config in reg_subkeys("HKLM", base) {
+            for sub in ["00", "01"] {
+                let key = format!("{base}\\{config}\\{sub}\\00");
+                if let Some(RegVal::Dword(v)) = reg_read("HKLM", &key, "AdvancedColorEnabled") {
+                    match answer {
+                        None => answer = Some(v != 0),
+                        Some(prev) if prev != (v != 0) => return None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        answer
+    }
+
+    fn set_refresh(hz: u32) -> Result<(), String> {
+        unsafe {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+                return Err("EnumDisplaySettings failed".into());
+            }
+            if dm.dmDisplayFrequency == hz {
+                return Ok(());
+            }
+            // Only apply an enumerated mode matching resolution, color depth
+            // and orientation, so the switch cannot change anything else.
+            let (w, h, bpp, orient) = (
+                dm.dmPelsWidth,
+                dm.dmPelsHeight,
+                dm.dmBitsPerPel,
+                dm.Anonymous1.Anonymous2.dmDisplayOrientation,
+            );
+            let mut found = false;
+            for i in 0..1024u32 {
+                let mut m: DEVMODEW = std::mem::zeroed();
+                m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(std::ptr::null(), i, &mut m) == 0 {
+                    break;
+                }
+                if m.dmPelsWidth == w
+                    && m.dmPelsHeight == h
+                    && m.dmBitsPerPel == bpp
+                    && m.Anonymous1.Anonymous2.dmDisplayOrientation == orient
+                    && m.dmDisplayFrequency == hz
+                {
+                    dm = m;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(format!("{hz} Hz not enumerated at {w}x{h}"));
+            }
+            dm.dmFields = DM_DISPLAYFREQUENCY;
+            let test = ChangeDisplaySettingsExW(
+                std::ptr::null(),
+                &dm,
+                std::ptr::null_mut(),
+                CDS_TEST,
+                std::ptr::null(),
+            );
+            if test != DISP_CHANGE_SUCCESSFUL {
+                return Err(format!("CDS_TEST rejected {hz} Hz (code {test})"));
+            }
+            let rc = ChangeDisplaySettingsExW(
+                std::ptr::null(),
+                &dm,
+                std::ptr::null_mut(),
+                CDS_UPDATEREGISTRY,
+                std::ptr::null(),
+            );
+            if rc != DISP_CHANGE_SUCCESSFUL {
+                return Err(format!("ChangeDisplaySettings {hz} Hz failed (code {rc})"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Set internal-panel brightness through the Windows display driver
+    /// (IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS on \\.\LCD). Own OS API only:
+    /// no external app, no WMI service, no EC writes. Returns Err with a
+    /// plain reason when the panel/driver does not support it; the power
+    /// plan brightness value still applies in that case.
+    fn set_panel_brightness(percent: u32) -> Result<(), String> {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_04A8;
+        // DISPLAY_BRIGHTNESS: policy byte (1 = AC, 2 = DC, 3 = both),
+        // then AC and DC levels 0-100.
+        let level = percent.min(100) as u8;
+        let input: [u8; 3] = [3, level, level];
+        unsafe {
+            let path = wide(r"\\.\LCD");
+            let handle = CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err("internal panel brightness device not available".into());
+            }
+            let mut returned: u32 = 0;
+            let ok = DeviceIoControl(
+                handle,
+                IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                input.as_ptr() as *const _,
+                input.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            let err = if ok == 0 {
+                Some(windows_sys::Win32::Foundation::GetLastError())
+            } else {
+                None
+            };
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            match err {
+                None => Ok(()),
+                Some(code) => Err(format!(
+                    "panel driver rejected brightness set (error {code})"
+                )),
+            }
+        }
+    }
+
+    fn vendor_software() -> Vec<String> {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+        let pf86 =
+            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
+        let checks: &[(&str, &[&str])] = &[
+            ("MSI Center", &["MSI\\MSI Center"]),
+            ("Armoury Crate", &["ASUS\\Armoury Crate"]),
+            (
+                "Lenovo Vantage",
+                &["Lenovo\\Lenovo Vantage", "Lenovo\\ImController"],
+            ),
+            ("OMEN Gaming Hub", &["HP\\OMEN Gaming Hub"]),
+            (
+                "Alienware Command Center",
+                &[
+                    "Alienware\\Alienware Command Center",
+                    "Dell\\Alienware Command Center",
+                ],
+            ),
+            ("PredatorSense", &["Acer\\PredatorSense"]),
+            ("NitroSense", &["Acer\\NitroSense"]),
+            (
+                "Razer Synapse",
+                &["Razer\\Synapse3", "Razer\\Razer Central"],
+            ),
+            ("Gigabyte Control Center", &["GIGABYTE\\Control Center"]),
+            ("Samsung Settings", &["Samsung\\SamsungSettings"]),
+            (
+                "LG Control Center",
+                &["LG Electronics\\LG Control Center", "LG\\LG Control Center"],
+            ),
+        ];
+        let mut found = Vec::new();
+        for (name, rels) in checks {
+            for rel in *rels {
+                if Path::new(&pf).join(rel).exists() || Path::new(&pf86).join(rel).exists() {
+                    found.push(name.to_string());
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// Microsoft Edge presence + major version, from the BLBeacon keys and
+    /// the installed exe. Used to pick the right policy generation.
+    /// Major version from a PE file's version resource, or None.
+    /// Read-only, no process start, no network.
+    fn file_major_version(path: &Path) -> Option<u32> {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        unsafe {
+            let w = wide(&path.display().to_string());
+            let mut handle: u32 = 0;
+            let size = GetFileVersionInfoSizeW(w.as_ptr(), &mut handle);
+            if size == 0 || size > 4 * 1024 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            if GetFileVersionInfoW(w.as_ptr(), 0, size, buf.as_mut_ptr() as *mut _) == 0 {
+                return None;
+            }
+            let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut len: u32 = 0;
+            let root = wide("\\");
+            if VerQueryValueW(buf.as_ptr() as *const _, root.as_ptr(), &mut info, &mut len) == 0
+                || info.is_null()
+                || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+            {
+                return None;
+            }
+            let fixed = &*(info as *const VS_FIXEDFILEINFO);
+            if fixed.dwSignature != VS_FFI_SIGNATURE as u32 {
+                return None;
+            }
+            Some(fixed.dwFileVersionMS >> 16)
+        }
+    }
+
+    fn edge_info() -> (Option<u32>, String) {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+        let pf86 =
+            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
+        let local = std::env::var("LocalAppData").unwrap_or_default();
+        let exe = [
+            Path::new(&pf86).join(r"Microsoft\Edge\Application\msedge.exe"),
+            Path::new(&pf).join(r"Microsoft\Edge\Application\msedge.exe"),
+            Path::new(&local).join(r"Microsoft\Edge\Application\msedge.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        // Version from the installed binary first (that is what runs), then
+        // the BLBeacon registry value as a fallback.
+        let version = exe
+            .as_ref()
+            .and_then(|p| file_major_version(p))
+            .map(|m| m.to_string())
+            .or_else(|| {
+                reg_read_string("HKLM", r"Software\Microsoft\Edge\BLBeacon", "version").or_else(
+                    || reg_read_string("HKCU", r"Software\Microsoft\Edge\BLBeacon", "version"),
+                )
+            });
+        let major = version
+            .as_deref()
+            .and_then(|v| v.split('.').next())
+            .and_then(|n| n.parse::<u32>().ok());
+        let detail = match (&version, exe.is_some()) {
+            (Some(v), _) => format!("Microsoft Edge {v}"),
+            (None, true) => "Microsoft Edge installed, version unreadable".into(),
+            (None, false) => "Microsoft Edge not found; Edge policies skipped".into(),
+        };
+        (
+            if exe.is_some() || version.is_some() {
+                major.or(Some(0))
+            } else {
+                None
+            },
+            detail,
+        )
+    }
+
+    /// One discovery path for every app, versioned folders included.
+    fn discover_all_apps() -> Vec<DiscoveredApp> {
+        discover_apps_with_dirs(
+            &|k| std::env::var(k).ok(),
+            &|p| Path::new(p).is_file(),
+            &|dir| {
+                std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter_map(|e| e.file_name().into_string().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+        )
+    }
+
+    /// Browser policy gate: a policy is written only for a browser whose
+    /// executable discovery actually found.
+    fn browser_presence(apps: &[DiscoveredApp]) -> BrowserPresence {
+        BrowserPresence {
+            chrome: apps.iter().any(|a| a.name == "Chrome"),
+            brave: apps.iter().any(|a| a.name == "Brave"),
+        }
+    }
+
+    /// Present display devices from SetupAPI (DIGCF_PRESENT), so stale
+    /// registry class entries for removed adapters are not reported as
+    /// installed GPUs. Empty when the query does not answer; the caller
+    /// then falls back to the registry class list, placeholder-filtered.
+    fn present_display_devices() -> Vec<String> {
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+        // GUID_DEVCLASS_DISPLAY
+        let class_guid = windows_sys::core::GUID {
+            data1: 0x4d36e968,
+            data2: 0xe325,
+            data3: 0x11ce,
+            data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+        };
+        let mut out: Vec<String> = Vec::new();
+        unsafe {
+            let devs = SetupDiGetClassDevsW(
+                &class_guid,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                DIGCF_PRESENT,
+            );
+            if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
+                return out;
+            }
+            for index in 0..64u32 {
+                let mut info: SP_DEVINFO_DATA = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                if SetupDiEnumDeviceInfo(devs, index, &mut info) == 0 {
+                    break;
+                }
+                for property in [SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME] {
+                    let mut buf = [0u16; 256];
+                    let mut needed: u32 = 0;
+                    let mut ty: u32 = 0;
+                    if SetupDiGetDeviceRegistryPropertyW(
+                        devs,
+                        &info,
+                        property,
+                        &mut ty,
+                        buf.as_mut_ptr() as *mut u8,
+                        (buf.len() * 2) as u32,
+                        &mut needed,
+                    ) != 0
+                    {
+                        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                        let name = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+                        // One entry per device instance: two identical
+                        // cards are two adapters. Only stop at a name
+                        // that was actually accepted.
+                        if !name.is_empty() && !is_virtual_gpu(&name) {
+                            out.push(name);
+                            break;
+                        }
+                    }
+                }
+            }
+            SetupDiDestroyDeviceInfoList(devs);
+        }
+        out
+    }
+
+    /// Physical cores and hybrid split from the processor topology query.
+    /// Efficiency class: a higher class is the more performant core type.
+    fn cpu_topology() -> (Option<u32>, Option<u32>, Option<u32>) {
+        use windows_sys::Win32::System::SystemInformation::{
+            GetLogicalProcessorInformationEx, RelationProcessorCore,
+        };
+        unsafe {
+            let mut len: u32 = 0;
+            GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len);
+            if len == 0 || len > 1024 * 1024 {
+                return (None, None, None);
+            }
+            let mut buf = vec![0u8; len as usize];
+            if GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                buf.as_mut_ptr() as *mut _,
+                &mut len,
+            ) == 0
+            {
+                return (None, None, None);
+            }
+            let mut cores = 0u32;
+            let mut classes: Vec<u8> = Vec::new();
+            let mut offset = 0usize;
+            while offset + 8 <= buf.len() {
+                let size = u32::from_le_bytes([
+                    buf[offset + 4],
+                    buf[offset + 5],
+                    buf[offset + 6],
+                    buf[offset + 7],
+                ]) as usize;
+                if size < 8 || offset + size > buf.len() {
+                    break;
+                }
+                // PROCESSOR_RELATIONSHIP follows the 8-byte header; its
+                // EfficiencyClass byte is at offset 1 of that structure.
+                if size > 9 {
+                    classes.push(buf[offset + 9]);
+                }
+                cores += 1;
+                offset += size;
+            }
+            if cores == 0 {
+                return (None, None, None);
+            }
+            let distinct: Vec<u8> = {
+                let mut v = classes.clone();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            if distinct.len() > 1 {
+                let top = *distinct.iter().max().unwrap();
+                let perf = classes.iter().filter(|c| **c == top).count() as u32;
+                (Some(cores), Some(perf), Some(cores - perf))
+            } else {
+                (Some(cores), None, None)
+            }
+        }
+    }
+
+    pub fn detect_with_config(cfg: &Config) -> Hardware {
+        let bios = "HARDWARE\\DESCRIPTION\\System\\BIOS";
+        let manufacturer = reg_read_string("HKLM", bios, "SystemManufacturer")
+            .or_else(|| reg_read_string("HKLM", bios, "BaseBoardManufacturer"))
+            .unwrap_or_else(|| "Unknown".into());
+        let model = reg_read_string("HKLM", bios, "SystemProductName")
+            .or_else(|| reg_read_string("HKLM", bios, "BaseBoardProduct"))
+            .unwrap_or_else(|| "Unknown model".into());
+        let cpu = reg_read_string(
+            "HKLM",
+            "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            "ProcessorNameString",
+        )
+        .unwrap_or_else(|| "Unknown CPU".into());
+        let logical =
+            reg_subkeys("HKLM", "HARDWARE\\DESCRIPTION\\System\\CentralProcessor").len() as u32;
+        let hybrid = hybrid_cpu_hint(&cpu);
+        // GPUs from display class registry (no driver query, never wakes dGPU).
+        let class =
+            "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        let mut registry_gpus: Vec<(String, Option<u64>)> = Vec::new();
+        for sub in reg_subkeys("HKLM", class) {
+            if sub.chars().all(|c| c.is_ascii_digit()) {
+                let key = format!("{class}\\{sub}");
+                if let Some(desc) = reg_read_string("HKLM", &key, "DriverDesc") {
+                    if is_virtual_gpu(&desc) {
+                        continue;
+                    }
+                    // Dedicated memory from the registry only: reading it
+                    // never wakes a sleeping discrete GPU.
+                    let vram_mb = match reg_read("HKLM", &key, "HardwareInformation.qwMemorySize") {
+                        Some(RegVal::Qword(bytes)) if bytes > 0 => Some(bytes / (1024 * 1024)),
+                        _ => match reg_read("HKLM", &key, "HardwareInformation.MemorySize") {
+                            Some(RegVal::Dword(bytes)) if bytes > 0 => {
+                                Some(bytes as u64 / (1024 * 1024))
+                            }
+                            _ => None,
+                        },
+                    };
+                    registry_gpus.push((desc, vram_mb));
+                }
+            }
+        }
+        // Present devices win over stale registry entries. When SetupAPI
+        // does not answer, the placeholder-filtered registry list is used.
+        let present = present_display_devices();
+        let gpus: Vec<String> = if present.is_empty() {
+            registry_gpus.iter().map(|(g, _)| g.clone()).collect()
+        } else {
+            present
+        };
+        let display_gpus_now = display_adapters();
+        let featured_now = featured_gpu_with_display(&gpus, &display_gpus_now);
+        let gpu_vram_mb = featured_now.as_ref().and_then(|featured| {
+            registry_gpus
+                .iter()
+                .find(|(g, _)| gpu_name_matches(g, featured))
+                .and_then(|(_, vram)| *vram)
+        });
+        let smbios = smbios_info();
+        let (sticks, speed) = (smbios.ram_sticks, smbios.ram_speed_mhz);
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        let ram_gb = unsafe {
+            if GlobalMemoryStatusEx(&mut mem) != 0 {
+                // Round to nearest GB: usable RAM is always a little under
+                // the installed size, truncation would report 15 for 16.
+                ((mem.ullTotalPhys + 512 * 1024 * 1024) / (1024 * 1024 * 1024)) as u32
+            } else {
+                0
+            }
+        };
+        let (hz, rates, display_width, display_height, display_mode_count) = display_info();
+        let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        let (battery, ac) = unsafe {
+            if GetSystemPowerStatus(&mut sps) != 0 {
+                let b = if sps.BatteryLifePercent == 255 {
+                    None
+                } else {
+                    Some(sps.BatteryLifePercent as u32)
+                };
+                let a = match sps.ACLineStatus {
+                    1 => Some(true),
+                    0 => Some(false),
+                    _ => None,
+                };
+                (b, a)
+            } else {
+                (None, None)
+            }
+        };
+        let nt = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let os_build = {
+            let build = reg_read_string("HKLM", nt, "CurrentBuild");
+            let ubr = match reg_read("HKLM", nt, "UBR") {
+                Some(RegVal::Dword(d)) => Some(d),
+                _ => None,
+            };
+            let display = reg_read_string("HKLM", nt, "DisplayVersion");
+            match (display, build, ubr) {
+                (Some(d), Some(b), Some(u)) => format!("Windows {d} (build {b}.{u})"),
+                (Some(d), Some(b), None) => format!("Windows {d} (build {b})"),
+                (None, Some(b), Some(u)) => format!("Windows build {b}.{u}"),
+                (None, Some(b), None) => format!("Windows build {b}"),
+                _ => "Windows (version unknown)".into(),
+            }
+        };
+        let os_edition = reg_read_string("HKLM", nt, "ProductName")
+            .or_else(|| reg_read_string("HKLM", nt, "EditionID"))
+            .unwrap_or_default();
+        let bios_version = reg_read_string("HKLM", bios, "BIOSVersion")
+            .or_else(|| reg_read_string("HKLM", bios, "SystemBiosVersion"))
+            .unwrap_or_default();
+        let bios_date = reg_read_string("HKLM", bios, "BIOSReleaseDate").unwrap_or_default();
+        let _ = cfg;
+        let mut notes = Vec::new();
+        // Battery presence: a reported percentage or a battery device both
+        // count. A desktop reports neither.
+        let has_battery = battery.is_some() || battery_device_present();
+        let kind = resolve_chassis(smbios.chassis, has_battery);
+        let battery_detail = if has_battery {
+            battery_detail()
+        } else {
+            BatteryDetail::default()
+        };
+        let battery_health = battery_detail.health_percent;
+        let (storage, storage_model, storage_capacity_gb, storage_bus) = system_drive_storage();
+        let schemes = list_schemes();
+        let power_plans: Vec<String> = schemes.iter().map(|(_, n)| n.clone()).collect();
+        let active_plan = active_scheme()
+            .and_then(|g| {
+                schemes
+                    .iter()
+                    .find(|(sg, _)| *sg == g)
+                    .map(|(_, n)| n.clone())
+            })
+            .unwrap_or_default();
+        let discovered_apps = discover_all_apps();
+        // Discharge watts only while on battery: read from the battery driver
+        // (IOCTL_BATTERY), which never touches the discrete GPU.
+        let discharge_watts = if ac == Some(false) {
+            battery_discharge_watts()
+        } else {
+            None
+        };
+        match kind {
+            ChassisKind::Desktop => notes.push(
+                "Desktop detected: no battery or lid. Battery, lid, brightness and Energy Saver settings are skipped with a reason.".into(),
+            ),
+            ChassisKind::Handheld => notes.push(
+                "Handheld detected: the full table is kept and the class is labelled.".into(),
+            ),
+            ChassisKind::Unknown => notes.push(
+                "Machine class could not be determined: safe fallback in use, labelled as unknown.".into(),
+            ),
+            ChassisKind::Laptop => {}
+        }
+        let (cpu_cores, cpu_perf_cores, cpu_eff_cores) = cpu_topology();
+        Hardware {
+            manufacturer,
+            model,
+            cpu: cpu.clone(),
+            logical_processors: logical,
+            hybrid_cpu_hint: hybrid,
+            gpus,
+            ram_total_gb: ram_gb,
+            ram_sticks: sticks,
+            ram_speed_mhz: speed,
+            display_gpus: display_gpus_now,
+            display_current_hz: hz,
+            display_rates_hz: rates,
+            cpu_cores,
+            cpu_perf_cores,
+            cpu_eff_cores,
+            gpu_vram_mb,
+            display_width,
+            display_height,
+            display_mode_count,
+            display_hdr: display_hdr(),
+            ram_type: smbios.ram_type.clone(),
+            ram_channels: smbios.ram_channels,
+            storage_model,
+            storage_capacity_gb,
+            storage_bus,
+            battery_design_mwh: battery_detail.design_mwh,
+            battery_full_mwh: battery_detail.full_mwh,
+            battery_cycles: battery_detail.cycles,
+            os_edition,
+            bios_version,
+            bios_date,
+            active_plan,
+            battery_percent: battery,
+            on_ac: ac,
+            os_build,
+            vendor_software: vendor_software(),
+            elevated: is_elevated(),
+            chassis: smbios.chassis,
+            chassis_kind: kind,
+            cpu_vendor: cpu_vendor(&cpu),
+            has_battery,
+            battery_health,
+            storage,
+            power_plans,
+            discovered_apps,
+            discharge_watts,
+            notes,
+        }
+    }
+
+    /// True when Windows reports a battery device at all. Uses the same
+    /// battery interface enumeration as the discharge read; never touches
+    /// the discrete GPU.
+    fn battery_device_present() -> bool {
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+        unsafe {
+            let devs = SetupDiGetClassDevsW(
+                &GUID_DEVICE_BATTERY,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            );
+            if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
+                return false;
+            }
+            let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+            iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            let found = SetupDiEnumDeviceInterfaces(
+                devs,
+                std::ptr::null(),
+                &GUID_DEVICE_BATTERY,
+                0,
+                &mut iface,
+            ) != 0;
+            SetupDiDestroyDeviceInfoList(devs);
+            found
+        }
+    }
+
+    #[derive(Default)]
+    struct BatteryDetail {
+        health_percent: Option<u32>,
+        design_mwh: Option<u32>,
+        full_mwh: Option<u32>,
+        cycles: Option<u32>,
+    }
+
+    /// Battery health, design/full capacity and cycle count from the battery
+    /// driver. Relative-capacity batteries report none of these honestly.
+    fn battery_detail() -> BatteryDetail {
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        unsafe {
+            let devs = SetupDiGetClassDevsW(
+                &GUID_DEVICE_BATTERY,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            );
+            if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
+                return BatteryDetail::default();
+            }
+            let mut result = BatteryDetail::default();
+            for index in 0..16u32 {
+                let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+                iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+                if SetupDiEnumDeviceInterfaces(
+                    devs,
+                    std::ptr::null(),
+                    &GUID_DEVICE_BATTERY,
+                    index,
+                    &mut iface,
+                ) == 0
+                {
+                    break;
+                }
+                let mut needed: u32 = 0;
+                SetupDiGetDeviceInterfaceDetailW(
+                    devs,
+                    &iface,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    std::ptr::null_mut(),
+                );
+                if needed == 0 || needed > 4096 {
+                    continue;
+                }
+                let mut raw = vec![0u8; needed as usize];
+                let detail = raw.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+                (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                if SetupDiGetDeviceInterfaceDetailW(
+                    devs,
+                    &iface,
+                    detail,
+                    needed,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    continue;
+                }
+                let h = CreateFileW(
+                    (*detail).DevicePath.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if h.is_null() || h == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut tag: u32 = 0;
+                let mut got: u32 = 0;
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_TAG,
+                    std::ptr::null(),
+                    0,
+                    &mut tag as *mut u32 as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 || tag == 0 {
+                    CloseHandle(h);
+                    continue;
+                }
+                let mut info: BATTERY_INFORMATION = std::mem::zeroed();
+                let mut q = BATTERY_QUERY_INFORMATION {
+                    BatteryTag: tag,
+                    InformationLevel: BatteryInformation,
+                    AtRate: 0,
+                };
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_INFORMATION,
+                    &mut q as *mut _ as *const _,
+                    std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of::<BATTERY_INFORMATION>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                CloseHandle(h);
+                if ok == 0 || (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
+                    continue;
+                }
+                if info.DesignedCapacity > 0 && info.FullChargedCapacity > 0 {
+                    let pct =
+                        (info.FullChargedCapacity as u64 * 100) / info.DesignedCapacity as u64;
+                    result = BatteryDetail {
+                        health_percent: Some(pct.min(100) as u32),
+                        design_mwh: Some(info.DesignedCapacity),
+                        full_mwh: Some(info.FullChargedCapacity),
+                        cycles: if info.CycleCount > 0 {
+                            Some(info.CycleCount)
+                        } else {
+                            None
+                        },
+                    };
+                    break;
+                }
+            }
+            SetupDiDestroyDeviceInfoList(devs);
+            result
+        }
+    }
+
+    /// System-drive storage facts from a storage query on the system
+    /// volume only: model, bus and capacity. The registry driver-service
+    /// check is only a fallback for the bus class. Unknown stays unknown;
+    /// a model name is never used to guess a bus.
+    fn system_drive_storage() -> (StorageKind, String, Option<u64>, String) {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+        let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let volume = format!(r"\\.\{system_drive}");
+        let mut model = String::new();
+        let mut bus = String::new();
+        let mut kind = StorageKind::Unknown;
+        let mut capacity_gb: Option<u64> = None;
+        unsafe {
+            let h = CreateFileW(
+                wide(&volume).as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                // STORAGE_PROPERTY_QUERY { PropertyId=0 (device), QueryType=0 }
+                let query: [u32; 3] = [0, 0, 0];
+                let mut descriptor = vec![0u8; 1024];
+                let mut got: u32 = 0;
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    query.as_ptr() as *const _,
+                    (query.len() * 4) as u32,
+                    descriptor.as_mut_ptr() as *mut _,
+                    descriptor.len() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                if ok != 0 && got >= 36 {
+                    let offset = |at: usize| -> usize {
+                        u32::from_le_bytes([
+                            descriptor[at],
+                            descriptor[at + 1],
+                            descriptor[at + 2],
+                            descriptor[at + 3],
+                        ]) as usize
+                    };
+                    let text_at = |at: usize| -> String {
+                        if at == 0 || at >= got as usize {
+                            return String::new();
+                        }
+                        let end = descriptor[at..got as usize]
+                            .iter()
+                            .position(|b| *b == 0)
+                            .map(|n| at + n)
+                            .unwrap_or(got as usize);
+                        String::from_utf8_lossy(&descriptor[at..end])
+                            .trim()
+                            .to_string()
+                    };
+                    let vendor = text_at(offset(12));
+                    let product = text_at(offset(16));
+                    model = [vendor, product]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    // STORAGE_BUS_TYPE at descriptor offset 28.
+                    let bus_type = offset(28);
+                    // Seek-penalty query (PropertyId 7) separates a spinning
+                    // SATA disk from an SSD. Without an answer the SATA kind
+                    // stays unknown rather than guessed.
+                    let seek_query: [u32; 3] = [7, 0, 0];
+                    let mut seek = [0u8; 12];
+                    let mut seek_got: u32 = 0;
+                    let seek_ok = DeviceIoControl(
+                        h,
+                        IOCTL_STORAGE_QUERY_PROPERTY,
+                        seek_query.as_ptr() as *const _,
+                        (seek_query.len() * 4) as u32,
+                        seek.as_mut_ptr() as *mut _,
+                        seek.len() as u32,
+                        &mut seek_got,
+                        std::ptr::null_mut(),
+                    );
+                    let incurs_seek = if seek_ok != 0 && seek_got >= 9 {
+                        Some(seek[8] != 0)
+                    } else {
+                        None
+                    };
+                    (kind, bus) = match bus_type {
+                        17 => (StorageKind::Nvme, "NVMe".to_string()),
+                        11 => (
+                            match incurs_seek {
+                                Some(true) => StorageKind::Hdd,
+                                Some(false) => StorageKind::Sata,
+                                None => StorageKind::Unknown,
+                            },
+                            "SATA".to_string(),
+                        ),
+                        3 => (
+                            match incurs_seek {
+                                Some(true) => StorageKind::Hdd,
+                                Some(false) => StorageKind::Sata,
+                                None => StorageKind::Unknown,
+                            },
+                            "ATA".to_string(),
+                        ),
+                        7 => (StorageKind::Unknown, "USB".to_string()),
+                        10 => (StorageKind::Unknown, "SAS".to_string()),
+                        16 => (StorageKind::Unknown, "RAID".to_string()),
+                        _ => (StorageKind::Unknown, String::new()),
+                    };
+                }
+                let mut length: i64 = 0;
+                let mut got2: u32 = 0;
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_DISK_GET_LENGTH_INFO,
+                    std::ptr::null(),
+                    0,
+                    &mut length as *mut i64 as *mut _,
+                    8,
+                    &mut got2,
+                    std::ptr::null_mut(),
+                );
+                if ok != 0 && length > 0 {
+                    capacity_gb = Some((length as u64) / 1_000_000_000);
+                }
+                CloseHandle(h);
+            }
+        }
+        if kind == StorageKind::Unknown && bus.is_empty() {
+            // Fallback: driver service of disk class entries. This can name
+            // a bus class, never a model or a capacity.
+            let class =
+                r"SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}";
+            let entries: Vec<String> = reg_subkeys("HKLM", class)
+                .into_iter()
+                .filter(|sub| sub.chars().all(|c| c.is_ascii_digit()))
+                .collect();
+            // With several disks, another drive's service must never
+            // label the system drive. One entry only, or unknown.
+            if entries.len() != 1 {
+                return (kind, model, capacity_gb, bus);
+            }
+            let mut saw_sata = false;
+            let mut saw_hdd = false;
+            for sub in entries {
+                if !sub.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let key = format!("{class}\\{sub}");
+                let svc = reg_read_string("HKLM", &key, "Service")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if svc.contains("stornvme") {
+                    kind = StorageKind::Nvme;
+                    bus = "NVMe (driver service)".into();
+                    break;
+                }
+                if svc.contains("storahci") {
+                    saw_sata = true;
+                }
+                if let Some(RegVal::Dword(1)) = reg_read("HKLM", &key, "Rotational") {
+                    saw_hdd = true;
+                }
+            }
+            if kind == StorageKind::Unknown {
+                if saw_hdd {
+                    kind = StorageKind::Hdd;
+                } else if saw_sata {
+                    kind = StorageKind::Sata;
+                    bus = "SATA (driver service)".into();
+                }
+            }
+        }
+        (kind, model, capacity_gb, bus)
+    }
+
+    /// Battery discharge power in watts, from IOCTL_BATTERY_QUERY_STATUS.
+    /// Talks to the battery driver only: no GPU contact, no NVML, no
+    /// nvidia-smi. Returns None when the battery does not report a rate or
+    /// uses relative-capacity units (where the rate is not mW).
+    fn battery_discharge_watts() -> Option<f32> {
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        unsafe {
+            let devs = SetupDiGetClassDevsW(
+                &GUID_DEVICE_BATTERY,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            );
+            if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
+                return None;
+            }
+            let mut result = None;
+            for index in 0..16u32 {
+                let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+                iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+                if SetupDiEnumDeviceInterfaces(
+                    devs,
+                    std::ptr::null(),
+                    &GUID_DEVICE_BATTERY,
+                    index,
+                    &mut iface,
+                ) == 0
+                {
+                    break;
+                }
+                // Two-call sizing for the device interface path.
+                let mut needed: u32 = 0;
+                SetupDiGetDeviceInterfaceDetailW(
+                    devs,
+                    &iface,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    std::ptr::null_mut(),
+                );
+                if needed == 0 || needed > 4096 {
+                    continue;
+                }
+                let mut raw = vec![0u8; needed as usize];
+                let detail = raw.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+                // cbSize is the fixed header size, not the whole buffer.
+                (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                if SetupDiGetDeviceInterfaceDetailW(
+                    devs,
+                    &iface,
+                    detail,
+                    needed,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    continue;
+                }
+                let path_ptr = (*detail).DevicePath.as_ptr();
+                let h = CreateFileW(
+                    path_ptr,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if h.is_null() || h == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut tag: u32 = 0;
+                let mut got: u32 = 0;
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_TAG,
+                    std::ptr::null(),
+                    0,
+                    &mut tag as *mut u32 as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 || tag == 0 {
+                    CloseHandle(h);
+                    continue;
+                }
+                let mut info: BATTERY_INFORMATION = std::mem::zeroed();
+                let mut q = BATTERY_QUERY_INFORMATION {
+                    BatteryTag: tag,
+                    InformationLevel: BatteryInformation,
+                    AtRate: 0,
+                };
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_INFORMATION,
+                    &mut q as *mut _ as *const _,
+                    std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of::<BATTERY_INFORMATION>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 || (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
+                    CloseHandle(h);
+                    continue;
+                }
+                let mut wait = BATTERY_WAIT_STATUS {
+                    BatteryTag: tag,
+                    Timeout: 0,
+                    PowerState: 0,
+                    LowCapacity: 0,
+                    HighCapacity: 0,
+                };
+                let mut status: BATTERY_STATUS = std::mem::zeroed();
+                let ok = DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_STATUS,
+                    &mut wait as *mut _ as *const _,
+                    std::mem::size_of::<BATTERY_WAIT_STATUS>() as u32,
+                    &mut status as *mut _ as *mut _,
+                    std::mem::size_of::<BATTERY_STATUS>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                CloseHandle(h);
+                if ok == 0 {
+                    continue;
+                }
+                let rate = status.Rate as u32;
+                if rate == BATTERY_UNKNOWN_RATE {
+                    continue;
+                }
+                // Rate is mW: negative while discharging.
+                if status.PowerState & BATTERY_DISCHARGING != 0 && status.Rate < 0 {
+                    result = Some((-status.Rate as f32) / 1000.0);
+                    break;
+                }
+            }
+            SetupDiDestroyDeviceInfoList(devs);
+            result
+        }
+    }
+
+    // ---------- power schemes ----------
+    fn active_scheme() -> Option<Guid> {
+        unsafe {
+            let mut ptr: *mut Guid = std::ptr::null_mut();
+            if PowerGetActiveScheme(std::ptr::null_mut(), &mut ptr) != 0 || ptr.is_null() {
+                return None;
+            }
+            let g = *ptr;
+            LocalFree(ptr as *mut _);
+            Some(g)
+        }
+    }
+
+    fn scheme_name(g: &Guid) -> String {
+        unsafe {
+            let mut buf = vec![0u8; 512];
+            let mut len = buf.len() as u32;
+            let mut rc = PowerReadFriendlyName(
+                std::ptr::null_mut(),
+                g,
+                std::ptr::null(),
+                std::ptr::null(),
+                buf.as_mut_ptr(),
+                &mut len,
+            );
+            if rc == ERROR_MORE_DATA && len as usize > buf.len() {
+                buf = vec![0u8; len as usize];
+                rc = PowerReadFriendlyName(
+                    std::ptr::null_mut(),
+                    g,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    buf.as_mut_ptr(),
+                    &mut len,
+                );
+            }
+            if rc != 0 {
+                return String::new();
+            }
+            let u16s: Vec<u16> = buf[..(len as usize).min(buf.len())]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+                .trim_end_matches('\0')
+                .to_string()
+        }
+    }
+
+    fn list_schemes() -> Vec<(Guid, String)> {
+        let mut out = Vec::new();
+        unsafe {
+            for i in 0..256u32 {
+                let mut buf = [0u8; 16];
+                let mut len = 16u32;
+                let rc = PowerEnumerate(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ACCESS_SCHEME,
+                    i,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                );
+                if rc != 0 {
+                    break;
+                }
+                if len != 16 {
+                    continue;
+                }
+                let g = std::ptr::read_unaligned(buf.as_ptr() as *const Guid);
+                out.push((g, scheme_name(&g)));
+            }
+        }
+        out
+    }
+
+    fn read_power(scheme: &Guid, s: &PowerSetting) -> Option<(u32, u32)> {
+        unsafe {
+            let sub = Guid::parse(s.subgroup);
+            let set = Guid::parse(s.setting);
+            let (mut ac, mut dc) = (0u32, 0u32);
+            let r1 = PowerReadACValueIndex(std::ptr::null_mut(), scheme, &sub, &set, &mut ac);
+            let r2 = PowerReadDCValueIndex(std::ptr::null_mut(), scheme, &sub, &set, &mut dc);
+            if r1 == 0 && r2 == 0 {
+                Some((ac, dc))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn write_power(scheme: &Guid, s: &PowerSetting) -> Result<(), String> {
+        unsafe {
+            let sub = Guid::parse(s.subgroup);
+            let set = Guid::parse(s.setting);
+            let r1 = PowerWriteACValueIndex(std::ptr::null_mut(), scheme, &sub, &set, s.ac);
+            let r2 = PowerWriteDCValueIndex(std::ptr::null_mut(), scheme, &sub, &set, s.dc);
+            if r1 == 0 && r2 == 0 {
+                Ok(())
+            } else {
+                Err(format!("powrprof write AC={r1} DC={r2}"))
+            }
+        }
+    }
+
+    fn set_power_mode_vote(mode: Mode) -> Result<(), String> {
+        // Windows 11 Power Mode API, resolved dynamically: absent on Win10.
+        unsafe {
+            let dll = LoadLibraryW(wide("powrprof.dll").as_ptr());
+            if dll.is_null() {
+                return Err("powrprof.dll load failed".into());
+            }
+            type SetMode = unsafe extern "system" fn(*const Guid) -> u32;
+            // Resolve both exports and check for null before transmuting: a
+            // null pointer is not a valid function pointer, and Windows 10
+            // does not have these exports at all.
+            let resolve = |name: &std::ffi::CStr| -> Option<SetMode> {
+                // GetProcAddress returns Option in windows-sys 0.61: None means
+                // the export does not exist on this Windows build.
+                GetProcAddress(dll, name.as_ptr() as *const u8).map(|p| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, SetMode>(p)
+                })
+            };
+            let ac_fn = resolve(c"PowerSetUserConfiguredACPowerMode");
+            let dc_fn = resolve(c"PowerSetUserConfiguredDCPowerMode");
+            let guid = Guid::parse(match mode {
+                Mode::Maximum => POWER_MODE_BEST_PERFORMANCE,
+                Mode::Efficient => POWER_MODE_BEST_EFFICIENCY,
+            });
+            match (ac_fn, dc_fn) {
+                (Some(a), Some(d)) => {
+                    let (r1, r2) = (a(&guid), d(&guid));
+                    FreeLibrary(dll);
+                    if r1 == 0 && r2 == 0 {
+                        Ok(())
+                    } else {
+                        Err(format!("Power Mode vote AC={r1} DC={r2}"))
+                    }
+                }
+                _ => {
+                    FreeLibrary(dll);
+                    Err("Power Mode API absent (Windows 10): vote skipped".into())
+                }
+            }
+        }
+    }
+
+    /// Do all readable values of `mode` match on `scheme`?
+    fn mode_values_match(scheme: &Guid, mode: Mode, cfg: &Config, kind: ChassisKind) -> bool {
+        settings_for_chassis(mode, cfg, kind)
+            .0
+            .iter()
+            .all(|s| match read_power(scheme, s) {
+                Some((ac, dc)) => ac == s.ac && dc == s.dc,
+                None => s.class1, // absent P-core copies do not count as drift
+            })
+    }
+
+    pub fn current_mode(cfg: &Config, kind: ChassisKind) -> CurrentMode {
+        let Some(active) = active_scheme() else {
+            return CurrentMode::Unknown;
+        };
+        let name = scheme_name(&active);
+        let max_match = name == Mode::Maximum.plan_name()
+            && mode_values_match(&active, Mode::Maximum, cfg, kind);
+        let eff_match = name == Mode::Efficient.plan_name()
+            && mode_values_match(&active, Mode::Efficient, cfg, kind);
+        classify_current(&name, max_match, eff_match)
+    }
+
+    // ---------- snapshot / rollback ----------
+    /// (overlay GUID, subgroup GUID, setting GUID, previous AC/DC).
+    type OverlayEntry = (String, String, String, Option<(u32, u32)>);
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Snapshot {
+        /// Mode whose apply created this backup ("Maximum"/"Efficient").
+        #[serde(default)]
+        mode: String,
+        prev_active_guid: String,
+        prev_active_name: String,
+        registry: Vec<SnapshotEntry>,
+        display_hz: u32,
+        /// GUID of the plan this apply created. Rollback deletes exactly
+        /// this plan and no other; empty in a legacy snapshot, where no
+        /// plan is deleted at all.
+        #[serde(default)]
+        created_plan_guid: String,
+        /// Every plan GUID this app created across re-applies that share
+        /// this snapshot. Rollback deletes exactly these, no others.
+        #[serde(default)]
+        created_plan_guids: Vec<String>,
+        /// Overlay processor values before the mirror, as
+        /// (overlay GUID, subgroup GUID, setting GUID, previous AC/DC).
+        /// A None previous value was absent and cannot be deleted through
+        /// the power API, so it is reported instead of faked.
+        #[serde(default)]
+        overlay: Vec<OverlayEntry>,
+        /// True when this snapshot was recovered automatically: a mode
+        /// plan was active but the original backup was missing/unusable
+        /// (new folder/version), so the baseline is the state as found
+        /// and the rollback target is a known non-mode plan.
+        #[serde(default)]
+        recovered: bool,
+        /// Plain-language recovery note shown in steps and rollback.
+        #[serde(default)]
+        recovery_note: String,
+    }
+
+    fn backup_path_for(mode_label: &str) -> PathBuf {
+        backup_dir().join(format!("backup-{}.json", mode_label.to_ascii_lowercase()))
+    }
+
+    fn backup_pointer_path() -> PathBuf {
+        backup_dir().join("last-backup.txt")
+    }
+
+    fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
+        let snap: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        // A snapshot is untrusted data: validate the label, GUIDs and every
+        // registry entry against the allowlist before it can restore.
+        validate_snapshot(
+            &snap.mode,
+            &snap.prev_active_guid,
+            &snap.created_plan_guid,
+            &snap.registry,
+            snap.display_hz,
+        )
+        .map_err(|e| format!("Backup snapshot rejected: {e}. Nothing was rolled back."))?;
+        if snap.overlay.len() > 64 || snap.created_plan_guids.len() > 16 {
+            return Err(
+                "Backup snapshot rejected: it holds too many entries. Nothing was rolled back."
+                    .into(),
+            );
+        }
+        // Overlay entries may only name the processor settings this app
+        // itself mirrors, in the processor subgroup of a known overlay.
+        let processor_settings: Vec<&str> = [Mode::Maximum, Mode::Efficient]
+            .iter()
+            .flat_map(|m| power_settings(*m, &Config::default()))
+            .filter(|setting| setting.subgroup == SUB_PROCESSOR_GUID)
+            .map(|setting| setting.setting)
+            .collect();
+        for (overlay_guid, subgroup, setting, _) in &snap.overlay {
+            let overlay_ok = overlay_guid.eq_ignore_ascii_case(POWER_MODE_BEST_PERFORMANCE)
+                || overlay_guid.eq_ignore_ascii_case(POWER_MODE_BEST_EFFICIENCY);
+            if !overlay_ok
+                || !subgroup.eq_ignore_ascii_case(SUB_PROCESSOR_GUID)
+                || !processor_settings
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(setting))
+            {
+                return Err(
+                    "Backup snapshot rejected: overlay entry is not recognised. Nothing was rolled back."
+                        .into(),
+                );
+            }
+        }
+        Ok(snap)
+    }
+
+    fn load_snapshot() -> Result<(Snapshot, PathBuf), String> {
+        // Only the snapshot a pointer names is valid. A per-mode backup file
+        // left behind by an earlier apply is not a rollback target: rolling it
+        // back would undo a different apply than the one the user sees.
+        // Search the stable backup folder first, then the legacy
+        // beside-the-exe folder (migration): a broken pointer in one
+        // folder must never block a good backup in the other.
+        let mut errors: Vec<String> = Vec::new();
+        for dir in backup_dirs() {
+            let pointer = dir.join("last-backup.txt");
+            if let Ok(mode_label) = std::fs::read_to_string(&pointer) {
+                let label = mode_label.trim();
+                if label == "Maximum" || label == "Efficient" {
+                    let path = dir.join(format!("backup-{}.json", label.to_ascii_lowercase()));
+                    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+                        errors
+                            .push("Backup snapshot is implausibly large and was rejected.".into());
+                        continue;
+                    }
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => match parse_snapshot(&text) {
+                            Ok(snap) => {
+                                if !snap.mode.is_empty() && snap.mode != label {
+                                    errors.push(format!(
+                                        "Backup pointer names {label} but the snapshot is for {}.",
+                                        snap.mode
+                                    ));
+                                    continue;
+                                }
+                                return Ok((snap, path));
+                            }
+                            Err(e) => errors.push(e),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            errors.push(format!(
+                                "The backup file named by the pointer is missing ({}).",
+                                path.display()
+                            ));
+                        }
+                        Err(e) => errors.push(format!("Backup could not be read: {e}")),
+                    }
+                } else if !label.is_empty() {
+                    errors.push(format!(
+                        "Backup pointer names '{label}', which is not a mode."
+                    ));
+                }
+            }
+            // Legacy single backup from an older version, same folder.
+            let legacy = dir.join("last-backup.json");
+            if let Ok(text) = std::fs::read_to_string(&legacy) {
+                match parse_snapshot(&text) {
+                    Ok(snap) => return Ok((snap, legacy)),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        if errors.is_empty() {
+            Err("No backup snapshot found yet. Apply a mode first.".into())
+        } else {
+            Err(format!("{} Nothing was rolled back.", errors.join(" ")))
+        }
+    }
+
+    pub fn snapshot_usable() -> bool {
+        load_snapshot().is_ok()
+    }
+
+    pub fn rollback_last() -> Result<String, String> {
+        // Elevation preflight before any mutation: a non-admin rollback
+        // must not half-restore HKCU/display and then fail on HKLM.
+        if !is_elevated() {
+            return Err(
+                "Rollback needs administrator rights, so nothing was changed. Use 'Relaunch as administrator', then roll back again."
+                    .into(),
+            );
+        }
+        let (snap, snap_path) = load_snapshot()?;
+        let mut notes = Vec::new();
+        let mut restored = 0usize;
+        for (hive_name, key, value, old) in &snap.registry {
+            let rc = match old {
+                Some(v) => reg_write(hive_name, key, value, v),
+                None => reg_delete_value(hive_name, key, value),
+            };
+            match rc {
+                Ok(()) => restored += 1,
+                Err(e) => notes.push(format!("registry {key}\\{value} restore error {e}")),
+            }
+        }
+        // Restore the snapshotted overlay processor values.
+        let mut overlay_restored = 0usize;
+        let mut overlay_absent = 0usize;
+        for (overlay_guid, subgroup, setting, previous) in &snap.overlay {
+            match previous {
+                Some((ac, dc)) => {
+                    let overlay = Guid::parse(overlay_guid);
+                    let sub = Guid::parse(subgroup);
+                    let set = Guid::parse(setting);
+                    let r1 = unsafe {
+                        PowerWriteACValueIndex(std::ptr::null_mut(), &overlay, &sub, &set, *ac)
+                    };
+                    let r2 = unsafe {
+                        PowerWriteDCValueIndex(std::ptr::null_mut(), &overlay, &sub, &set, *dc)
+                    };
+                    if r1 == 0 && r2 == 0 {
+                        overlay_restored += 1;
+                    } else {
+                        notes.push(format!("overlay value restore error AC={r1} DC={r2}"));
+                    }
+                }
+                None => overlay_absent += 1,
+            }
+        }
+        let mut display_note = String::new();
+        if snap.display_hz > 0 {
+            match set_refresh(snap.display_hz) {
+                Ok(()) => display_note = format!("Display restored to {} Hz.", snap.display_hz),
+                // Non-fatal: a rate the panel no longer offers must not
+                // block backup consumption forever.
+                Err(e) => {
+                    display_note = format!(
+                        "Display rate {} Hz could not be restored ({e}); left as is.",
+                        snap.display_hz
+                    )
+                }
+            }
+        }
+        // Reactivate the previous plan, then verify it really is active.
+        // If that plan was deleted since the snapshot, fall back to
+        // Balanced instead of dead-ending every retry.
+        let mut prev = Guid::parse(&snap.prev_active_guid);
+        let mut prev_name = snap.prev_active_name.clone();
+        if !list_schemes().iter().any(|(g, _)| *g == prev) {
+            prev = Guid::parse(BALANCED_GUID);
+            prev_name = format!(
+                "Balanced (previous plan '{}' no longer exists)",
+                snap.prev_active_name
+            );
+        }
+        let rc = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &prev) };
+        if rc != 0 {
+            notes.push(format!(
+                "reactivate previous plan '{}' error {rc}",
+                prev_name
+            ));
+        } else if active_scheme() != Some(prev) {
+            notes.push(format!(
+                "previous plan '{}' did not become active",
+                prev_name
+            ));
+        }
+        // Delete only the exact plans this app created, by GUID, and
+        // only when every restore above succeeded: on a partial
+        // rollback the created plan stays, so retrying starts from the
+        // same state the message describes. A legacy snapshot names no
+        // created plan, so nothing is deleted for it.
+        if notes.is_empty() {
+            let mut created_guids: Vec<String> = snap.created_plan_guids.clone();
+            if !snap.created_plan_guid.is_empty()
+                && !created_guids.contains(&snap.created_plan_guid)
+            {
+                created_guids.push(snap.created_plan_guid.clone());
+            }
+            for guid_text in &created_guids {
+                let created = Guid::parse(guid_text);
+                if active_scheme() != Some(created)
+                    && list_schemes().iter().any(|(g, _)| *g == created)
+                {
+                    let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &created) };
+                    if rc != 0 {
+                        notes.push(format!("delete created mode plan error {rc}"));
+                    }
+                }
+            }
+        }
+        if notes.is_empty() {
+            // Backup consumed: the Roll back button disables until the
+            // next apply writes a fresh snapshot.
+            // Only the consumed snapshot's pointer: another folder's
+            // backup stays reachable.
+            if let Some(parent) = snap_path.parent() {
+                let _ = std::fs::remove_file(parent.join("last-backup.txt"));
+            }
+            let _ = std::fs::remove_file(&snap_path);
+            // Only the consumed backup is removed; an unrelated legacy
+            // file is not this rollback's to delete.
+            Ok(format!(
+                "Rolled back to plan '{}'. {restored} registry value(s) and {overlay_restored} overlay value(s) restored{}. {display_note}{}{} Not restored: the Windows Power Mode vote and any vendor profile state; re-apply a mode or pick a Power Mode in Windows Settings to reset the vote.",
+                prev_name,
+                if overlay_absent > 0 {
+                    format!(" ({overlay_absent} overlay value(s) were absent before and cannot be deleted through the power API)")
+                } else {
+                    String::new()
+                },
+                if snap.recovered {
+                    " This backup was recovered automatically, so registry/overlay values were restored to the state as found, not to before the first apply."
+                } else {
+                    ""
+                },
+                if snap.recovery_note.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", snap.recovery_note)
+                }
+            ))
+        } else {
+            Err(format!(
+                "Rollback partial: {} of {} registry values restored, then: {}. The backup was kept so you can try again.",
+                restored,
+                snap.registry.len(),
+                notes.join("; ")
+            ))
+        }
+    }
+
+    // ---------- registry mode layer ----------
+    fn push_unique_ci(list: &mut Vec<String>, path: String) {
+        if !list.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            list.push(path);
+        }
+    }
+
+    /// GPU preference writes from generic discovery: browsers and chat apps
+    /// go to the integrated GPU in Efficient, launchers and games stay on the
+    /// discrete GPU in both modes. Nothing is hardcoded to one person's apps:
+    /// an entry is written only for an app that was actually found, and the
+    /// user's own lists in the config are honoured on top.
+    fn gpu_pref_writes(mode: Mode, cfg: &Config, hw: &Hardware) -> (Vec<RegWrite>, Vec<String>) {
+        if !cfg.apply_gpu_preferences || !hw.has_discrete_gpu() {
+            // One adapter: a per-app preference has nothing to choose
+            // between, so nothing is written (as the scan promises).
+            return (Vec::new(), Vec::new());
+        }
+        let key = r"Software\Microsoft\DirectX\UserGpuPreferences";
+        let mut w: Vec<RegWrite> = Vec::new();
+        let mut warnings = Vec::new();
+        let discovered = discover_all_apps();
+        let mut add = |path: &str, pref: u32, label: String| {
+            if !w.iter().any(|x| x.value.eq_ignore_ascii_case(path)) {
+                w.push(RegWrite {
+                    hive: "HKCU",
+                    key: key.into(),
+                    value: path.to_string(),
+                    val: Some(RegVal::Str(format!("GpuPreference={pref};"))),
+                    label,
+                });
+            }
+        };
+        // User pins first: an explicit pin in the config beats the
+        // category default for the same exe.
+        for name in &cfg.high_performance_gpu_apps {
+            let found = find_exe_candidates(name);
+            if found.is_empty() {
+                warnings.push(format!(
+                    "{name} was not found in Program Files, LocalAppData Programs or the startup entries, so no discrete-GPU pin was written for it."
+                ));
+            }
+            for p in found {
+                add(&p, 2, format!("GPU preference 2 (discrete): {p}"));
+            }
+        }
+        // Preference 1 only means "integrated" when an integrated GPU
+        // actually exists alongside the discrete one. Two discrete cards
+        // get the system default, never a fake integrated pin.
+        let real = real_gpus(&hw.gpus);
+        let hybrid = real.iter().any(|g| is_integrated_gpu(g))
+            && real
+                .iter()
+                .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
+        for app in &discovered {
+            if app.category.prefers_discrete() {
+                add(
+                    &app.path,
+                    2,
+                    format!("GPU preference 2 (discrete): {}", app.path),
+                );
+            } else if mode == Mode::Efficient && hybrid {
+                add(
+                    &app.path,
+                    1,
+                    format!("GPU preference 1 (integrated): {}", app.path),
+                );
+            } else {
+                // Maximum resets browsers/chat to the system default, so an
+                // Efficient integrated pin never survives into Maximum.
+                add(
+                    &app.path,
+                    0,
+                    format!("GPU preference 0 (system default): {}", app.path),
+                );
+            }
+        }
+        (w, warnings)
+    }
+
+    /// Find an exe by name in the standard install roots and the startup
+    /// entries. Generic: Program Files, Program Files (x86), LocalAppData
+    /// Programs, plus any startup Run entry that names the exe. No drive
+    /// letters or personal folders are assumed.
+    fn find_exe_candidates(name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        // Startup Run entries first: an exact exe path, no disk walk needed.
+        let lookup = |k: &str| std::env::var(k).ok();
+        for hive_name in ["HKCU", "HKLM"] {
+            let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+            for value in reg_value_names(hive_name, run) {
+                if let Some(cmd) = reg_read_string(hive_name, run, &value) {
+                    if let Some(exe) = extract_exe_path(&cmd, &lookup) {
+                        let file = Path::new(&exe)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if file.eq_ignore_ascii_case(name) && Path::new(&exe).is_file() {
+                            push_unique_ci(&mut out, exe);
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            for root in [
+                env("ProgramFiles"),
+                env("ProgramFiles(x86)"),
+                if env("LocalAppData").is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\\Programs", env("LocalAppData"))
+                },
+            ] {
+                if root.is_empty() {
+                    continue;
+                }
+                walk_for_exe(Path::new(&root), 3, name, &mut out, &mut 20_000);
+                if !out.is_empty() {
+                    break;
+                }
+            }
+        }
+        out.sort();
+        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        out.truncate(8);
+        out
+    }
+
+    fn walk_for_exe(dir: &Path, depth: u32, name: &str, out: &mut Vec<String>, budget: &mut u32) {
+        if depth == 0 || *budget == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut subdirs = Vec::new();
+        for e in entries.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let p = e.path();
+            if p.is_dir() {
+                subdirs.push(p);
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+            {
+                push_unique_ci(out, p.display().to_string());
+            }
+        }
+        for d in subdirs {
+            walk_for_exe(&d, depth - 1, name, out, budget);
+        }
+    }
+
+    // ---------- apply ----------
+    pub fn apply(
+        mode: Mode,
+        cfg: &Config,
+        _hw_hint: &Hardware,
+        progress: &mut dyn FnMut(String, f32),
+    ) -> Report {
+        let mut report = Report {
+            mode: mode.label().into(),
+            ..Default::default()
+        };
+        let step = |report: &mut Report, name: &str, ok: bool, detail: String| {
+            report.steps.push(Step {
+                name: name.into(),
+                ok,
+                detail,
+                summary: false,
+            });
+        };
+        // A summary step restates failures already named by leaf steps.
+        let summary = |report: &mut Report, name: &str, ok: bool, detail: String| {
+            report.steps.push(Step {
+                name: name.into(),
+                ok,
+                detail,
+                summary: true,
+            });
+        };
+        progress(format!("Preparing {}...", mode.label()), 0.03);
+
+        // Fresh hardware state at apply time: AC source, elevation, panel
+        // rates may have changed since startup.
+        let hw = detect_with_config(cfg);
+        if mode == Mode::Maximum && hw.on_ac == Some(false) {
+            report
+                .manual
+                .push("You are on battery: Maximum drains fast. Plug in for real maximum.".into());
+            step(
+                &mut report,
+                "Power source",
+                true,
+                "On battery. Maximum was applied anyway at your confirmation.".into(),
+            );
+        }
+        if !hw.elevated {
+            // Hard block, not a partial apply: half-applied modes are worse
+            // than a clear stop.
+            step(&mut report, "Administrator", false,
+                "Not running as administrator, so nothing was changed. Use 'Relaunch as administrator', then apply again.".into());
+            report
+                .manual
+                .push("Relaunch as administrator, then apply the mode again.".into());
+            report.finished_at = now_string();
+            progress("Blocked: administrator required".into(), 1.0);
+            return report;
+        }
+
+        // 1. Backup snapshot before changing anything. Abort if the previous
+        //    plan or any registry value cannot be read: an incomplete backup
+        //    would make rollback destructive.
+        let prev = match active_scheme() {
+            Some(g) => g,
+            None => {
+                step(
+                    &mut report,
+                    "Backup snapshot",
+                    false,
+                    "The active power plan could not be read. Aborted, nothing changed.".into(),
+                );
+                report.finished_at = now_string();
+                return report;
+            }
+        };
+        let prev_name = scheme_name(&prev);
+        report.prev_plan_name = prev_name.clone();
+        report.prev_plan_guid = prev.to_string();
+        let (edge_major, edge_detail) = edge_info();
+        let reg_plan = registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        let startup = startup_writes(mode, cfg, &|hive_name, run, app| {
+            reg_read(hive_name, run, app).is_some()
+        });
+        let (gpu, gpu_warnings) = gpu_pref_writes(mode, cfg, &hw);
+        // Re-applying while one of this app's mode plans is active must
+        // preserve the original snapshot: rollback still lands on the state
+        // before the first apply, not on the mode being replaced. If that
+        // snapshot is missing/unusable here (new folder or version, backup
+        // deleted), self-heal instead of dead-ending: snapshot the current
+        // state as the baseline and roll back to a known non-mode plan.
+        let prev_is_mode_plan =
+            prev_name == Mode::Maximum.plan_name() || prev_name == Mode::Efficient.plan_name();
+        let (loaded, load_error) = if prev_is_mode_plan {
+            match load_snapshot() {
+                Ok((snap, _)) => (Some(snap), String::new()),
+                Err(e) => (None, e),
+            }
+        } else {
+            (None, String::new())
+        };
+        let schemes: Vec<(String, String)> = list_schemes()
+            .iter()
+            .map(|(g, name)| (g.to_string(), name.clone()))
+            .collect();
+        let mut recovery: Option<(String, String, String)> = None;
+        let preserving = match plan_backup(&prev_name, loaded.is_some(), &schemes) {
+            BackupPlan::Fresh => None,
+            BackupPlan::Preserve => loaded,
+            BackupPlan::Recover {
+                target_guid,
+                target_name,
+            } => {
+                let note = format!(
+                    "Recovered automatically: '{}' was active but its backup was not usable in this folder ({load_error}) Current registry, overlay and display state was snapshotted as the baseline and rollback will return to '{}'. The state before the first apply cannot be restored from here, and the old mode plan is left in place.",
+                    prev_name, target_name
+                );
+                step(&mut report, "Backup recovery", true, note.clone());
+                report.manual.push(format!(
+                    "Backup recovered automatically. Rollback returns to '{}' with the registry/overlay state as found; it cannot restore the state before the first apply.",
+                    target_name
+                ));
+                recovery = Some((target_guid, target_name, note));
+                None
+            }
+            BackupPlan::Abort { reason } => {
+                step(&mut report, "Backup snapshot", false, reason);
+                report.finished_at = now_string();
+                return report;
+            }
+        };
+        let snap = match preserving {
+            Some(mut original) => {
+                original.mode = mode.label().into();
+                // Merge coverage for writes this apply adds that the
+                // original snapshot never saw (mode switch, new apps):
+                // their current values are still the pre-apply values.
+                for w in reg_plan.iter().chain(startup.iter()).chain(gpu.iter()) {
+                    let known = original.registry.iter().any(|(h, k, v, _)| {
+                        h == w.hive && k.eq_ignore_ascii_case(&w.key) && v == &w.value
+                    });
+                    if !known {
+                        match reg_read_ex(w.hive, &w.key, &w.value) {
+                            Ok(old) => original.registry.push((
+                                w.hive.to_string(),
+                                w.key.clone(),
+                                w.value.clone(),
+                                old,
+                            )),
+                            Err(e) => {
+                                step(&mut report, "Backup snapshot", false, format!(
+                                    "Registry value {} {}\\{} could not be read (error {e}), so a safe backup is impossible. Aborted, nothing changed.",
+                                    w.hive, w.key, w.value
+                                ));
+                                report.finished_at = now_string();
+                                return report;
+                            }
+                        }
+                    }
+                }
+                // Cover both overlays: switching modes mirrors into the
+                // other overlay, which the original snapshot may lack.
+                let (settings_now, _) = settings_for_chassis(mode, cfg, hw.machine_kind());
+                for overlay_guid in [POWER_MODE_BEST_PERFORMANCE, POWER_MODE_BEST_EFFICIENCY] {
+                    let overlay = Guid::parse(overlay_guid);
+                    for setting in settings_now
+                        .iter()
+                        .filter(|setting| setting.subgroup == SUB_PROCESSOR_GUID)
+                    {
+                        let known = original.overlay.iter().any(|(o, sub, set, _)| {
+                            o.eq_ignore_ascii_case(overlay_guid)
+                                && sub.eq_ignore_ascii_case(setting.subgroup)
+                                && set.eq_ignore_ascii_case(setting.setting)
+                        });
+                        if !known {
+                            original.overlay.push((
+                                overlay_guid.to_string(),
+                                setting.subgroup.to_string(),
+                                setting.setting.to_string(),
+                                read_power(&overlay, setting),
+                            ));
+                        }
+                    }
+                }
+                original
+            }
+            None => {
+                let mut snapshot_registry = Vec::new();
+                for w in reg_plan.iter().chain(startup.iter()).chain(gpu.iter()) {
+                    match reg_read_ex(w.hive, &w.key, &w.value) {
+                        Ok(old) => snapshot_registry.push((
+                            w.hive.to_string(),
+                            w.key.clone(),
+                            w.value.clone(),
+                            old,
+                        )),
+                        Err(e) => {
+                            step(&mut report, "Backup snapshot", false, format!(
+                                "Registry value {} {}\\{} could not be read (error {e}), so a safe backup is impossible. Aborted, nothing changed.",
+                                w.hive, w.key, w.value
+                            ));
+                            report.finished_at = now_string();
+                            return report;
+                        }
+                    }
+                }
+                // Snapshot the overlay processor values the mirror will
+                // overwrite, so rollback restores them too. Mirroring
+                // without a snapshot was the unsafe option; this is why the
+                // mirror stays.
+                // Recovery baselines both overlays (the state as found may
+                // carry either mode's mirror); a fresh apply only needs
+                // the overlay it is about to mirror into.
+                let overlay_guids: Vec<&str> = if recovery.is_some() {
+                    vec![POWER_MODE_BEST_PERFORMANCE, POWER_MODE_BEST_EFFICIENCY]
+                } else {
+                    vec![match mode {
+                        Mode::Maximum => POWER_MODE_BEST_PERFORMANCE,
+                        Mode::Efficient => POWER_MODE_BEST_EFFICIENCY,
+                    }]
+                };
+                let (settings_now, _) = settings_for_chassis(mode, cfg, hw.machine_kind());
+                let mut overlay_snapshot: Vec<OverlayEntry> = Vec::new();
+                for overlay_guid in overlay_guids {
+                    let overlay = Guid::parse(overlay_guid);
+                    for setting in settings_now
+                        .iter()
+                        .filter(|setting| setting.subgroup == SUB_PROCESSOR_GUID)
+                    {
+                        overlay_snapshot.push((
+                            overlay_guid.to_string(),
+                            setting.subgroup.to_string(),
+                            setting.setting.to_string(),
+                            read_power(&overlay, setting),
+                        ));
+                    }
+                }
+                let (target_guid, target_name, recovery_note) = match &recovery {
+                    Some((guid, name, note)) => (guid.clone(), name.clone(), note.clone()),
+                    None => (prev.to_string(), prev_name.clone(), String::new()),
+                };
+                Snapshot {
+                    mode: mode.label().into(),
+                    prev_active_guid: target_guid,
+                    prev_active_name: target_name,
+                    registry: snapshot_registry,
+                    display_hz: hw.display_current_hz,
+                    created_plan_guid: String::new(),
+                    created_plan_guids: Vec::new(),
+                    overlay: overlay_snapshot,
+                    recovered: recovery.is_some(),
+                    recovery_note,
+                }
+            }
+        };
+        let backup_file = backup_path_for(mode.label());
+        let snapshot_result = serde_json::to_string_pretty(&snap)
+            .map_err(|e| e.to_string())
+            .and_then(|t| write_atomic(&backup_file, &t))
+            .and_then(|()| write_atomic(&backup_pointer_path(), mode.label()));
+        match snapshot_result {
+            Ok(()) => {
+                report.backup_path = Some(backup_file.display().to_string());
+                step(
+                    &mut report,
+                    "Backup snapshot",
+                    true,
+                    if snap.recovered {
+                        format!(
+                            "Recovered baseline saved to {}: {} registry values + {} overlay values as found. Rollback returns to '{}'.",
+                            backup_file.display(), snap.registry.len(), snap.overlay.len(), snap.prev_active_name
+                        )
+                    } else {
+                        format!(
+                            "Previous plan '{}' + {} registry values + {} overlay values saved to {}. Rollback restores them.",
+                            snap.prev_active_name, snap.registry.len(), snap.overlay.len(), backup_file.display()
+                        )
+                    },
+                );
+            }
+            Err(e) => {
+                step(
+                    &mut report,
+                    "Backup snapshot",
+                    false,
+                    format!("{e}. Aborted, nothing changed."),
+                );
+                report.finished_at = now_string();
+                return report;
+            }
+        }
+        progress("Backup saved".into(), 0.10);
+
+        // Abort helper: roll back and record honestly whether it worked.
+        macro_rules! abort {
+            () => {{
+                match rollback_last() {
+                    Ok(detail) => {
+                        report.rolled_back = true;
+                        report.rollback_detail = detail;
+                    }
+                    Err(e) => report.rollback_error = Some(e),
+                }
+                report.finished_at = now_string();
+                progress("Rolled back".into(), 1.0);
+                return report;
+            }};
+        }
+
+        // 2. Rebuild the mode plan fresh from Balanced. Balanced-derived
+        //    plans activate reliably on Modern Standby laptops, where
+        //    High Performance-derived plans often do not.
+        let balanced = Guid::parse(BALANCED_GUID);
+        // Delete only plans this app recorded creating. A user's own
+        // plan that happens to share the mode name is left alone.
+        let mut deletable: Vec<String> = snap.created_plan_guids.clone();
+        if !snap.created_plan_guid.is_empty() && !deletable.contains(&snap.created_plan_guid) {
+            deletable.push(snap.created_plan_guid.clone());
+        }
+        for (g, name) in list_schemes() {
+            if name == mode.plan_name()
+                && deletable
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&g.to_string()))
+            {
+                if prev == g {
+                    let rc = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &balanced) };
+                    if rc != 0 {
+                        step(&mut report, "Remove old plan", false, format!(
+                            "Could not switch to Balanced before removing the old {} plan (error {rc}).",
+                            mode.plan_name()
+                        ));
+                        abort!();
+                    }
+                }
+                let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &g) };
+                if rc != 0 {
+                    step(
+                        &mut report,
+                        "Remove old plan",
+                        false,
+                        format!(
+                            "Could not delete the old {} plan (error {rc}).",
+                            mode.plan_name()
+                        ),
+                    );
+                    abort!();
+                }
+            }
+        }
+        let plan: Guid = unsafe {
+            let mut dst: *mut Guid = std::ptr::null_mut();
+            let rc = PowerDuplicateScheme(std::ptr::null_mut(), &balanced, &mut dst);
+            if rc != 0 || dst.is_null() {
+                step(
+                    &mut report,
+                    "Create plan",
+                    false,
+                    format!("PowerDuplicateScheme error {rc}."),
+                );
+                abort!();
+            }
+            let g = *dst;
+            LocalFree(dst as *mut _);
+            g
+        };
+        report.plan_guid = plan.to_string();
+        // Record the exact created plan in the snapshot before any value
+        // writes, so rollback deletes this plan and no other.
+        {
+            let mut snap_now = snap.clone();
+            // Prune GUIDs of plans already deleted: keeping them forever
+            // eventually trips the snapshot entry cap and invalidates
+            // the app's own backup.
+            let existing: Vec<String> = list_schemes().iter().map(|(g, _)| g.to_string()).collect();
+            snap_now
+                .created_plan_guids
+                .retain(|g| existing.iter().any(|e| e.eq_ignore_ascii_case(g)));
+            if !snap_now.created_plan_guid.is_empty()
+                && existing
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&snap_now.created_plan_guid))
+                && !snap_now
+                    .created_plan_guids
+                    .contains(&snap_now.created_plan_guid)
+            {
+                snap_now
+                    .created_plan_guids
+                    .push(snap_now.created_plan_guid.clone());
+            }
+            snap_now.created_plan_guid = plan.to_string();
+            if !snap_now.created_plan_guids.contains(&plan.to_string()) {
+                snap_now.created_plan_guids.push(plan.to_string());
+            }
+            let recorded = serde_json::to_string_pretty(&snap_now)
+                .map_err(|e| e.to_string())
+                .and_then(|t| write_atomic(&backup_file, &t));
+            if let Err(e) = recorded {
+                step(
+                    &mut report,
+                    "Backup snapshot",
+                    false,
+                    format!("Created plan could not be recorded in the backup: {e}"),
+                );
+                abort!();
+            }
+        }
+        let name_w = wide(&mode.plan_name());
+        let rc = unsafe {
+            PowerWriteFriendlyName(
+                std::ptr::null_mut(),
+                &plan,
+                std::ptr::null(),
+                std::ptr::null(),
+                name_w.as_ptr() as *const u8,
+                (name_w.len() * 2) as u32,
+            )
+        };
+        if rc != 0 {
+            step(&mut report, "Name plan", false, format!(
+                "PowerWriteFriendlyName error {rc}: the plan works but has no name, so mode detection will read Unknown."
+            ));
+        }
+        step(
+            &mut report,
+            "Create plan",
+            true,
+            format!(
+                "{} ({}) rebuilt fresh from Balanced",
+                mode.plan_name(),
+                plan
+            ),
+        );
+        progress("Plan created".into(), 0.18);
+
+        // 3. Write all power values. Class-1 (P-core) copies that are absent
+        //    on this CPU are skipped; on a hybrid CPU a read error is named.
+        let (settings, skipped_rows) = settings_for_chassis(mode, cfg, hw.machine_kind());
+        if !skipped_rows.is_empty() {
+            step(
+                &mut report,
+                "Machine class",
+                true,
+                format!(
+                    "{}: {} laptop-only setting(s) skipped with a reason (no battery or lid).",
+                    hw.machine_kind().label(),
+                    skipped_rows.len()
+                ),
+            );
+            for line in &skipped_rows {
+                report.verify.push(line.clone());
+            }
+        }
+        let total = settings.len().max(1) as f32;
+        let mut skipped_class1 = 0;
+        for (i, s) in settings.iter().enumerate() {
+            if s.class1 && read_power(&plan, s).is_none() {
+                skipped_class1 += 1;
+                if hw.hybrid_cpu_hint {
+                    report.verify.push(format!(
+                        "{}: unreadable on a hybrid CPU (expected present); skipped this write",
+                        s.name
+                    ));
+                }
+                continue;
+            }
+            if let Err(e) = write_power(&plan, s) {
+                step(&mut report, &format!("Power: {}", s.name), false, e);
+            }
+            progress(
+                format!("Writing power values ({}/{})", i + 1, settings.len()),
+                0.18 + 0.22 * (i as f32 + 1.0) / total,
+            );
+        }
+        if skipped_class1 > 0 {
+            step(&mut report, "P-core copies", true, format!(
+                "{skipped_class1} class-1 settings absent on this CPU (non-hybrid): skipped, not a failure."
+            ));
+        }
+
+        // 4. Activate (writes only take effect after re-activation), verify.
+        let rc = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &plan) };
+        if rc != 0 {
+            step(
+                &mut report,
+                "Activate plan",
+                false,
+                format!("PowerSetActiveScheme error {rc}."),
+            );
+            abort!();
+        }
+        if active_scheme() != Some(plan) {
+            step(
+                &mut report,
+                "Activate plan",
+                false,
+                "Windows did not make the new plan active.".into(),
+            );
+            abort!();
+        }
+        step(
+            &mut report,
+            "Activate plan",
+            true,
+            format!("{} active", mode.plan_name()),
+        );
+        progress("Plan active".into(), 0.46);
+
+        // 5. Mirror processor settings into the matching Windows 11 overlay
+        //    scheme, best-effort: the overlay can otherwise override the
+        //    plan's CPU values. Failure here never fails the apply, but what
+        //    actually landed is read back and reported honestly.
+        {
+            let overlay = Guid::parse(match mode {
+                Mode::Maximum => POWER_MODE_BEST_PERFORMANCE,
+                Mode::Efficient => POWER_MODE_BEST_EFFICIENCY,
+            });
+            let mut mirrored = 0;
+            let mut mirror_failed = 0;
+            let mut clamped = 0;
+            let mut mismatched = 0;
+            for s in settings.iter().filter(|s| s.subgroup == SUB_PROCESSOR_GUID) {
+                if s.class1 && read_power(&overlay, s).is_none() {
+                    continue;
+                }
+                match write_power(&overlay, s) {
+                    Ok(()) => {
+                        mirrored += 1;
+                        // Readback: the overlay is where Windows is known to
+                        // clamp the processor maximum to 100 in Efficient.
+                        match read_power(&overlay, s) {
+                            Some((ac, dc)) if ac == s.ac && dc == s.dc => {}
+                            Some((ac, dc))
+                                if mode == Mode::Efficient
+                                    && s.name.starts_with("CPU max ")
+                                    && ac == 100
+                                    && dc == 100 =>
+                            {
+                                clamped += 1;
+                            }
+                            Some((ac, dc)) => {
+                                mismatched += 1;
+                                report.verify.push(format!(
+                                    "Overlay {}: intended AC={} DC={}, actual AC={} DC={}",
+                                    s.name, s.ac, s.dc, ac, dc
+                                ));
+                            }
+                            None => mismatched += 1,
+                        }
+                    }
+                    Err(_) => mirror_failed += 1,
+                }
+            }
+            report.overlay_mismatches = mismatched + mirror_failed;
+            let overlay_ok = report.overlay_mismatches == 0;
+            summary(
+                &mut report,
+                "Overlay mirror",
+                overlay_ok,
+                format!(
+                "Processor settings mirrored into the {} overlay: {mirrored} written{}{}{}. Previous overlay values are in the backup snapshot.",
+                if mode == Mode::Maximum { "Best Performance" } else { "Best Efficiency" },
+                if clamped > 0 {
+                    format!(", {clamped} held at 100 by Windows (known clamp, harmless)")
+                } else {
+                    String::new()
+                },
+                if mismatched > 0 {
+                    format!(", {mismatched} did not read back as written")
+                } else {
+                    String::new()
+                },
+                if mirror_failed > 0 {
+                    format!(", {mirror_failed} could not be written")
+                } else {
+                    String::new()
+                }
+                ),
+            );
+        }
+
+        // 6. Windows Power Mode vote. Absent/failing vote is a note, not a
+        //    failure: the plan itself is already active.
+        match set_power_mode_vote(mode) {
+            Ok(()) => step(
+                &mut report,
+                "Power Mode vote",
+                true,
+                format!(
+                    "AC+DC vote = {}",
+                    if mode == Mode::Maximum {
+                        "Best Performance"
+                    } else {
+                        "Best Efficiency"
+                    }
+                ),
+            ),
+            Err(e) => step(
+                &mut report,
+                "Power Mode vote",
+                true,
+                format!("skipped: {e}"),
+            ),
+        }
+        progress("Power Mode set".into(), 0.54);
+
+        // 7. Registry layer. The summary step counts registry writes only,
+        //    never failures from earlier layers.
+        step(&mut report, "Microsoft Edge", true, edge_detail);
+        for w in &gpu_warnings {
+            step(&mut report, "GPU pin", true, w.clone());
+        }
+        let all_writes: Vec<&RegWrite> = reg_plan
+            .iter()
+            .chain(startup.iter())
+            .chain(gpu.iter())
+            .collect();
+        let write_total = all_writes.len().max(1) as f32;
+        let mut reg_failures = 0;
+        for (i, w) in all_writes.iter().enumerate() {
+            let rc = match &w.val {
+                Some(v) => reg_write(w.hive, &w.key, &w.value, v),
+                None => reg_delete_value(w.hive, &w.key, &w.value),
+            };
+            if let Err(e) = rc {
+                reg_failures += 1;
+                step(
+                    &mut report,
+                    &w.label,
+                    false,
+                    format!(
+                        "registry error {e} ({} {}){}",
+                        w.hive,
+                        w.key,
+                        if e == 5 {
+                            " - access denied, run as administrator"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+            if i % 8 == 0 || i + 1 == all_writes.len() {
+                progress(
+                    format!("Windows settings ({}/{})", i + 1, all_writes.len()),
+                    0.54 + 0.18 * (i as f32 + 1.0) / write_total,
+                );
+            }
+        }
+        summary(&mut report, "Registry layer", reg_failures == 0, format!(
+            "{} registry writes attempted (background apps, throttling, Game Mode/DVR/HAGS, browsers, startup, GPU preferences), {} failed.{}",
+            all_writes.len(), reg_failures,
+            if reg_failures > 0 { " Failures named above." } else { "" }
+        ));
+        // Registry readback for the base writes. Skipped: GpuPreference=0
+        // (Windows does not persist it) and StartupApproved blobs.
+        {
+            let owned: Vec<RegWrite> = all_writes.iter().map(|w| (*w).clone()).collect();
+            let mismatches = registry_drift(&owned, &|hive, key, value| reg_read(hive, key, value));
+            let checked = all_writes
+                .iter()
+                .filter(|w| {
+                    !w.key.contains("StartupApproved")
+                        && !matches!(&w.val, Some(RegVal::Str(s)) if s == "GpuPreference=0;")
+                })
+                .count();
+            report.registry_mismatches = mismatches.len();
+            for m in &mismatches {
+                report.verify.push(format!(
+                    "Registry {}: readback does not match the written value",
+                    m.trim_start_matches("Drift: ")
+                ));
+            }
+            summary(
+                &mut report,
+                "Registry readback",
+                mismatches.is_empty(),
+                format!(
+                    "{checked} values read back{}",
+                    if mismatches.is_empty() {
+                        ", all match.".to_string()
+                    } else {
+                        format!(
+                            ", {} mismatched: {}",
+                            mismatches.len(),
+                            mismatches.join(", ")
+                        )
+                    }
+                ),
+            );
+        }
+        progress("Windows settings applied".into(), 0.74);
+
+        // 8. Vendor guidance + display. Standalone: this app calls no
+        //    other app, so the vendor profile/fan step is always honest
+        //    manual guidance. Refresh and brightness use own Windows
+        //    display APIs only.
+        let brand = hw.brand();
+        let target_hz = choose_refresh(mode, cfg, &hw.display_rates_hz);
+        let brightness = if mode == Mode::Maximum {
+            cfg.maximum_brightness
+        } else {
+            cfg.efficient_brightness
+        };
+        let kind = hw.machine_kind();
+        if !cfg.show_vendor_guidance {
+            step(
+                &mut report,
+                "Vendor profile",
+                true,
+                "Guidance turned off in Settings. Nothing was written; this app uses no external tool.".into(),
+            );
+        } else if kind == ChassisKind::Desktop {
+            step(
+                &mut report,
+                "Vendor profile",
+                true,
+                "Desktop: no laptop vendor profile to set. Fan curves stay on their automatic curve; nothing was written.".into(),
+            );
+            report.manual.push(Brand::desktop_guidance(mode));
+        } else {
+            step(
+                &mut report,
+                "Vendor profile (manual)",
+                true,
+                format!(
+                    "{} profile and fans are a manual step: this app is standalone and calls no other app. Exact steps below; fan boost must stay OFF.",
+                    brand.label()
+                ),
+            );
+            report.manual.push(brand.manual_guidance(mode));
+            report.manual.push(brand.manual_notice().into());
+        }
+        progress("Vendor guidance done".into(), 0.78);
+        // Brightness: plan value already written; also set the live panel
+        // level on portables through the display driver. A rejection is a
+        // named warning, not a fake success and not a failed mode.
+        if kind.is_portable() {
+            match set_panel_brightness(brightness) {
+                Ok(()) => step(
+                    &mut report,
+                    "Panel brightness",
+                    true,
+                    format!("{brightness}% set on the internal panel through the Windows display driver."),
+                ),
+                Err(e) => step(
+                    &mut report,
+                    "Panel brightness",
+                    true,
+                    format!("Plan brightness is {brightness}%; live panel set was not accepted ({e}). Windows applies the plan value on the next power-source change or restart."),
+                ),
+            }
+        }
+        // Display refresh via native API, then read the actual rate back.
+        // Only the primary (internal) panel is ever changed.
+        match target_hz {
+            None => step(
+                &mut report,
+                "Display refresh",
+                true,
+                "Display rates were not read, so the refresh rate was left unchanged. Only the primary display is ever changed.".into(),
+            ),
+            Some(hz) => {
+                let fallback_note = if mode == Mode::Efficient && hz != cfg.efficient_refresh_hz {
+                    format!(
+                        " ({} Hz not offered by this display, using {hz} Hz)",
+                        cfg.efficient_refresh_hz
+                    )
+                } else {
+                    String::new()
+                };
+                match set_refresh(hz) {
+                    Ok(()) => {
+                        let (actual, ..) = display_info();
+                        step(
+                            &mut report,
+                            "Display refresh",
+                            actual == hz,
+                            if actual == hz {
+                                format!("{hz} Hz applied on the primary display and read back{fallback_note}")
+                            } else {
+                                format!("Set {hz} Hz but the display reports {actual} Hz{fallback_note}")
+                            },
+                        );
+                    }
+                    Err(e) => step(
+                        &mut report,
+                        "Display refresh",
+                        false,
+                        format!("{e}{fallback_note}"),
+                    ),
+                }
+            }
+        }
+        progress("Display done".into(), 0.86);
+
+        // 9. Verify readback of every power value. All rewrites happen
+        //    first, then ONE re-activation, then a final re-read.
+        let mut to_correct: Vec<&PowerSetting> = Vec::new();
+        let mut checked = 0usize;
+        let mut ok_count = 0usize;
+        for s in &settings {
+            match read_power(&plan, s) {
+                Some((ac, dc)) => {
+                    checked += 1;
+                    if ac != s.ac || dc != s.dc {
+                        to_correct.push(s);
+                    } else {
+                        ok_count += 1;
+                        report
+                            .verify
+                            .push(format!("{}: AC={} DC={} OK", s.name, ac, dc));
+                    }
+                }
+                None => {
+                    if s.class1 {
+                        report
+                            .verify
+                            .push(format!("{}: absent on this CPU, skipped", s.name));
+                    } else {
+                        checked += 1;
+                        to_correct.push(s);
+                        report
+                            .verify
+                            .push(format!("{}: MISSING on this system, rewriting", s.name));
+                    }
+                }
+            }
+        }
+        let mut mismatches = Vec::new();
+        if !to_correct.is_empty() {
+            for s in &to_correct {
+                let _ = write_power(&plan, s);
+            }
+            let rc = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &plan) };
+            if rc != 0 {
+                report.verify.push(format!(
+                    "Re-activation after self-correct failed (error {rc})"
+                ));
+            }
+            for s in &to_correct {
+                match read_power(&plan, s) {
+                    Some((ac, dc)) if ac == s.ac && dc == s.dc => {
+                        ok_count += 1;
+                        report.verify.push(format!(
+                            "{}: intended AC={} DC={}, corrected to AC={} DC={}",
+                            s.name, s.ac, s.dc, ac, dc
+                        ));
+                    }
+                    Some((ac, dc)) => {
+                        mismatches.push(s.name.to_string());
+                        report.verify.push(format!(
+                            "{}: intended AC={} DC={}, actual AC={} DC={}",
+                            s.name, s.ac, s.dc, ac, dc
+                        ));
+                    }
+                    None => {
+                        if !s.class1 {
+                            mismatches.push(s.name.to_string());
+                        }
+                        report
+                            .verify
+                            .push(format!("{}: unreadable after write", s.name));
+                    }
+                }
+            }
+        }
+        report.verify_checked = checked;
+        report.verify_ok = ok_count;
+        if mismatches.is_empty() {
+            summary(
+                &mut report,
+                "Verify",
+                true,
+                format!(
+                    "{ok_count} of {checked} power values read back correct{}",
+                    if checked < settings.len() {
+                        format!(
+                            "; {} class-1 (P-core) copies absent on this CPU, skipped",
+                            settings.len() - checked
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
+            );
+        } else {
+            summary(
+                &mut report,
+                "Verify",
+                false,
+                format!("Mismatch after self-correct: {}", mismatches.join(", ")),
+            );
+        }
+        progress("Verified".into(), 1.0);
+
+        report
+            .manual
+            .push("Restart Windows once after switching modes. Some values need it.".into());
+        report.manual.push("Restart browsers for tab-policy changes. Tab sleeping inside a browser is set in that browser's own settings.".into());
+        report.manual.push("Vendor tuning tools: dynamic boost and any automatic profile switching must stay OFF, or they will fight this mode.".into());
+        if mode == Mode::Efficient && kind.is_portable() {
+            report.manual.push("Unplug external monitors on battery: a monitor wired to the discrete GPU keeps it awake.".into());
+            report.manual.push("Wait 60 s after closing apps, then judge battery drain. If the drain stays high, an app is waking the discrete GPU.".into());
+            report.manual.push("GPU overlay and RGB lighting keep the discrete GPU awake: turn the overlay off in Efficient.".into());
+        } else if mode == Mode::Efficient {
+            report.manual.push("Efficient on a desktop means quiet and cool: the CPU boost ceiling is lowered and fans stay on their automatic curve.".into());
+        } else {
+            report.manual.push(
+                "Fans must follow temperature only, on their automatic curve, never fan boost."
+                    .into(),
+            );
+        }
+        report.finished_at = now_string();
+        report
+    }
+
+    /// Adapters attached to the desktop (driving a display), from
+    /// EnumDisplayDevices. This enumerates display devices only; it does
+    /// not query the discrete GPU driver, so it cannot wake a sleeping
+    /// hybrid GPU. Mirroring drivers are excluded.
+    fn display_adapters() -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        unsafe {
+            for i in 0..64u32 {
+                let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+                dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+                if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == 0 {
+                    break;
+                }
+                let attached = dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0;
+                let mirroring = dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0;
+                if !attached || mirroring {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&dd.DeviceString)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    fn filetime_u64(ft: &windows_sys::Win32::Foundation::FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+
+    fn system_times() -> Option<(u64, u64, u64)> {
+        unsafe {
+            let mut idle: windows_sys::Win32::Foundation::FILETIME = std::mem::zeroed();
+            let mut kernel: windows_sys::Win32::Foundation::FILETIME = std::mem::zeroed();
+            let mut user: windows_sys::Win32::Foundation::FILETIME = std::mem::zeroed();
+            if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
+                return None;
+            }
+            Some((
+                filetime_u64(&idle),
+                filetime_u64(&kernel),
+                filetime_u64(&user),
+            ))
+        }
+    }
+
+    /// Total CPU load from GetSystemTimes deltas. The previous snapshot is
+    /// kept between polls (500 ms apart while the dashboard is visible); the
+    /// first read, or one after a long gap, takes two snapshots 300 ms
+    /// apart on this worker thread so the gauge is real immediately.
+    fn cpu_load_percent() -> Option<f32> {
+        use std::sync::{Mutex, OnceLock};
+        type PrevTimes = Mutex<Option<(std::time::Instant, (u64, u64, u64))>>;
+        static PREV: OnceLock<PrevTimes> = OnceLock::new();
+        let cell = PREV.get_or_init(|| Mutex::new(None));
+        let now = system_times()?;
+        let mut guard = cell.lock().ok()?;
+        let fresh = match *guard {
+            Some((at, prev)) if at.elapsed() <= std::time::Duration::from_secs(15) => {
+                cpu_load_from_times(prev, now)
+            }
+            _ => None,
+        };
+        if let Some(load) = fresh {
+            *guard = Some((std::time::Instant::now(), now));
+            return Some(load);
+        }
+        // No usable previous snapshot: measure a short interval now.
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let later = system_times()?;
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some((std::time::Instant::now(), later));
+        }
+        cpu_load_from_times(now, later)
+    }
+
+    /// RAM used percent and GiB from GlobalMemoryStatusEx.
+    fn ram_reading(s: &mut Sensors) {
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+            let total = mem.ullTotalPhys as f64;
+            let used = total - mem.ullAvailPhys.min(mem.ullTotalPhys) as f64;
+            s.ram_used_percent = Some(((used / total) * 100.0).clamp(0.0, 100.0) as f32);
+            s.ram_used_gb = Some((used / 1_073_741_824.0) as f32);
+            s.ram_total_gb = Some((total / 1_073_741_824.0) as f32);
+        }
+    }
+
+    /// GPU engine load from the Windows GPU Engine performance counters
+    /// (the same source Task Manager uses). Callers must gate this with
+    /// gpu_load_poll_allowed: desktop only, discrete GPU already
+    /// awake and driving the display. Never called on a portable.
+    ///
+    /// The PDH query is persistent: utilisation is a rate between two
+    /// collections, so keeping one query open and collecting once per
+    /// poll gives the rate over the poll interval with no sleep. The
+    /// old code opened a fresh query and slept 500 ms inside every
+    /// poll, which delayed every sample and made the dashboard lag.
+    /// Reads are throttled to 1 s (a rate over a longer interval is
+    /// steadier); between reads the last real value is returned.
+    fn gpu_load_percent() -> Option<f32> {
+        use std::sync::{Mutex, OnceLock};
+        use windows_sys::Win32::System::Performance::*;
+        // (query, counter, primed) as usize so the static is Send.
+        type PdhState = Mutex<Option<(usize, usize, bool)>>;
+        type GpuCache = Mutex<Option<(std::time::Instant, Option<f32>)>>;
+        static PDH: OnceLock<PdhState> = OnceLock::new();
+        static CACHE: OnceLock<GpuCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, value)) = *guard {
+                if at.elapsed() < std::time::Duration::from_secs(1) {
+                    return value;
+                }
+            }
+        }
+        let cell = PDH.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().ok()?;
+        let (query, counter, primed) = match *guard {
+            Some(state) => state,
+            None => unsafe {
+                let mut query: PDH_HQUERY = std::ptr::null_mut();
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
+                    return None;
+                }
+                let path = wide("\\GPU Engine(*)\\Utilization Percentage");
+                let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
+                if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0
+                    || counter.is_null()
+                {
+                    PdhCloseQuery(query);
+                    return None;
+                }
+                let state = (query as usize, counter as usize, false);
+                *guard = Some(state);
+                state
+            },
+        };
+        let query = query as PDH_HQUERY;
+        let counter = counter as PDH_HCOUNTER;
+        let value = unsafe {
+            if PdhCollectQueryData(query) != 0 {
+                // Broken query: drop it so the next poll reopens clean.
+                PdhCloseQuery(query);
+                *guard = None;
+                return None;
+            }
+            if !primed {
+                // First collection only primes the rate; the next poll
+                // (1 s later) returns the first real value. No sleep.
+                *guard = Some((query as usize, counter as usize, true));
+                None
+            } else {
+                let mut size: u32 = 0;
+                let mut count: u32 = 0;
+                let rc = PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut size,
+                    &mut count,
+                    std::ptr::null_mut(),
+                );
+                if rc != PDH_MORE_DATA || size == 0 || count == 0 || size > 16 * 1024 * 1024 {
+                    None
+                } else {
+                    let mut buf = vec![0u8; size as usize];
+                    let rc = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut size,
+                        &mut count,
+                        buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+                    );
+                    if rc != 0 || count == 0 {
+                        None
+                    } else {
+                        let items = std::slice::from_raw_parts(
+                            buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                            count as usize,
+                        );
+                        let mut instances: Vec<(String, f64)> = Vec::new();
+                        for item in items {
+                            let status = item.FmtValue.CStatus;
+                            if status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA {
+                                continue;
+                            }
+                            if item.szName.is_null() {
+                                continue;
+                            }
+                            let mut len = 0usize;
+                            while len < 512 && *item.szName.add(len) != 0 {
+                                len += 1;
+                            }
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                                item.szName,
+                                len,
+                            ));
+                            instances.push((name, item.FmtValue.Anonymous.doubleValue));
+                        }
+                        gpu_load_from_instances(&instances)
+                    }
+                }
+            }
+        };
+        drop(guard);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((std::time::Instant::now(), value));
+        }
+        value
+    }
+
+    /// Battery discharge, throttled: the battery driver IOCTL is the
+    /// heaviest sensor read and discharge moves slowly, so it is read
+    /// at most every 2 s and the last real value is returned between.
+    fn discharge_watts_cached() -> Option<f32> {
+        use std::sync::{Mutex, OnceLock};
+        type Cache = Mutex<Option<(std::time::Instant, Option<f32>)>>;
+        static CACHE: OnceLock<Cache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, value)) = *guard {
+                if at.elapsed() < std::time::Duration::from_secs(2) {
+                    return value;
+                }
+            }
+        }
+        let value = battery_discharge_watts();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((std::time::Instant::now(), value));
+        }
+        value
+    }
+
+    /// Live sensors: battery from the power status + battery driver, CPU
+    /// load from system times, RAM from GlobalMemoryStatusEx, GPU
+    /// engine counters are read only on a desktop whose discrete GPU is
+    /// already awake and driving the display (gpu_load_poll_allowed);
+    /// on a portable nothing here can wake the discrete GPU. No
+    /// nvidia-smi, no NVML, ever. A missing source leaves fields empty.
+    pub fn read_sensors(gpu_poll: bool) -> Sensors {
+        let mut s = Sensors::default();
+        let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
+            s.battery_percent = if sps.BatteryLifePercent == 255 {
+                None
+            } else {
+                Some((sps.BatteryLifePercent as u32).min(100))
+            };
+            s.on_ac = match sps.ACLineStatus {
+                1 => Some(true),
+                0 => Some(false),
+                _ => None,
+            };
+        }
+        if s.on_ac == Some(false) {
+            s.discharge_watts = discharge_watts_cached();
+        }
+        s.cpu_load_percent = cpu_load_percent();
+        ram_reading(&mut s);
+        if gpu_poll {
+            s.gpu_load_percent = gpu_load_percent();
+        }
+        s
+    }
+
+    pub fn drift_check(mode: Mode, cfg: &Config) -> Vec<String> {
+        let mut out = Vec::new();
+        let active = match active_scheme() {
+            Some(g) => g,
+            None => return vec!["Active plan unreadable.".into()],
+        };
+        let name = scheme_name(&active);
+        out.push(format!(
+            "Active plan: {} ({})",
+            if name.is_empty() { "(unnamed)" } else { &name },
+            active
+        ));
+        if name != mode.plan_name() {
+            out.push(format!(
+                "Drift: {} is not active. Press Apply {} to self-correct.",
+                mode.plan_name(),
+                mode.label()
+            ));
+            return out;
+        }
+        // One detection for the whole check.
+        let hw = detect_with_config(cfg);
+        let kind = hw.machine_kind();
+        let power = power_drift(mode, cfg, kind, &|s| read_power(&active, s));
+        let power_bad = power.iter().filter(|l| l.starts_with("Drift:")).count();
+        out.extend(power);
+        // The registry layer is part of the mode too: a browser policy or
+        // Game DVR value changed by another tool is drift just like a plan
+        // value. Only values that exist and can be read are compared.
+        let (edge_major, _) = edge_info();
+        let mut writes =
+            registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        writes.extend(startup_writes(mode, cfg, &|hive_name, run, app| {
+            reg_read(hive_name, run, app).is_some()
+        }));
+        let (gpu, _) = gpu_pref_writes(mode, cfg, &hw);
+        writes.extend(gpu);
+        let reg = registry_drift(&writes, &|hive, key, value| reg_read(hive, key, value));
+        let reg_bad = reg.iter().filter(|l| l.starts_with("Drift:")).count();
+        out.extend(reg);
+        if power_bad == 0 && reg_bad == 0 {
+            out.push(format!(
+                "No drift: all readable {} power values and {} registry values match.",
+                mode.label(),
+                writes.len()
+            ));
+        } else {
+            out.push(format!(
+                "Drift found: {power_bad} power value(s), {reg_bad} registry value(s). Press Apply {} to self-correct.",
+                mode.label()
+            ));
+        }
+        // Toggles off means unmanaged, not cleaned: say so instead of
+        // reporting blind "No drift" over values left from before.
+        if !cfg.apply_browser_policies {
+            out.push(
+                "Unmanaged: browser policies are off in Settings; any values already set remain."
+                    .into(),
+            );
+        }
+        if !cfg.apply_startup_apps {
+            out.push(
+                "Unmanaged: startup apps are off in Settings; any values already set remain."
+                    .into(),
+            );
+        }
+        if !cfg.apply_gpu_preferences {
+            out.push(
+                "Unmanaged: GPU preferences are off in Settings; any pins already set remain."
+                    .into(),
+            );
+        }
+        out.push(
+            "Scope: active plan power values and the registry layer. Overlay, vendor profile and display rate are not drift-checked."
+                .into(),
+        );
+        out
+    }
+
+    pub fn relaunch_elevated() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        unsafe {
+            // The elevated copy starts while this window is still closing, so
+            // it must be allowed past the single-instance mutex.
+            let params = wide(ELEVATED_ARG);
+            let rc = ShellExecuteW(
+                std::ptr::null_mut(),
+                wide("runas").as_ptr(),
+                wide(&exe.display().to_string()).as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+            if (rc as isize) > 32 {
+                Ok(())
+            } else {
+                Err(format!("ShellExecute runas failed ({})", rc as isize))
+            }
+        }
+    }
+
+    pub fn shell_open(path: &str) -> Result<(), String> {
+        unsafe {
+            let rc = ShellExecuteW(
+                std::ptr::null_mut(),
+                wide("open").as_ptr(),
+                wide(path).as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+            if (rc as isize) > 32 {
+                Ok(())
+            } else {
+                Err(format!("Could not open {path} ({})", rc as isize))
+            }
+        }
+    }
+
+    /// Single instance via a named mutex. The handle is leaked on purpose:
+    /// it must live for the whole process. A second instance gets an
+    /// "already running" window instead of a silent exit. The elevated copy
+    /// launched by the Relaunch button passes ELEVATED_ARG and is allowed
+    /// through, because the old window is still closing when it starts.
+    pub fn already_running() -> bool {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let elevated_launch = is_elevated_launch_arg(&args);
+        unsafe {
+            let name = wide(&format!("Local\\{APP_NAME}-single-instance"));
+            // The elevated copy starts while the old window is closing, so
+            // it waits briefly for the mutex to free instead of either
+            // running alongside the old copy or being turned away.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+                if handle.is_null() {
+                    return false;
+                }
+                if GetLastError() != 183 {
+                    // ERROR_ALREADY_EXISTS absent: this copy owns the mutex.
+                    // The handle is intentionally never closed: it must
+                    // stay open for the whole process.
+                    return false;
+                }
+                if !elevated_launch || std::time::Instant::now() >= deadline {
+                    CloseHandle(handle);
+                    return true;
+                }
+                CloseHandle(handle);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// True when the window can really blend with the desktop: DWM
+    /// composition is on and the desktop window manager accepts the acrylic
+    /// backdrop attribute. Checked before the window is created so the
+    /// swapchain can ask for an alpha channel. A false answer means the app
+    /// runs with fully opaque surfaces, which is the safe fallback.
+    pub fn glass_supported() -> bool {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        unsafe {
+            let mut enabled: windows_sys::core::BOOL = 0;
+            if DwmIsCompositionEnabled(&mut enabled) != 0 || enabled == 0 {
+                return false;
+            }
+            // The backdrop attribute needs Windows 11 22H2 (build 22621).
+            // Probe it on a throwaway window: if the call is rejected the
+            // attribute is not supported on this build.
+            let class = wide("STATIC");
+            let title = wide("");
+            let probe = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if probe.is_null() {
+                return false;
+            }
+            let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+            let hr = DwmSetWindowAttribute(
+                probe,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                &backdrop as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            DestroyWindow(probe);
+            hr == 0
+        }
+    }
+
+    /// Apply the glass backdrop to the real window after creation.
+    /// Returns (glass active, hwnd). When the backdrop cannot be applied the
+    /// window keeps its opaque frame and the caller uses the opaque palette.
+    pub fn init_window(requested: bool, hwnd: isize) -> (bool, isize) {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        if hwnd == 0 {
+            return (false, 0);
+        }
+        let h = hwnd as HWND;
+        // Round the window corners and match the title bar to the theme.
+        unsafe {
+            let pref: i32 = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &pref as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        if !requested {
+            return (false, hwnd);
+        }
+        unsafe {
+            let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+            let hr = DwmSetWindowAttribute(
+                h,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                &backdrop as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            if hr != 0 {
+                return (false, hwnd);
+            }
+            // Extend the frame so the client area covers the whole window
+            // and the backdrop shows through the translucent surfaces.
+            let margins = windows_sys::Win32::UI::Controls::MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            if DwmExtendFrameIntoClientArea(h, &margins) != 0 {
+                return (false, hwnd);
+            }
+            (true, hwnd)
+        }
+    }
+
+    /// Match the native title bar to the app theme.
+    pub fn set_titlebar_theme(hwnd: isize, dark: bool) {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        if hwnd == 0 {
+            return;
+        }
+        let v: i32 = if dark { 1 } else { 0 };
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                &v as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win::{
+    already_running, apply, current_mode, detect_with_config, drift_check, glass_supported,
+    init_window, read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme,
+};

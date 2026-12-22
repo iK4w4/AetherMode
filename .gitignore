@@ -1,0 +1,9 @@
+/target/
+/AetherMode.toml
+/AetherMode.toml.bad
+/AetherMode-data/
+/AetherMode-diagnostic.txt
+*.tmp
+*.exe
+.DS_Store
+Thumbs.db
