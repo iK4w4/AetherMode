@@ -31,12 +31,11 @@ pub const R_CARD: f32 = 12.0;
 /// Fixed control heights, all multiples of 4.
 pub const H_CTRL: f32 = 36.0;
 pub const H_CTRL_SM: f32 = 32.0;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const H_ROW: f32 = 40.0;
 pub const H_NAV: f32 = 40.0;
 pub const H_APPLY: f32 = 56.0;
 pub const H_CHIP: f32 = 28.0;
-#[allow(dead_code)]
 pub const H_PILL: f32 = 24.0;
 pub const H_STATUS: f32 = 32.0;
 pub const H_HEADER: f32 = 64.0;
@@ -90,8 +89,32 @@ pub fn paint_switch(
     painter.circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, knob_color);
 }
 
+/// What one key press does to a focused slider, following the standard
+/// slider keyboard pattern: Right/Up raise by one step, Left/Down lower
+/// by one step, Shift makes the step ten, Page Up/Page Down move by a
+/// tenth of the range (at least five, so a wide timer or refresh range
+/// does not take hundreds of presses), Home and End go to the ends.
+/// Any other key is not the slider's. The result is always inside the
+/// range, so no key can push a value past its bound.
+pub fn slider_key_value(value: u32, lo: u32, hi: u32, key: egui::Key, shift: bool) -> Option<u32> {
+    let value = value.clamp(lo, hi);
+    let step = if shift { 10 } else { 1 };
+    let page = ((hi.saturating_sub(lo)) / 10).max(5);
+    let new = match key {
+        egui::Key::ArrowRight | egui::Key::ArrowUp => value.saturating_add(step),
+        egui::Key::ArrowLeft | egui::Key::ArrowDown => value.saturating_sub(step),
+        egui::Key::PageUp => value.saturating_add(page),
+        egui::Key::PageDown => value.saturating_sub(page),
+        egui::Key::Home => lo,
+        egui::Key::End => hi,
+        _ => return None,
+    };
+    Some(new.clamp(lo, hi))
+}
+
 /// Hand-painted slider: inset track, accent fill, raised knob. Click or drag
-/// anywhere on the track to set the value; arrow keys step it when focused.
+/// anywhere on the track to set the value; when focused, the standard
+/// slider keys step it (see `slider_key_value`).
 /// Returns true when the value changed.
 pub fn slider(
     ui: &mut Ui,
@@ -129,23 +152,39 @@ pub fn slider(
             }
         }
         if resp.has_focus() {
-            let step = if ui.input(|i| i.modifiers.shift) {
-                10
-            } else {
-                1
-            };
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                let new = (*value).saturating_add(step).min(hi);
-                if new != *value {
-                    *value = new;
-                    changed = true;
-                }
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                let new = (*value).saturating_sub(step).max(lo);
-                if new != *value {
-                    *value = new;
-                    changed = true;
+            // Claim the arrow keys for the slider: without the focus
+            // lock, egui also treats each arrow press as spatial focus
+            // navigation, so one press stepped the value and threw
+            // focus to a neighbouring control. Tab still moves on and
+            // Esc still surrenders focus, as everywhere else.
+            ui.ctx().memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            let shift = ui.input(|i| i.modifiers.shift);
+            for key in [
+                egui::Key::ArrowRight,
+                egui::Key::ArrowUp,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowDown,
+                egui::Key::PageUp,
+                egui::Key::PageDown,
+                egui::Key::Home,
+                egui::Key::End,
+            ] {
+                if ui.input(|i| i.key_pressed(key)) {
+                    if let Some(new) = slider_key_value(*value, lo, hi, key, shift) {
+                        if new != *value {
+                            *value = new;
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -194,12 +233,106 @@ pub const SIDEBAR_W: f32 = 208.0;
 pub const SCROLL_GUTTER: f32 = 16.0;
 
 /// Dashboard card geometry, all on the 4 px grid.
-pub const H_STAT_CARD: f32 = 104.0;
+pub const H_STAT_CARD: f32 = 124.0;
 pub const H_GRAPH_CARD: f32 = 252.0;
+/// Stat card rows inside the padding: label, value, sub line, then the
+/// full-width bar flush with the inner bottom. Every card in the row
+/// shares these offsets, so labels, values, sub lines and bars each
+/// read on one straight line, and every bar has the same scale.
+pub const STAT_LABEL_CY: f32 = 8.0;
+pub const STAT_VALUE_CY: f32 = 36.0;
+pub const STAT_SUB_TOP: f32 = 52.0;
+
+/// The stat bar: the whole inner width, H_PROGRESS tall, bottom flush
+/// with the inner rect. Full width in every card, so a percentage in
+/// one card covers exactly as much bar as the same percentage in
+/// another, at any window width.
+pub fn stat_bar_rect(inner: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - H_PROGRESS),
+        inner.max,
+    )
+}
+/// Hardware tile geometry: icon row, value, then the detail line(s).
+/// The detail starts at this offset inside the tile padding, so every
+/// tile in a row shares one baseline grid whatever its text length.
+pub const HW_TILE_DETAIL_TOP: f32 = 72.0;
+/// Hardware tile value centre, inside the tile padding.
+pub const HW_TILE_VALUE_CY: f32 = 52.0;
+
+/// Exact height of one hardware tile: padding, icon row, value, the
+/// measured detail height, and the chip row when the tile has chips.
+/// Rounded up to the 4 px grid, so a row of tiles is as tall as its
+/// tallest tile and no taller: no cut-off detail, no dead space.
+pub fn hardware_tile_height(detail_h: f32, has_chips: bool) -> f32 {
+    let chips_h = if has_chips { G2 + H_PILL } else { 0.0 };
+    let h = PAD_CARD * 2.0 + HW_TILE_DETAIL_TOP + detail_h.max(0.0) + chips_h;
+    (h / G1).ceil() * G1
+}
 /// Verified-values table row height; card heights snap to whole rows.
 pub const H_TABLE_ROW: f32 = 24.0;
 /// Rows shown before the expand toggle; keeps graph and table one height.
 pub const TABLE_ROWS_SHOWN: usize = 5;
+/// Diagnostics problem list: every severity chip is this wide, whatever
+/// the word (ERROR/WARN/INFO), so findings, evidence and next steps all
+/// start on one straight text column and the list scans top to bottom.
+pub const W_SEVERITY_CHIP: f32 = 72.0;
+
+/// Text column width beside the fixed severity chip: the row minus the
+/// chip and one G3 gap. Never negative, so a very narrow card wraps the
+/// text instead of pushing it past the card edge.
+pub fn problem_text_width(row_w: f32) -> f32 {
+    (row_w - W_SEVERITY_CHIP - G3).max(0.0)
+}
+
+/// Log toolbar: two deliberate rows, never a wrapped one. Row one is
+/// the filter box plus the level chips, row two is Follow and Copy on
+/// the left with Clear alone at the right edge, away from the safe
+/// actions. Every control in a row is this tall and dead-centred, so
+/// the rows read as two straight lines at any window width.
+pub const H_LOG_TOOLBAR_ROW: f32 = 32.0;
+/// Copy and Clear share one exact width, so the action row has no
+/// ragged button edges and Clear ends flush with the row.
+pub const W_LOG_ACTION: f32 = 96.0;
+
+/// Filter box width in toolbar row one: the row minus the level chips
+/// (their widths and the gaps between them) and the divider group
+/// between box and chips (G3, the 1 px divider, G3). The box takes
+/// exactly what is left, so the chips end flush with the row and the
+/// log card below. Never negative on a very narrow row.
+pub fn log_filter_width(row_w: f32, chips_w: f32) -> f32 {
+    (row_w - chips_w - G3 * 2.0 - 1.0).max(0.0)
+}
+
+/// Flexible space in toolbar row two between the left group (Follow,
+/// divider, Copy, gaps included) and Clear at the right edge. Clear
+/// stays flush right and apart from Copy however wide the window is;
+/// the space only ever grows, never goes negative.
+pub fn log_actions_spacer(row_w: f32, left_w: f32) -> f32 {
+    (row_w - left_w - W_LOG_ACTION).max(0.0)
+}
+
+/// Check lists (About mode and safety cards, dashboard manual checks):
+/// the check sits dead-centred in this fixed column and every text
+/// starts on the same line after one G2 gap, so a wrapped second line
+/// hangs under the text, never under the check. Rows are one exact
+/// height for their measured text, one G2 apart, with no trailing
+/// space after the last row.
+pub const W_CHECK_ICON: f32 = 20.0;
+
+/// Text column width beside the fixed check column. Never negative, so
+/// a very narrow card wraps the text instead of pushing it past the
+/// card edge.
+pub fn check_text_width(row_w: f32) -> f32 {
+    (row_w - W_CHECK_ICON - G2).max(0.0)
+}
+
+/// Exact check-row height for measured text: at least the icon column,
+/// rounded up to the 4 px grid, never down into the text.
+pub fn check_row_height(text_h: f32) -> f32 {
+    let h = text_h.max(W_CHECK_ICON);
+    (h / G1).ceil() * G1
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeKind {
@@ -207,18 +340,60 @@ pub enum ThemeKind {
     Light,
 }
 
-impl ThemeKind {
+/// What the user picked: follow the Windows app mode, or pin Dark or
+/// Light. Existing state files only ever hold "dark" or "light", so an
+/// upgrade keeps the exact theme already chosen; "system" appears only
+/// when the user picks it. An unknown label falls back to Dark, the
+/// long-standing default, never to a guessed system read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemePreference {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemePreference {
+    pub const ALL: [ThemePreference; 3] = [
+        ThemePreference::System,
+        ThemePreference::Dark,
+        ThemePreference::Light,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
-            ThemeKind::Dark => "dark",
-            ThemeKind::Light => "light",
+            ThemePreference::System => "system",
+            ThemePreference::Dark => "dark",
+            ThemePreference::Light => "light",
         }
     }
-    pub fn from_label(s: &str) -> ThemeKind {
-        if s == "light" {
-            ThemeKind::Light
-        } else {
-            ThemeKind::Dark
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ThemePreference::System => "System",
+            ThemePreference::Dark => "Dark",
+            ThemePreference::Light => "Light",
+        }
+    }
+
+    pub fn from_label(s: &str) -> ThemePreference {
+        match s {
+            "system" => ThemePreference::System,
+            "light" => ThemePreference::Light,
+            _ => ThemePreference::Dark,
+        }
+    }
+
+    /// The palette to show. System follows the Windows app mode when it
+    /// could be read (`Some(true)` = apps use light theme); an unread
+    /// value falls back to Dark instead of guessing.
+    pub fn resolve(self, apps_use_light: Option<bool>) -> ThemeKind {
+        match self {
+            ThemePreference::Dark => ThemeKind::Dark,
+            ThemePreference::Light => ThemeKind::Light,
+            ThemePreference::System => match apps_use_light {
+                Some(true) => ThemeKind::Light,
+                Some(false) | None => ThemeKind::Dark,
+            },
         }
     }
 }
@@ -415,7 +590,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// Apply visuals + text styles for the palette. Call on startup, on every
 /// theme toggle.
-pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
+pub fn apply_visuals(ctx: &egui::Context, p: &Palette, reduced_motion: bool) {
     let mut v = if p.kind == ThemeKind::Dark {
         egui::Visuals::dark()
     } else {
@@ -468,6 +643,9 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
         visuals: v,
         ..Default::default()
     };
+    // Windows Animation effects off: egui animated values land on
+    // their end state in the same frame instead of travelling.
+    style.animation_time = crate::core::animation_time_secs(reduced_motion);
     style.spacing.item_spacing = egui::vec2(G2, G2);
     style.spacing.button_padding = egui::vec2(G3, G2);
     style.spacing.window_margin = Margin::same(G4);
@@ -603,9 +781,26 @@ pub fn focus_ring(painter: &egui::Painter, rect: Rect, rounding: f32, focused: b
 }
 
 // ---------------------------------------------------------------- widgets
+/// Unsaved-changes dot on a sidebar row: radius, and its centre exactly
+/// one G3 inset from the row's right edge on the row centre line, so it
+/// mirrors the icon inset on the left and never shifts the label.
+pub const NAV_BADGE_R: f32 = 4.0;
+
+pub fn nav_badge_center(rect: Rect) -> Pos2 {
+    Pos2::new(rect.right() - G3 - NAV_BADGE_R, rect.center().y)
+}
+
 /// Sidebar navigation row: icon and label left-aligned on one centre line.
-/// Selected is a flat tint; hover is a flat fill. No bar, no glow.
-pub fn nav_row(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bool) -> Response {
+/// Selected is a flat tint; hover is a flat fill. No bar, no glow. The
+/// badge dot marks unsaved work on that page, visible from every page.
+pub fn nav_row(
+    ui: &mut Ui,
+    p: &Palette,
+    glyph: &str,
+    label: &str,
+    selected: bool,
+    badge: bool,
+) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, H_NAV), Sense::click());
     let painter = ui.painter();
@@ -633,6 +828,9 @@ pub fn nav_row(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: boo
         font_id(if selected { F::Sb } else { F::Med }, 13.5),
         if selected { p.text } else { p.dim },
     );
+    if badge {
+        painter.circle_filled(nav_badge_center(rect), NAV_BADGE_R, p.warning);
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -894,7 +1092,14 @@ pub fn icon_button(
 
 /// Switch with an animated knob. The track is inset when off and accent when
 /// on, so the state reads from shape as well as colour.
-pub fn switch(ui: &mut Ui, p: &Palette, id: &str, on: &mut bool, enabled: bool) -> bool {
+pub fn switch(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    on: &mut bool,
+    enabled: bool,
+    reduced_motion: bool,
+) -> bool {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -906,7 +1111,11 @@ pub fn switch(ui: &mut Ui, p: &Palette, id: &str, on: &mut bool, enabled: bool) 
         *on = !*on;
         changed = true;
     }
-    let t = ui.ctx().animate_bool(egui::Id::new(id), *on);
+    let t = crate::core::switch_position(
+        *on,
+        ui.ctx().animate_bool(egui::Id::new(id), *on),
+        reduced_motion,
+    );
     paint_switch(ui.painter(), rect, p, t, enabled, resp.has_focus());
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -961,16 +1170,33 @@ pub fn chip_tone(
     text: &str,
     fg: Color32,
 ) -> Response {
+    chip_tone_sized(ui, p, glyph, text, fg, None)
+}
+
+/// Tone chip at an exact width, text dead-centred. For list columns
+/// where every chip must line up whatever word it carries.
+pub fn chip_tone_fixed(ui: &mut Ui, p: &Palette, text: &str, fg: Color32, width: f32) -> Response {
+    chip_tone_sized(ui, p, None, text, fg, Some(width))
+}
+
+fn chip_tone_sized(
+    ui: &mut Ui,
+    p: &Palette,
+    glyph: Option<&str>,
+    text: &str,
+    fg: Color32,
+    fixed_w: Option<f32>,
+) -> Response {
     let font = font_id(F::Med, 12.0);
     let text_w = text_width(ui, text, font.clone());
     let glyph_w = glyph
         .map(|g| text_width(ui, g, icon_font(14.0)))
         .unwrap_or(0.0);
     let icon_w = if glyph.is_some() { glyph_w + G2 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(text_w + icon_w + G3 * 2.0, H_CHIP),
-        Sense::hover(),
-    );
+    let w = fixed_w
+        .unwrap_or(text_w + icon_w + G3 * 2.0)
+        .max(text_w + icon_w + G2 * 2.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H_CHIP), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, H_CHIP * 0.5, tint(p, fg));
     painter.rect_stroke(
@@ -1176,6 +1402,86 @@ pub fn paint_wrapped(
     h
 }
 
+/// Paint text wrapped to at most `max_rows` lines inside `rect`,
+/// top-left aligned, elided only past the last row. Never overflows
+/// the rect it is given.
+pub fn paint_wrapped_rows(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_rows: usize,
+) {
+    if text.is_empty() || rect.width() <= 0.0 || max_rows == 0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width(),
+        max_rows,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    painter.with_clip_rect(rect).galley(rect.min, galley, color);
+}
+
+/// Exact rect for a centred wrapped line: `width` wide and `height`
+/// tall around `center`, never negative. The caller passes the box it
+/// must stay inside (a plot, a card), so the text wraps inside that
+/// box instead of painting past its edges at narrow widths.
+pub fn centered_wrapped_rect(center: Pos2, width: f32, height: f32) -> Rect {
+    Rect::from_center_size(center, Vec2::new(width.max(0.0), height.max(0.0)))
+}
+
+/// Paint text centred inside `rect`, wrapped to at most `max_rows`
+/// lines and elided only past the last row. For the one short centred
+/// sentence in an empty state: `paint_centered` never wraps, so a
+/// sentence wider than its box painted past both edges.
+pub fn paint_centered_wrapped(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_rows: usize,
+) {
+    if text.is_empty() || rect.width() <= 0.0 || rect.height() <= 0.0 || max_rows == 0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.halign = egui::Align::Center;
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width(),
+        max_rows,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    // egui centre alignment centres each row around x = 0, not
+    // inside the wrap width, so the galley origin is the rect's
+    // centre x; rows paint from the rect's top, like the other
+    // wrapped painters, so the reserved box is exactly where the
+    // lines land. (Both offsets were caught in Wine proof renders.)
+    let pos = Pos2::new(rect.center().x, rect.top());
+    painter.with_clip_rect(rect).galley(pos, galley, color);
+}
+
 /// Flat card: fill, 1 px border, 12 px radius, PAD_CARD padding on all
 /// four sides, full available width.
 pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -1314,9 +1620,10 @@ pub fn paint_graph(painter: &egui::Painter, rect: Rect, p: &Palette, points: &[(
         }
     }
     painter.add(Shape::mesh(mesh));
-    painter.add(Shape::line(pts.clone(), Stroke::new(2.0_f32, p.accent)));
-    if let Some(last) = pts.last() {
-        painter.circle_filled(*last, 3.5, p.accent);
+    let last = pts.last().copied();
+    painter.add(Shape::line(pts, Stroke::new(2.0_f32, p.accent)));
+    if let Some(last) = last {
+        painter.circle_filled(last, 3.5, p.accent);
     }
 }
 
@@ -1365,6 +1672,78 @@ mod tests {
             ("inset", over(p.inset, p.base_solid)),
             ("raised", over(p.raised, p.base_solid)),
         ]
+    }
+
+    #[test]
+    fn slider_keys_follow_the_standard_pattern() {
+        use egui::Key;
+        // Arrows step by one in both orientations, Shift by ten.
+        assert_eq!(
+            slider_key_value(50, 10, 100, Key::ArrowRight, false),
+            Some(51)
+        );
+        assert_eq!(slider_key_value(50, 10, 100, Key::ArrowUp, false), Some(51));
+        assert_eq!(
+            slider_key_value(50, 10, 100, Key::ArrowLeft, false),
+            Some(49)
+        );
+        assert_eq!(
+            slider_key_value(50, 10, 100, Key::ArrowDown, false),
+            Some(49)
+        );
+        assert_eq!(
+            slider_key_value(50, 10, 100, Key::ArrowRight, true),
+            Some(60)
+        );
+        assert_eq!(
+            slider_key_value(50, 10, 100, Key::ArrowDown, true),
+            Some(40)
+        );
+        // Page keys move a tenth of the range, at least five: the
+        // 0-240 timer pages by 24, the 10-30 warning level by 5.
+        assert_eq!(slider_key_value(0, 0, 240, Key::PageUp, false), Some(24));
+        assert_eq!(
+            slider_key_value(240, 0, 240, Key::PageDown, false),
+            Some(216)
+        );
+        assert_eq!(slider_key_value(10, 10, 30, Key::PageUp, false), Some(15));
+        // Home and End are the ends of the range.
+        assert_eq!(slider_key_value(50, 10, 100, Key::Home, false), Some(10));
+        assert_eq!(slider_key_value(50, 10, 100, Key::End, false), Some(100));
+        // No key leaves the range, whatever the starting value.
+        assert_eq!(
+            slider_key_value(100, 10, 100, Key::ArrowRight, true),
+            Some(100)
+        );
+        assert_eq!(
+            slider_key_value(10, 10, 100, Key::PageDown, false),
+            Some(10)
+        );
+        assert_eq!(
+            slider_key_value(999, 10, 100, Key::ArrowLeft, false),
+            Some(99)
+        );
+        // Other keys are not the slider's.
+        assert_eq!(slider_key_value(50, 10, 100, Key::Tab, false), None);
+        assert_eq!(slider_key_value(50, 10, 100, Key::Enter, false), None);
+        assert_eq!(slider_key_value(50, 10, 100, Key::Escape, false), None);
+    }
+
+    #[test]
+    fn centered_wrapped_rect_stays_exact() {
+        // The graph collecting sentence at the narrowest side-by-side
+        // plot: the box is exactly the plot width, centred on the
+        // plot centre, two caption lines tall.
+        let rect = centered_wrapped_rect(Pos2::new(200.0, 100.0), 292.0, 36.0);
+        assert_eq!(rect.left(), 54.0);
+        assert_eq!(rect.right(), 346.0);
+        assert_eq!(rect.top(), 82.0);
+        assert_eq!(rect.bottom(), 118.0);
+        assert_eq!(rect.center(), Pos2::new(200.0, 100.0));
+        // Degenerate sizes clamp to zero instead of inverting.
+        let empty = centered_wrapped_rect(Pos2::new(10.0, 10.0), -5.0, -1.0);
+        assert_eq!(empty.width(), 0.0);
+        assert_eq!(empty.height(), 0.0);
     }
 
     #[test]
@@ -1464,14 +1843,163 @@ mod tests {
             SCROLL_GUTTER,
             H_STAT_CARD,
             H_GRAPH_CARD,
+            STAT_LABEL_CY,
+            STAT_VALUE_CY,
+            STAT_SUB_TOP,
+            HW_TILE_DETAIL_TOP,
+            HW_TILE_VALUE_CY,
             R_CTRL,
             R_CARD,
             H_TABLE_ROW,
+            W_SEVERITY_CHIP,
+            H_LOG_TOOLBAR_ROW,
+            W_LOG_ACTION,
+            W_CHECK_ICON,
         ] {
             assert!(
                 (v / G1).fract() == 0.0,
                 "{v} is not a multiple of the {G1} px grid"
             );
+        }
+    }
+
+    #[test]
+    fn hardware_tile_height_is_exact_and_on_grid() {
+        // One detail line, no chips: padding + head + one line.
+        assert_eq!(hardware_tile_height(16.0, false), 128.0);
+        // A second detail line adds exactly one line.
+        assert_eq!(hardware_tile_height(32.0, false), 144.0);
+        // Chips add the gap and the chip row, nothing else.
+        assert_eq!(hardware_tile_height(16.0, true), 160.0);
+        assert_eq!(hardware_tile_height(32.0, true), 176.0);
+        // A measured height off the grid rounds up, never down into
+        // the text, and stays on the grid.
+        let h = hardware_tile_height(17.0, false);
+        assert_eq!(h, 132.0);
+        assert_eq!((h / G1).fract(), 0.0);
+        // Empty detail still reserves the head, never collapses.
+        assert!(hardware_tile_height(0.0, false) > HW_TILE_DETAIL_TOP);
+    }
+
+    #[test]
+    fn stat_card_rows_and_bar_are_exact() {
+        // Inner height: label, value, sub line, one gap, then the bar.
+        let inner_h = H_STAT_CARD - PAD_CARD * 2.0;
+        assert_eq!(inner_h, 84.0);
+        assert_eq!(STAT_SUB_TOP + 16.0 + G2 + H_PROGRESS, inner_h);
+        const { assert!(STAT_LABEL_CY < STAT_VALUE_CY && STAT_VALUE_CY < STAT_SUB_TOP) };
+        // The bar spans the full inner width at any card width, sits
+        // flush with the inner bottom, and never overlaps the sub line.
+        for w in [120.0, 200.0, 360.0] {
+            let inner = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(w, inner_h));
+            let bar = stat_bar_rect(inner);
+            assert_eq!(bar.left(), inner.left());
+            assert_eq!(bar.right(), inner.right());
+            assert_eq!(bar.width(), w);
+            assert_eq!(bar.height(), H_PROGRESS);
+            assert_eq!(bar.bottom(), inner.bottom());
+            assert_eq!(bar.top() - (inner.top() + STAT_SUB_TOP + 16.0), G2);
+        }
+    }
+
+    #[test]
+    fn problem_list_columns_are_exact() {
+        // Chip column fixed, one G3 gap, text takes the rest exactly:
+        // chip + gap + text = row width at card and narrow widths, so
+        // every finding starts on the same column and nothing overflows.
+        for row_w in [320.0, 660.0, 1040.0] {
+            let text_w = problem_text_width(row_w);
+            assert_eq!(W_SEVERITY_CHIP + G3 + text_w, row_w);
+            assert!(text_w > 0.0);
+        }
+        // A row narrower than the column clamps to zero, never negative.
+        assert_eq!(problem_text_width(40.0), 0.0);
+        assert_eq!(problem_text_width(W_SEVERITY_CHIP + G3), 0.0);
+    }
+
+    #[test]
+    fn log_toolbar_rows_are_exact() {
+        // Row one at minimum-window and wide content widths: filter
+        // box + divider group + chips = row width exactly, so chips
+        // end flush right and nothing wraps or overflows. Chips here
+        // are five natural widths plus their four gaps.
+        for (row_w, chips_w) in [(684.0, 368.0), (1184.0, 368.0), (684.0, 440.0)] {
+            let filter_w = log_filter_width(row_w, chips_w);
+            assert_eq!(filter_w + G3 * 2.0 + 1.0 + chips_w, row_w);
+            assert!(filter_w >= 160.0, "filter box stays usable at {row_w}");
+        }
+        // Row two: left group + spacer + Clear = row width exactly,
+        // Clear flush right and apart from Copy at any width.
+        for row_w in [684.0, 1184.0] {
+            let left_w = 320.0;
+            assert_eq!(
+                left_w + log_actions_spacer(row_w, left_w) + W_LOG_ACTION,
+                row_w
+            );
+            assert!(log_actions_spacer(row_w, left_w) >= G4);
+        }
+        // Rows narrower than their fixed parts clamp to zero, never
+        // negative, so controls shrink instead of pushing past the edge.
+        assert_eq!(log_filter_width(200.0, 368.0), 0.0);
+        assert_eq!(log_actions_spacer(200.0, 320.0), 0.0);
+        assert_eq!(H_LOG_TOOLBAR_ROW, 32.0);
+    }
+
+    #[test]
+    fn check_list_geometry_is_exact() {
+        // Text starts after the fixed check column and one gap, at any
+        // row width; a narrow row clamps at zero instead of overflowing.
+        assert_eq!(check_text_width(320.0), 292.0);
+        assert_eq!(check_text_width(660.0), 632.0);
+        assert_eq!(check_text_width(20.0), 0.0);
+        // One line is the icon column tall; two lines round up to the
+        // grid, never down into the text.
+        assert_eq!(check_row_height(0.0), W_CHECK_ICON);
+        assert_eq!(check_row_height(17.0), W_CHECK_ICON);
+        assert_eq!(check_row_height(34.0), 36.0);
+        assert_eq!(check_row_height(51.0), 52.0);
+    }
+
+    #[test]
+    fn nav_badge_dot_is_exact() {
+        // Sidebar row at its real width: dot on the centre line, its
+        // right edge exactly one G3 inset from the row edge, clear of
+        // the label zone (label starts at G3 + 20 + G3).
+        let row = Rect::from_min_size(Pos2::new(16.0, 100.0), Vec2::new(176.0, H_NAV));
+        let c = nav_badge_center(row);
+        assert_eq!(c.y, row.center().y);
+        assert_eq!(c.x + NAV_BADGE_R, row.right() - G3);
+        assert!(c.x - NAV_BADGE_R > row.left() + G3 + 20.0 + G3 + 80.0);
+        assert_eq!((NAV_BADGE_R / G1).fract(), 0.0);
+    }
+
+    #[test]
+    fn theme_preference_resolves_and_preserves_old_choices() {
+        // Old state files: explicit dark/light survive exactly, and an
+        // unknown label keeps the long-standing Dark default.
+        assert_eq!(ThemePreference::from_label("dark"), ThemePreference::Dark);
+        assert_eq!(ThemePreference::from_label("light"), ThemePreference::Light);
+        assert_eq!(ThemePreference::from_label(""), ThemePreference::Dark);
+        assert_eq!(ThemePreference::from_label("junk"), ThemePreference::Dark);
+        // Pinned choices ignore the Windows app mode entirely.
+        assert_eq!(ThemePreference::Dark.resolve(Some(true)), ThemeKind::Dark);
+        assert_eq!(
+            ThemePreference::Light.resolve(Some(false)),
+            ThemeKind::Light
+        );
+        // System follows a read value; unread falls back to Dark.
+        assert_eq!(
+            ThemePreference::System.resolve(Some(true)),
+            ThemeKind::Light
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(Some(false)),
+            ThemeKind::Dark
+        );
+        assert_eq!(ThemePreference::System.resolve(None), ThemeKind::Dark);
+        // Labels round-trip, so the saved choice is the shown choice.
+        for pref in ThemePreference::ALL {
+            assert_eq!(ThemePreference::from_label(pref.label()), pref);
         }
     }
 

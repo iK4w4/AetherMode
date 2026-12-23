@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/AetherMode/releases"><img src="https://img.shields.io/github/v/release/iK4w4/AetherMode" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/download_size-~6.3_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~6.9_MB-brightgreen" alt="Download size">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm_Noncommercial_1.0.0-333" alt="License"></a>
   <a href="https://github.com/iK4w4/AetherMode/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherMode/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -41,11 +41,13 @@ Not code-signed yet, so SmartScreen may warn: **More info → Run anyway**.
 
 | | Maximum | Efficient |
 |---|---|---|
-| CPU | Full boost plugged in, bounded on battery | Boost on AC, off on battery, cores park when idle |
-| Display | Highest refresh the panel offers | Smooth lower refresh, dimmer on battery |
-| Timers | No sleep on AC, safe timers on battery | Sleep and screen-off on |
-| Lid | Do nothing only docked on AC | Always sleeps |
+| CPU | Full boost and fast ramp plugged in, bounded and quieter on battery; hardware performance control stays on so every preference takes effect | Full boost plugged in, stronger saving on battery through preference, parking and idle states; never a forced clock or voltage |
+| Display | Highest refresh the panel offers, exact chosen brightness, no dimming plugged in, windowed games use the flip model | Chosen brightness per power source, idle dim on battery, video playback saves power |
+| Timers | No sleep or screen-off plugged in by default; optional timers in Settings; battery sleep and hibernate timers always bounded | Shorter screen, sleep and hibernate timers, Energy Saver earlier on battery |
+| Lid and buttons | Lid does nothing only docked on AC; power and sleep buttons only ever sleep; opening the lid turns the display on | Same safe buttons; lid close sleeps on battery |
+| Devices | USB, PCIe, Wi-Fi and storage at full speed plugged in, light saving on battery | Deeper device, link and storage saving on battery, never maximum saving that drops devices |
 | Fans | Automatic curve, never forced | Automatic curve, never forced |
+| Battery | Low warning at your chosen level (10-30%), reserve warning at 7%, critical hibernate at 5% | Same guardrails; Efficient saves earlier so the ladder is reached later |
 
 Every setting is applied for a reason, shown in the app and the log.
 Nothing is turned on or off just because the mode changed.
@@ -56,13 +58,19 @@ A desktop has no battery or lid, so those settings are never touched.
 
 | | |
 |---|---|
-| **Machine scan** | CPU, GPU, RAM, storage, display, battery, BIOS, power plans — read from the machine, unknown stays unknown |
+| **Machine scan** | CPU, GPU, RAM, storage, display, battery, BIOS, power plans and Windows power state, read from the machine itself |
+| **First steps** | Three steps until the first verified apply: scan, pick a mode, apply and verify; the guide can be hidden and brought back from About |
 | **Verified apply** | Backup first, every value written then read back, mismatches named |
-| **Rollback** | One click back to the exact state before the first apply |
+| **Rollback** | One click back to the state before the first apply; the Windows Power Mode vote and vendor profile are named in the result as not restored, and overlay values that were absent before cannot be deleted through the power API |
 | **Drift check** | Names every value that no longer matches the mode |
-| **Diagnostics** | Problems found with evidence and the next step, exportable report |
-| **Live dashboard** | Mode cards with the reason for each setting, CPU and GPU load, RAM, refresh rate, battery — real readings only |
+| **Diagnostics** | Problems worst first with evidence and the exact next step, counts header, healthy checks collapsed, grouped exportable report; unknown readings stay unknown |
+| **Live dashboard** | Mode cards, CPU and GPU load, RAM, refresh rate and battery, real readings only; manual actions only, per-setting reasons behind a button |
 | **Auto-update** | Checks GitHub at startup, installs only when you click Update |
+| **Live log** | Grouped collapsible sections (Scan, Apply, Verify, Why, Manual) with elapsed times, filter and level chips; detail opens on demand |
+| **Keyboard** | F1 lists every shortcut; Ctrl+1 to Ctrl+6 jump to a page, Ctrl+S saves settings, Ctrl+F opens the log filter |
+| **Theme** | System, Dark or Light; System follows the Windows app mode |
+| **Light at idle** | Slow sensor and theme checks only, cached rows read not copied; sitting open costs near zero |
+| **About** | Version, credits, safety rules and the manual checks |
 | **Standalone** | Calls no other app or tool. Windows APIs only |
 
 ## Screenshots
@@ -77,15 +85,25 @@ A desktop has no battery or lid, so those settings are never touched.
 *Diagnostics.*
 
 ![Dashboard, light theme](screenshots/dashboard-light.png)
-*Light theme.*
+*Light theme. System and Dark are in the sidebar too.*
 
 ## Good to know
 
 - Vendor profile and fan settings are exact manual steps per brand, shown in the app. Nothing is faked, no fan boost, ever.
-- The discrete GPU is never polled on a laptop, so it stays asleep.
+- GPU load counts both adapters from the passive Windows counters Task Manager uses; no vendor tool is queried, so a sleeping discrete GPU stays asleep and shows a dash until a game wakes it.
 - No services or drivers are disabled.
-- Settings live in `AetherMode.toml` beside the exe. Backups live in `%LOCALAPPDATA%\AetherMode`.
-- To remove: roll back in the app if you want, then delete the folder.
+- Settings live in `AetherMode.toml` beside the exe, or in `%LOCALAPPDATA%\AetherMode` when that folder is not writable. Rollback backups and app state live in `%LOCALAPPDATA%\AetherMode` so a newer copy in a new folder still finds them.
+- Settings presets (Everyday, Desk, Travel, Quiet, Present) fill the brightness, refresh, timer, Energy Saver levels, low-battery warning and Efficient idle dim values in one click, Travel Maximum guard at 30% with warning at 20% and idle dim at 25%, Quiet warning at 15% and idle dim at 20%, Present idle dim at 50% so a shared screen stays readable, and Present bright with the screen staying on plugged in while battery timers stay bounded and guarded, without touching app lists or switches; tweak a slider afterwards and the set reads Custom, and nothing saves or applies until you save and apply a mode.
+- To remove it fully: roll back in the app first if you want the old power settings back (deleting files alone leaves the applied mode in place), close the app, delete the folder with the exe, then delete `%LOCALAPPDATA%\AetherMode` too — paste that path into the File Explorer address bar to open it. Keeping that folder instead keeps your settings and rollback backup for a later copy.
+
+## If something looks wrong
+
+- **Apply is blocked:** use **Relaunch as administrator** on the Dashboard. Scanning needs no admin.
+- **A value changed back:** **Check drift** on the Dashboard names it, then apply the mode again.
+- **Want the old state back:** **Roll back** on the Dashboard restores the snapshot from before the first apply.
+- **A reading says unknown:** the machine did not report it, and unknown is never guessed. Diagnostics says what to check.
+- **An update failed:** the old exe is restored. Download the new one from [Releases](https://github.com/iK4w4/AetherMode/releases) instead.
+- **Still stuck:** send the app version, your Windows version and the diagnostic report from the Diagnostics page to [@AskKawaBot](https://t.me/AskKawaBot) on Telegram, after removing anything personal.
 
 ## Updates
 

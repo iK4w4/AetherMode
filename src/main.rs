@@ -15,12 +15,12 @@ use egui_phosphor::regular as icons;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use theme::{
-    BtnKind, Palette, ThemeKind, F, G1, G2, G3, G4, G5, G6, H_CHIP, H_CTRL, H_CTRL_SM,
-    H_GRAPH_CARD, H_HEADER, H_MODE_CARD, H_STATUS, H_STAT_CARD, PAD_CARD, PAD_INSET, R_CARD,
-    R_CTRL, SIDEBAR_W,
+    BtnKind, Palette, ThemeKind, ThemePreference, F, G1, G2, G3, G4, G5, G6, H_CHIP, H_CTRL,
+    H_CTRL_SM, H_GRAPH_CARD, H_HEADER, H_MODE_CARD, H_STATUS, H_STAT_CARD, PAD_CARD, PAD_INSET,
+    R_CARD, R_CTRL, SIDEBAR_W,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Dashboard,
     Scan,
@@ -61,7 +61,217 @@ impl Tab {
             _ => Tab::Dashboard,
         }
     }
+    /// Ctrl+digit accelerator, numbered in sidebar order so the key
+    /// always matches the row the user sees.
+    fn shortcut(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "Ctrl+1",
+            Tab::Scan => "Ctrl+2",
+            Tab::Settings => "Ctrl+3",
+            Tab::Log => "Ctrl+4",
+            Tab::Diagnostics => "Ctrl+5",
+            Tab::About => "Ctrl+6",
+        }
+    }
 }
+
+/// Pages in sidebar order: the single order keyboard navigation and
+/// the sidebar itself both follow, so they can never drift apart.
+const NAV_TABS: [Tab; 6] = [
+    Tab::Dashboard,
+    Tab::Scan,
+    Tab::Settings,
+    Tab::Log,
+    Tab::Diagnostics,
+    Tab::About,
+];
+
+fn tab_for_digit(digit: u8) -> Option<Tab> {
+    NAV_TABS.get(digit.checked_sub(1)? as usize).copied()
+}
+
+fn cycled_tab(current: Tab, forward: bool) -> Tab {
+    let i = NAV_TABS.iter().position(|t| *t == current).unwrap_or(0);
+    let n = NAV_TABS.len();
+    NAV_TABS[if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
+    }]
+}
+
+/// What Ctrl+S does, decided in one place: never behind a modal, never
+/// while a job runs (Apply saves first anyway), and a press with
+/// nothing to save still answers instead of looking dead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SaveKeyAction {
+    Save,
+    AlreadySaved,
+    WaitForJob,
+    Ignore,
+}
+
+fn save_key_action(dirty: bool, busy: bool, modal_open: bool) -> SaveKeyAction {
+    if modal_open {
+        SaveKeyAction::Ignore
+    } else if busy {
+        SaveKeyAction::WaitForJob
+    } else if dirty {
+        SaveKeyAction::Save
+    } else {
+        SaveKeyAction::AlreadySaved
+    }
+}
+
+/// F1 opens the shortcut list, plain only: Ctrl, Alt or Shift with F1
+/// belongs to Windows or the focused control, and never behind a modal.
+/// What a window close does, decided in one place: a running job is
+/// asked about first (its own warning), then unsaved settings, so
+/// closing can never silently throw settings away. A confirmed
+/// close (Save / Don't save / Close anyway already chosen) passes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CloseAction {
+    Allow,
+    AskBusy,
+    AskUnsaved,
+}
+
+fn close_action(busy: bool, dirty: bool, confirmed: bool) -> CloseAction {
+    if confirmed {
+        CloseAction::Allow
+    } else if busy {
+        CloseAction::AskBusy
+    } else if dirty {
+        CloseAction::AskUnsaved
+    } else {
+        CloseAction::Allow
+    }
+}
+
+/// Exact widths of the Save / Don't save / Cancel buttons: they and
+/// their two gaps fill the 400 px dialog inner width exactly, each
+/// at least the 120 px minimum Windows guidance names.
+const CLOSE_UNSAVED_BUTTONS: [f32; 3] = [120.0, 132.0, 132.0];
+
+fn help_key_opens(modal_open: bool, ctrl: bool, alt: bool, shift: bool) -> bool {
+    !modal_open && !ctrl && !alt && !shift
+}
+
+/// Ctrl+F is the find key in Windows apps, so here it goes to the
+/// Live log and puts the cursor in the filter box. Plain Ctrl only:
+/// Ctrl+Shift+F and Alt combinations stay with Windows, and it never
+/// fires behind a modal.
+fn find_key_opens(modal_open: bool, alt: bool, shift: bool) -> bool {
+    !modal_open && !alt && !shift
+}
+
+/// Esc on the Live log removes the filter term, as in a Windows
+/// search box, but only when there is a term to remove: an Esc with
+/// an empty filter is left alone, and no other page is affected.
+/// F5 and Ctrl+R refresh the active window in Windows apps, so here
+/// they re-scan this machine: the readings behind every page are
+/// read again, and nothing is changed by reading them. Never behind
+/// a modal, and a press while a scan or job already runs answers
+/// instead of looking dead or starting a second scan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefreshKeyAction {
+    Rescan,
+    AlreadyScanning,
+    WaitForJob,
+    Ignore,
+}
+
+fn refresh_key_action(busy: bool, detecting: bool, modal_open: bool) -> RefreshKeyAction {
+    if modal_open {
+        RefreshKeyAction::Ignore
+    } else if busy {
+        RefreshKeyAction::WaitForJob
+    } else if detecting {
+        RefreshKeyAction::AlreadyScanning
+    } else {
+        RefreshKeyAction::Rescan
+    }
+}
+
+fn esc_clears_log_filter(tab: Tab, filter_empty: bool, modal_open: bool) -> bool {
+    tab == Tab::Log && !filter_empty && !modal_open
+}
+
+/// The three steps to a first applied mode, in order. The guide card
+/// on Scan and Dashboard names all three up front, so a new user
+/// knows what is coming and how little of it there is.
+const GUIDE_STEPS: [&str; 3] = ["Scan this machine", "Pick a mode", "Apply and verify"];
+
+/// The guide shows until a mode has been applied and verified or the
+/// user hides it, whichever comes first. An install that already
+/// applied a mode never sees it, and quitting before the first apply
+/// resumes it next launch instead of losing the guidance for good.
+/// Hiding it is not a dead end: asking for it again from About shows
+/// it for this session only, without clearing the saved done flag,
+/// so it never reappears on its own at the next launch.
+fn guide_visible(guide_done: bool, last_mode: Option<&str>, reshown: bool) -> bool {
+    reshown || (!guide_done && last_mode.is_none())
+}
+
+/// Which step the guide marks current on each page: Scan is step one,
+/// the Dashboard mode cards and Apply button are steps two and three
+/// together, so the Dashboard marks step two and step three follows
+/// in the same view. Other pages carry no guide.
+fn guide_current_step(tab: Tab) -> Option<usize> {
+    match tab {
+        Tab::Scan => Some(0),
+        Tab::Dashboard => Some(1),
+        _ => None,
+    }
+}
+
+/// Exact width of one guide step cell: three equal cells and their
+/// two gaps fill the row exactly, at any window width.
+fn guide_step_width(row_w: f32) -> f32 {
+    ((row_w - G2 * 2.0) / 3.0).max(0.0)
+}
+
+/// Every keyboard shortcut in one list, page rows generated from the
+/// same sidebar order the keys follow, so the help can never name a
+/// page or a digit the app does not use.
+fn shortcut_help_rows() -> Vec<(String, String)> {
+    let mut rows = vec![("F1".to_string(), "Show this list".to_string())];
+    for tab in NAV_TABS {
+        rows.push((tab.shortcut().to_string(), format!("Go to {}", tab.title())));
+    }
+    rows.push(("Ctrl+Tab".into(), "Next page".into()));
+    rows.push(("Ctrl+Shift+Tab".into(), "Previous page".into()));
+    rows.push(("Ctrl+S".into(), "Save settings".into()));
+    rows.push(("Ctrl+F".into(), "Find in the live log".into()));
+    rows.push(("F5 / Ctrl+R".into(), "Re-scan this machine".into()));
+    rows.push(("Tab / Shift+Tab".into(), "Move between controls".into()));
+    rows.push((
+        "Enter / Space".into(),
+        "Use the focused button or mode card".into(),
+    ));
+    rows.push((
+        "Arrows / PgUp / PgDn / Home / End".into(),
+        "Adjust the focused slider".into(),
+    ));
+    rows.push((
+        "Esc".into(),
+        "Close a dialog, or clear the log filter".into(),
+    ));
+    rows
+}
+
+/// Short in-app help for the states a user can actually hit, one
+/// symptom and one next step per line, so it can be scanned instead
+/// of read. Every step names a control or page that exists; the
+/// README carries the same steps for anyone not in the app.
+const HELP_LINES: [&str; 6] = [
+    "Apply is blocked: use Relaunch as administrator on the Dashboard. Scanning needs no admin.",
+    "A value changed back: Check drift on the Dashboard names it, then apply the mode again.",
+    "Want the old state back: Roll back on the Dashboard restores the snapshot from before the first apply.",
+    "A reading says unknown: the machine did not report it, and unknown is never guessed. Diagnostics says what to check.",
+    "An update failed: the old exe is restored. Download the new one from Releases instead.",
+    "Still stuck: send the version above, your Windows version and the diagnostic report to @AskKawaBot, after removing anything personal.",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Modal {
@@ -70,7 +280,9 @@ enum Modal {
     Reset,
     MaxOnBattery,
     CloseBusy,
+    CloseUnsaved,
     ReloadSettings,
+    Shortcuts,
 }
 
 enum Msg {
@@ -88,8 +300,39 @@ struct Toast {
     until: Instant,
 }
 
-/// (log length, filter text, level filter, row indices, level counts)
-type LogRowsCache = (usize, String, Option<LogLevel>, Vec<usize>, [usize; 4]);
+/// One rendered Live log row: a collapsible section header, or a line.
+/// Live log geometry: elapsed column, level chip, header and line
+/// heights. One source, so height math and painting cannot drift.
+const LOG_TIME_W: f32 = 40.0;
+const LOG_CHIP_W: f32 = 44.0;
+const LOG_HEADER_H: f32 = 28.0;
+const LOG_LINE_H: f32 = 15.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum LogRow {
+    Header(usize),
+    Line(usize),
+}
+
+/// Cached Live log view model. Keyed by the log sequence counter
+/// (not length: at the 2000-line cap the length stops changing while
+/// lines drain and arrive, which used to serve stale rows), the
+/// filter, the level filter, the expanded-section set and the width
+/// the row heights were measured for. Rebuilt only when one changes,
+/// never per animation frame.
+struct LogRowsCache {
+    seq: u64,
+    filter: String,
+    level: Option<LogLevel>,
+    expanded_hash: u64,
+    width_key: i32,
+    rows: Vec<LogRow>,
+    sections: Vec<LogSection>,
+    counts: [usize; 4],
+    /// Prefix sums of row heights, len = rows + 1, for viewport
+    /// virtualization: only rows on screen are ever laid out.
+    offsets: Vec<f32>,
+}
 
 struct App {
     ctx: egui::Context,
@@ -99,6 +342,10 @@ struct App {
     /// True on the very first launch (no config file existed yet): the scan
     /// view opens as soon as the first detection lands.
     first_run: bool,
+    /// The user asked to see the three-step guide again from About:
+    /// session-only, never persisted, cleared by Hide guide and by a
+    /// verified apply.
+    guide_reshown: bool,
     current: CurrentMode,
     cfg: Config,
     saved_cfg: Config,
@@ -113,6 +360,19 @@ struct App {
     drift: Vec<String>,
     target: Mode,
     theme_kind: ThemeKind,
+    /// System / Dark / Light as picked; theme_kind is what it resolves
+    /// to right now.
+    theme_pref: ThemePreference,
+    /// Dashboard live update speed as picked; applies at once.
+    live_speed: LiveUpdateSpeed,
+    /// Windows Animation effects off: switches snap, the graph steps
+    /// per reading instead of scrolling. Re-read at most every 5 s
+    /// on frames that happen anyway, never by arming a wake-up.
+    reduced_motion: bool,
+    last_motion_check: Option<Instant>,
+    /// Last Windows app-mode check while following System, so the
+    /// registry is read at most every few seconds, never per frame.
+    last_theme_check: Option<Instant>,
     pal: Palette,
     /// Native window handle, for title-bar theming. 0 when unavailable.
     hwnd: isize,
@@ -120,8 +380,19 @@ struct App {
     modal: Modal,
     toast: Option<Toast>,
     log_filter: String,
+    /// Ctrl+F asked for the filter box: focus it (and select any term
+    /// already there) on the next Live log frame, then clear this.
+    focus_log_filter: bool,
     log_level_filter: Option<LogLevel>,
     log_follow: bool,
+    /// Next log line identity; also the cache invalidation key.
+    log_seq: u64,
+    /// Sections whose open/closed state the user flipped from the
+    /// group default, keyed by first-line seq.
+    log_toggled: std::collections::HashSet<u64>,
+    /// Diagnostics healthy-checks summary expanded.
+    diag_healthy_open: bool,
+    diag_report_open: bool,
     diag_cache: String,
     diag_dirty: bool,
     /// Cached self-diagnosis (recomputed at most every 2 s or when the
@@ -196,12 +467,28 @@ fn text_to_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Same answer as `text_to_list(text) == saved`, without building the
+/// list: the unsaved-settings check runs every frame (sidebar dot,
+/// save bar, close guard), and rebuilding three app lists with a
+/// String per line each time was pure allocation churn at idle.
+/// Trimmed non-empty lines must match the saved entries in order.
+fn text_list_matches(text: &str, saved: &[String]) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    saved
+        .iter()
+        .all(|entry| lines.next() == Some(entry.as_str()))
+        && lines.next().is_none()
+}
+
 impl App {
     fn new(ctx: egui::Context, already_running: bool, hwnd: isize) -> Self {
-        let state = platform::load_state();
-        let theme_kind = ThemeKind::from_label(&state.theme);
+        let (state, state_notes) = platform::load_state();
+        let theme_pref = ThemePreference::from_label(&state.theme);
+        let live_speed = LiveUpdateSpeed::from_label(&state.live_update_speed);
+        let theme_kind = theme_pref.resolve(platform::system_apps_use_light_theme());
+        let reduced_motion = reduced_motion(platform::system_animations_enabled());
         let pal = theme::palette(theme_kind);
-        theme::apply_visuals(&ctx, &pal);
+        theme::apply_visuals(&ctx, &pal, reduced_motion);
         let first_run = !state.scan_seen && !already_running;
         let logo = ctx.load_texture(
             "aethermode-logo",
@@ -218,6 +505,7 @@ impl App {
             detecting: false,
             first_detect_done: false,
             first_run,
+            guide_reshown: false,
             current: CurrentMode::Unknown,
             saved_cfg: cfg.clone(),
             useful_text: list_to_text(&cfg.useful_startup_apps),
@@ -239,14 +527,24 @@ impl App {
             drift: Vec::new(),
             target: Mode::Maximum,
             theme_kind,
+            theme_pref,
+            live_speed,
+            reduced_motion,
+            last_motion_check: None,
+            last_theme_check: None,
             pal,
             hwnd,
             state,
             modal: Modal::None,
             toast: None,
             log_filter: String::new(),
+            focus_log_filter: false,
             log_level_filter: None,
             log_follow: true,
+            log_seq: 0,
+            log_toggled: std::collections::HashSet::new(),
+            diag_healthy_open: false,
+            diag_report_open: true,
             diag_cache: String::new(),
             diag_dirty: true,
             problems_cache: None,
@@ -287,6 +585,12 @@ impl App {
         };
         update::cleanup_old_exe();
         app.push_log(format!("{APP_NAME} {APP_VERSION} started."), LogLevel::Info);
+        if app.reduced_motion {
+            app.push_log(
+                "Windows animation effects are off: switches snap and the graph steps per reading instead of scrolling.".into(),
+                LogLevel::Info,
+            );
+        }
         app.push_log(
             "Standalone: no external app or tool is used.".into(),
             LogLevel::Info,
@@ -303,7 +607,7 @@ impl App {
                 LogLevel::Warn,
             );
         }
-        for note in notes {
+        for note in state_notes.into_iter().chain(notes) {
             app.push_log(note, LogLevel::Warn);
         }
         // Debug-only demo seed for UI proof renders. Compiled out of
@@ -334,20 +638,44 @@ impl App {
             &std::env::var("AETHERMODE_DEMO_TAB").unwrap_or_else(|_| "dashboard".into()),
         );
         if let Ok(theme) = std::env::var("AETHERMODE_DEMO_THEME") {
-            self.theme_kind = ThemeKind::from_label(&theme);
+            self.theme_pref = ThemePreference::from_label(&theme);
+            self.theme_kind = self
+                .theme_pref
+                .resolve(platform::system_apps_use_light_theme());
             self.pal = theme::palette(self.theme_kind);
-            theme::apply_visuals(&self.ctx, &self.pal);
+            theme::apply_visuals(&self.ctx, &self.pal, self.reduced_motion);
         }
         self.first_detect_done = true;
         self.current = CurrentMode::Maximum;
         self.target = Mode::Maximum;
+        // Proof render of the F1 shortcut list on request.
+        if std::env::var("AETHERMODE_DEMO_SHORTCUTS").as_deref() == Ok("1") {
+            self.modal = Modal::Shortcuts;
+        }
+        // Proof render of the close-with-unsaved dialog on request.
+        if std::env::var("AETHERMODE_DEMO_CLOSE_UNSAVED").as_deref() == Ok("1") {
+            self.cfg.maximum_brightness = if self.cfg.maximum_brightness == 100 {
+                95
+            } else {
+                100
+            };
+            self.modal = Modal::CloseUnsaved;
+        }
+        // Proof renders of the unsaved dot / save bar on request.
+        if std::env::var("AETHERMODE_DEMO_DIRTY").as_deref() == Ok("1") {
+            self.cfg.maximum_brightness = if self.cfg.maximum_brightness == 100 {
+                95
+            } else {
+                100
+            };
+        }
         if desktop {
             // Example desktop: single display GPU, no battery, no vendor
             // sensor. The GPU reads Active with load, never Asleep.
             self.hw = Some(Hardware {
                 manufacturer: "Example Systems".into(),
                 model: "Desktop X1".into(),
-                cpu: "Intel(R) Core(TM) i7-12700".into(),
+                cpu: "Intel(R) Core(TM) i7-14700".into(),
                 logical_processors: 20,
                 cpu_cores: Some(12),
                 cpu_perf_cores: Some(8),
@@ -373,9 +701,33 @@ impl App {
                 bios_version: "1.20".into(),
                 bios_date: "01/01/2026".into(),
                 active_plan: "AetherMode Maximum".into(),
+                hibernate_enabled: Some(true),
+                hiberfile_reduced: Some(false),
+                fast_startup_enabled: Some(true),
+                modern_standby: Some(false),
+                s3_sleep: Some(true),
+                power_throttling_off: Some(false),
+                gpu_scheduling: Some(true),
+                memory_integrity: Some(true),
+                secure_boot: Some(true),
+                uac_enabled: Some(true),
+                uac_never_notify: Some(false),
+                delete_notify_policy_disabled: None,
+                ntfs_delete_notify_disabled: Some(false),
+                firewall_off_profiles: Some(vec![]),
+                automatic_updates_disabled: Some(false),
+                restart_pending_reasons: Some(vec![]),
+                uptime_seconds: Some(2 * 86_400 + 4 * 3_600 + 9 * 60),
+                energy_saver_on: None,
+                display_count: Some(2),
+                remote_desktop_allowed: Some(false),
+                commit_used_bytes: Some(25_165_824_000),
+                commit_limit_bytes: Some(49_400_000_000),
+                commit_peak_bytes: Some(43_100_000_000),
                 storage_model: "Example NVMe SSD".into(),
                 storage_capacity_gb: Some(1000),
                 storage_bus: "NVMe".into(),
+                storage_free_bytes: Some(420_000_000_000),
                 vendor_software: vec![],
                 power_plans: [
                     "Balanced",
@@ -410,7 +762,9 @@ impl App {
             });
             self.sensors = Sensors {
                 cpu_load_percent: Some(5.0),
-                gpu_load_percent: Some(6.0),
+                gpu_load_percent: Some(72.0),
+                gpu_display_percent: Some(9.0),
+                gpu_discrete_percent: Some(72.0),
                 ram_used_percent: Some(62.0),
                 ram_used_gb: Some(19.9),
                 ram_total_gb: Some(32.0),
@@ -481,15 +835,41 @@ impl App {
                 battery_design_mwh: Some(90000),
                 battery_full_mwh: Some(82800),
                 battery_cycles: Some(120),
+                battery_temperature_tenths_c: Some(315),
                 os_edition: "Windows 11 Home".into(),
                 bios_version: "1.10".into(),
                 bios_date: "01/01/2026".into(),
                 active_plan: "AetherMode Maximum".into(),
+                hibernate_enabled: Some(true),
+                hiberfile_reduced: Some(false),
+                fast_startup_enabled: Some(true),
+                modern_standby: Some(true),
+                s3_sleep: Some(false),
+                power_throttling_off: Some(false),
+                gpu_scheduling: Some(true),
+                memory_integrity: Some(true),
+                secure_boot: Some(true),
+                uac_enabled: Some(true),
+                uac_never_notify: Some(false),
+                delete_notify_policy_disabled: None,
+                ntfs_delete_notify_disabled: Some(false),
+                firewall_off_profiles: Some(vec![]),
+                automatic_updates_disabled: Some(false),
+                restart_pending_reasons: Some(vec![]),
+                uptime_seconds: Some(2 * 86_400 + 4 * 3_600 + 9 * 60),
+                energy_saver_on: Some(false),
+                display_count: Some(1),
+                remote_desktop_allowed: Some(false),
+                commit_used_bytes: Some(25_165_824_000),
+                commit_limit_bytes: Some(49_400_000_000),
+                commit_peak_bytes: Some(43_100_000_000),
                 storage_model: "Example NVMe SSD".into(),
                 storage_capacity_gb: Some(1000),
                 storage_bus: "NVMe".into(),
+                storage_free_bytes: Some(420_000_000_000),
                 battery_percent: Some(80),
                 on_ac: Some(true),
+                charge_watts: Some(45.0),
                 os_build: "Windows 11 (build 26100.1)".into(),
                 vendor_software: vec!["MSI Center".into()],
                 power_plans: [
@@ -524,16 +904,27 @@ impl App {
             self.sensors = Sensors {
                 battery_percent: Some(80),
                 on_ac: Some(true),
+                charge_watts: Some(45.0),
                 cpu_load_percent: Some(18.0),
+                gpu_load_percent: Some(72.0),
+                gpu_display_percent: Some(9.0),
+                gpu_discrete_percent: Some(72.0),
                 ram_used_percent: Some(44.0),
                 ram_used_gb: Some(14.1),
                 ram_total_gb: Some(32.0),
                 ..Default::default()
             };
-            for i in 0..120 {
-                let t = i as f64 * 0.5;
-                self.cpu_load_samples
-                    .push(t, 18.0 + (i as f32 * 0.07).sin() * 6.0);
+            // Proof render of the graph collecting state on request:
+            // one seeded sample, so the longer collecting message
+            // shows and must wrap inside the plot at narrow widths.
+            if std::env::var("AETHERMODE_DEMO_COLLECTING").as_deref() == Ok("1") {
+                self.cpu_load_samples.push(59.5, 18.0);
+            } else {
+                for i in 0..120 {
+                    let t = i as f64 * 0.5;
+                    self.cpu_load_samples
+                        .push(t, 18.0 + (i as f32 * 0.07).sin() * 6.0);
+                }
             }
             let verify: Vec<String> = (1..=30)
                 .map(|i| format!("Power value {i}: AC=100 DC=100 OK"))
@@ -558,27 +949,83 @@ impl App {
         self.progress_label = "Ready".into();
         self.state.last_mode = Some("Maximum".into());
         self.state.last_apply_time = "demo".into();
-        self.push_log("Demo seed (debug build only).".into(), LogLevel::Info);
-        self.push_log(
-            "Scan finished: machine class and hardware read.".into(),
-            LogLevel::Ok,
-        );
-        self.push_log(
-            "Maximum applied and verified. Failed steps: 0.".into(),
-            LogLevel::Ok,
-        );
-        self.push_log(
-            "Vendor profile is a manual step on this machine.".into(),
-            LogLevel::Warn,
-        );
-        self.push_log(
-            "Live sensors sampling twice a second.".into(),
-            LogLevel::Info,
-        );
+        // Proof render of the first-apply guide on request: pretend no
+        // mode was ever applied and the guide was never hidden.
+        if std::env::var("AETHERMODE_DEMO_GUIDE").as_deref() == Ok("1") {
+            self.state.last_mode = None;
+            self.state.guide_done = false;
+        }
+        if let Some(report) = &mut self.last_report {
+            for i in 1..=152 {
+                report.manual.push(format!(
+                    "Setting {i}: Why: performance bias only where power is free; never pinned, responsiveness kept on both sources."
+                ));
+            }
+        }
+        // Grouped seed mirroring a real apply, so log/diagnostics
+        // proof renders show the sections a user actually gets.
+        for line in [
+            "Laptop: Demo Laptop 15",
+            "CPU: Demo i7 (20 logical, hybrid 6 performance + 8 efficiency cores)",
+            "GPU: Demo RTX Laptop GPU + Demo UHD Graphics",
+            "RAM: 16 GB DDR5, 1 stick(s) @ 4800 MHz, single-channel (firmware)",
+            "Display: 1920x1080 @ 240 Hz now, primary display offers 60 Hz, 240 Hz",
+            "Battery: 80% / AC",
+            "Secure Boot: on as Windows reports it",
+            "Windows firewall: on for the domain, private and public profiles",
+        ] {
+            self.push_log_group(line.into(), LogLevel::Info, LogGroup::Scan);
+        }
+        for line in [
+            "[  3%] Preparing Maximum",
+            "[ 10%] Backup saved",
+            "[ 18%] Writing power values",
+            "[100%] Verified",
+            "Maximum applied and verified. Failed steps: 0.",
+            "[OK] Backup snapshot - Recovered baseline saved. Rollback returns to 'Balanced'.",
+            "[OK] Create plan - AetherMode Maximum rebuilt fresh from Balanced",
+            "[OK] Verify - 152 of 152 power values read back correct",
+        ] {
+            let level = if line.starts_with("[OK]") || line.contains("applied and verified") {
+                LogLevel::Ok
+            } else {
+                LogLevel::Info
+            };
+            self.push_log_group(line.into(), level, LogGroup::Apply);
+        }
+        for i in 1..=152 {
+            self.push_log_group(
+                format!("Setting {i}: AC=100 DC=50 OK"),
+                LogLevel::Info,
+                LogGroup::Verify,
+            );
+        }
+        for i in 1..=152 {
+            self.push_log_group(
+                format!("Setting {i}: Why: performance bias only where power is free; never pinned, responsiveness kept on both sources."),
+                LogLevel::Info,
+                LogGroup::Why,
+            );
+        }
+        for line in [
+            "Vendor profile is a manual step: set Extreme Performance, fan boost OFF.",
+            "Restart Windows once after switching modes. Some values need it.",
+            "Fans must follow temperature only, on their automatic curve, never fan boost.",
+        ] {
+            self.push_log_group(line.into(), LogLevel::Info, LogGroup::Manual);
+        }
     }
 
     fn push_log(&mut self, text: String, level: LogLevel) {
-        self.log.push(LogLine::new(text, level));
+        self.push_log_group(text, level, LogGroup::Session);
+    }
+
+    fn push_log_group(&mut self, text: String, level: LogLevel, group: LogGroup) {
+        let mut line = LogLine::grouped(text, level, group);
+        line.at_secs = self.started.elapsed().as_secs();
+        line.seq = self.log_seq;
+        self.log_seq += 1;
+        self.log.push(line);
         if self.log.len() > 2000 {
             let excess = self.log.len() - 2000;
             self.log.drain(..excess);
@@ -688,6 +1135,7 @@ impl App {
                             hw.on_ac = sensors.on_ac;
                         }
                         hw.discharge_watts = sensors.discharge_watts;
+                        hw.charge_watts = sensors.charge_watts;
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -726,7 +1174,11 @@ impl App {
         if self.tab != Tab::Dashboard || self.hw.is_none() || self.busy || minimized {
             return;
         }
-        let cadence = sensor_cadence();
+        // Paused takes no readings and arms no wake-ups: the frozen
+        // dashboard costs nothing until the user picks a speed again.
+        let Some(cadence) = self.live_speed.cadence() else {
+            return;
+        };
         let age = self.last_sensor_poll.map(|t| t.elapsed());
         if poll_due(age, cadence, self.sensor_inflight) {
             self.sensor_inflight = true;
@@ -758,11 +1210,7 @@ impl App {
         // other pages and a hidden window burn nothing.
         let age = self.last_sensor_poll.map(|t| t.elapsed());
         let delay = next_poll_delay(age, cadence, self.sensor_inflight);
-        let frame = if focused {
-            graph_frame_interval()
-        } else {
-            graph_frame_interval_unfocused()
-        };
+        let frame = dashboard_frame_interval(focused, self.reduced_motion, cadence);
         ctx.request_repaint_after(delay.min(frame));
     }
 
@@ -791,19 +1239,13 @@ impl App {
     }
 
     fn settings_dirty(&self) -> bool {
-        self.cfg.maximum_brightness != self.saved_cfg.maximum_brightness
-            || self.cfg.efficient_brightness != self.saved_cfg.efficient_brightness
-            || self.cfg.maximum_refresh_hz != self.saved_cfg.maximum_refresh_hz
-            || self.cfg.efficient_refresh_hz != self.saved_cfg.efficient_refresh_hz
-            || self.cfg.efficient_standby_minutes != self.saved_cfg.efficient_standby_minutes
-            || self.cfg.efficient_monitor_minutes != self.saved_cfg.efficient_monitor_minutes
-            || self.cfg.apply_browser_policies != self.saved_cfg.apply_browser_policies
-            || self.cfg.apply_startup_apps != self.saved_cfg.apply_startup_apps
-            || self.cfg.apply_gpu_preferences != self.saved_cfg.apply_gpu_preferences
-            || self.cfg.show_vendor_guidance != self.saved_cfg.show_vendor_guidance
-            || text_to_list(&self.useful_text) != self.saved_cfg.useful_startup_apps
-            || text_to_list(&self.junk_text) != self.saved_cfg.junk_startup_apps
-            || text_to_list(&self.gpu_text) != self.saved_cfg.high_performance_gpu_apps
+        // Whole-config compare: a hand-listed field set silently missed
+        // the Maximum timers, Energy Saver level and update switch, so
+        // changing only one of those never showed the save bar.
+        self.cfg != self.saved_cfg
+            || !text_list_matches(&self.useful_text, &self.saved_cfg.useful_startup_apps)
+            || !text_list_matches(&self.junk_text, &self.saved_cfg.junk_startup_apps)
+            || !text_list_matches(&self.gpu_text, &self.saved_cfg.high_performance_gpu_apps)
     }
 
     /// Validate + persist settings. Returns corrections made.
@@ -817,6 +1259,46 @@ impl App {
         platform::save_config(&self.cfg)?;
         self.saved_cfg = self.cfg.clone();
         Ok(corrections)
+    }
+
+    /// Save with the same words everywhere: the Settings save bar and
+    /// Ctrl+S share this, so the result never reads two ways.
+    fn save_settings_ui(&mut self) {
+        match self.save_settings() {
+            Ok(corrections) => {
+                for c in &corrections {
+                    self.push_log(format!("Settings corrected: {c}"), LogLevel::Warn);
+                }
+                self.toast("Settings saved.".into(), true);
+            }
+            Err(e) => self.toast(format!("Save failed: {e}"), false),
+        }
+    }
+
+    /// Save before a restart-style exit (admin relaunch, update
+    /// install) that closes this window without a close prompt, so
+    /// unsaved settings are never thrown away silently. A failed
+    /// save stops the exit and says what to do.
+    fn save_before_exit(&mut self) -> bool {
+        if !self.settings_dirty() {
+            return true;
+        }
+        match self.save_settings() {
+            Ok(corrections) => {
+                for c in &corrections {
+                    self.push_log(format!("Settings corrected: {c}"), LogLevel::Warn);
+                }
+                self.push_log(
+                    "Unsaved settings saved before restart.".into(),
+                    LogLevel::Ok,
+                );
+                true
+            }
+            Err(e) => {
+                self.toast(format!("Save failed: {e}. Fix it, then try again."), false);
+                false
+            }
+        }
     }
 
     fn apply(&mut self, mode: Mode) {
@@ -988,6 +1470,10 @@ impl App {
         if self.update_installing || self.busy {
             return;
         }
+        // Installing restarts the app: save first, never lose edits.
+        if !self.save_before_exit() {
+            return;
+        }
         self.update_installing = true;
         self.update_status = format!("Downloading {}...", release.version);
         let (tx, rx) = channel();
@@ -1023,12 +1509,17 @@ impl App {
                     };
                     // Coalesce: the label updates every message, the log
                     // only records step changes.
-                    if label != self.last_logged_progress {
-                        self.push_log(
-                            format!("[{:>3.0}%] {label}", self.progress * 100.0),
+                    // One line per step, not per value: the counter
+                    // in "Writing power values (57/152)" is progress
+                    // inside one step and used to mint 152 log lines.
+                    let key = progress_log_key(&label).to_string();
+                    if key != self.last_logged_progress {
+                        self.push_log_group(
+                            format!("[{:>3.0}%] {key}", self.progress * 100.0),
                             LogLevel::Info,
+                            LogGroup::Apply,
                         );
-                        self.last_logged_progress = label.clone();
+                        self.last_logged_progress = key;
                     }
                     self.progress_label = label;
                 }
@@ -1045,35 +1536,41 @@ impl App {
                     } else {
                         LogLevel::Ok
                     };
-                    self.push_log(report.headline(), level);
+                    self.push_log_group(report.headline(), level, LogGroup::Apply);
                     for s in &report.steps {
-                        self.push_log(
+                        self.push_log_group(
                             format!(
                                 "[{}] {} - {}",
                                 if s.ok { "OK" } else { "FAILED" },
                                 s.name,
                                 s.detail
                             ),
-                            if s.ok {
-                                LogLevel::Info
-                            } else {
-                                LogLevel::Error
-                            },
+                            if s.ok { LogLevel::Ok } else { LogLevel::Error },
+                            LogGroup::Apply,
                         );
                     }
                     for v in &report.verify {
-                        self.push_log(format!("verify: {v}"), LogLevel::Info);
+                        self.push_log_group(v.clone(), LogLevel::Info, LogGroup::Verify);
                     }
                     for m in &report.manual {
                         // Guidance, not a warning: a perfect apply must
                         // read 0 warnings, matching Problems found.
-                        self.push_log(format!("manual: {m}"), LogLevel::Info);
+                        let group = if m.contains(": Why: ") {
+                            LogGroup::Why
+                        } else {
+                            LogGroup::Manual
+                        };
+                        self.push_log_group(m.clone(), LogLevel::Info, group);
                     }
                     let ok = report.fully_verified() && !report.aborted_before_changes();
                     if ok {
                         self.state.last_mode = Some(report.mode.clone());
                         self.state.last_apply_time = report.finished_at.clone();
                         self.state.verify_ok = true;
+                        // First verified apply finishes the guide for
+                        // good, even after a later rollback.
+                        self.state.guide_done = true;
+                        self.guide_reshown = false;
                         platform::save_state(&self.state);
                     }
                     self.toast(report.headline(), ok);
@@ -1093,7 +1590,7 @@ impl App {
                     if !self.first_detect_done {
                         self.first_detect_done = true;
                         for line in hw.summary_lines() {
-                            self.push_log(line, LogLevel::Info);
+                            self.push_log_group(line, LogLevel::Info, LogGroup::Scan);
                         }
                         if self.first_run {
                             self.tab = Tab::Scan;
@@ -1111,6 +1608,7 @@ impl App {
                     self.sensors.battery_percent = hw.battery_percent;
                     self.sensors.on_ac = hw.on_ac;
                     self.sensors.discharge_watts = hw.discharge_watts;
+                    self.sensors.charge_watts = hw.charge_watts;
                     self.last_sensor_poll = None;
                     self.hw = Some(*hw);
                     self.diag_dirty = true;
@@ -1124,7 +1622,7 @@ impl App {
                         } else {
                             LogLevel::Info
                         };
-                        self.push_log(line.clone(), level);
+                        self.push_log_group(line.clone(), level, LogGroup::Apply);
                     }
                     self.drift = lines;
                 }
@@ -1183,13 +1681,81 @@ impl App {
         }
     }
 
-    fn set_theme(&mut self, kind: ThemeKind) {
+    fn set_theme_pref(&mut self, pref: ThemePreference) {
+        self.theme_pref = pref;
+        self.state.theme = pref.label().into();
+        platform::save_state(&self.state);
+        self.apply_theme_kind(pref.resolve(platform::system_apps_use_light_theme()));
+    }
+
+    fn set_live_speed(&mut self, speed: LiveUpdateSpeed) {
+        if speed == self.live_speed {
+            return;
+        }
+        self.live_speed = speed;
+        self.state.live_update_speed = speed.label().into();
+        platform::save_state(&self.state);
+        // Resuming reads at once instead of waiting out the old
+        // interval; pausing lets an in-flight reading land, then the
+        // poll chain stops arming wake-ups.
+        self.last_sensor_poll = None;
+        self.toast(
+            format!("Live updates: {}. {}", speed.title(), speed.summary()),
+            true,
+        );
+    }
+
+    fn apply_theme_kind(&mut self, kind: ThemeKind) {
         self.theme_kind = kind;
         self.pal = theme::palette(kind);
-        theme::apply_visuals(&self.ctx, &self.pal);
-        self.state.theme = kind.label().into();
-        platform::save_state(&self.state);
+        theme::apply_visuals(&self.ctx, &self.pal, self.reduced_motion);
         platform::set_titlebar_theme(self.hwnd, kind == ThemeKind::Dark);
+    }
+
+    /// Re-read the Windows Animation effects switch at most every
+    /// 5 seconds, only on frames that happen anyway: flipping it in
+    /// Windows Settings is picked up on the next interaction or
+    /// dashboard reading, before any animation would run, and an
+    /// idle window arms no wake-up for it.
+    fn follow_reduced_motion(&mut self, ctx: &egui::Context) {
+        let due = self
+            .last_motion_check
+            .map(|t| t.elapsed() >= Duration::from_secs(5))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.last_motion_check = Some(Instant::now());
+        let reduced = reduced_motion(platform::system_animations_enabled());
+        if reduced != self.reduced_motion {
+            self.reduced_motion = reduced;
+            theme::apply_visuals(ctx, &self.pal, reduced);
+            ctx.request_repaint();
+        }
+    }
+
+    /// While following System, re-read the Windows app mode at most
+    /// every 5 seconds so flipping Windows between light and dark is
+    /// picked up without a restart, at near-zero idle cost. Pinned
+    /// Dark/Light never reads the registry.
+    fn follow_system_theme(&mut self, ctx: &egui::Context) {
+        if self.theme_pref != ThemePreference::System {
+            return;
+        }
+        let due = self
+            .last_theme_check
+            .map(|t| t.elapsed() >= Duration::from_secs(5))
+            .unwrap_or(true);
+        if due {
+            self.last_theme_check = Some(Instant::now());
+            let kind = self
+                .theme_pref
+                .resolve(platform::system_apps_use_light_theme());
+            if kind != self.theme_kind {
+                self.apply_theme_kind(kind);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(5));
     }
 }
 
@@ -1235,9 +1801,31 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
         }
         let start = row * cols;
         let count = (tiles.len() - start).min(cols);
+        // Row height is exact: as tall as the tallest tile in the row.
+        // A detail that does not fit one line wraps to a second line
+        // instead of being cut off, and the chip row keeps its own
+        // space below it. Same column math as card_row, gap G3.
+        let total_w = ui.available_width();
+        let col_w = ((total_w - G3 * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
+        let inner_w = (col_w - PAD_CARD * 2.0).max(0.0);
+        let detail_font = theme::font_id(F::Reg, 13.0);
+        let line_h = theme::wrapped_height(ui, "Ag", detail_font.clone(), inner_w.max(40.0));
+        let row_h = tiles[start..start + count]
+            .iter()
+            .map(|tile| {
+                let lines = if tile.detail.contains('\n')
+                    || theme::text_width(ui, &tile.detail, detail_font.clone()) > inner_w
+                {
+                    2.0
+                } else {
+                    1.0
+                };
+                theme::hardware_tile_height(line_h * lines, !tile.chips.is_empty())
+            })
+            .fold(0.0_f32, f32::max);
         // A short last row still spans the full width: tiles stretch
         // instead of leaving a dead column on the right.
-        card_row(ui, p, count, 140.0, G3, |ui, i| {
+        card_row(ui, p, count, row_h, G3, |ui, i| {
             let tile = &tiles[start + i];
             let r = ui.max_rect();
             let painter = ui.painter();
@@ -1281,30 +1869,38 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
             theme::paint_left_centered(
                 painter,
                 r.left(),
-                r.top() + 48.0,
+                r.top() + theme::HW_TILE_VALUE_CY,
                 &tile.value,
                 theme::font_id(F::Sb, vsize),
                 p.text,
             );
             if !tile.detail.is_empty() {
-                theme::paint_elided(
+                // Two wrapped lines at most, top-aligned on the shared
+                // tile grid; elided only past the second line. The
+                // chip row below keeps its reserved space, so detail
+                // and chips never touch.
+                let chips_h = if tile.chips.is_empty() {
+                    0.0
+                } else {
+                    G2 + theme::H_PILL
+                };
+                let detail_h =
+                    (r.bottom() - chips_h - (r.top() + theme::HW_TILE_DETAIL_TOP)).max(0.0);
+                theme::paint_wrapped_rows(
                     painter,
                     egui::Rect::from_min_size(
-                        egui::Pos2::new(
-                            r.left(),
-                            r.top() + if tile.chips.is_empty() { 68.0 } else { 60.0 },
-                        ),
-                        egui::vec2(r.width(), 16.0),
+                        egui::Pos2::new(r.left(), r.top() + theme::HW_TILE_DETAIL_TOP),
+                        egui::vec2(r.width(), detail_h),
                     ),
                     &tile.detail,
                     theme::font_id(F::Reg, 13.0),
                     p.dim,
-                    false,
+                    2,
                 );
             }
             if !tile.chips.is_empty() {
                 let mut x = r.left();
-                let y = r.bottom() - 24.0;
+                let y = r.bottom() - theme::H_PILL;
                 for text in &tile.chips {
                     let font = theme::font_id(F::Med, 11.5);
                     let tw = theme::text_width(ui, text, font.clone());
@@ -1312,8 +1908,10 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                     if x + w > r.right() {
                         break;
                     }
-                    let rect =
-                        egui::Rect::from_min_size(egui::Pos2::new(x, y), egui::vec2(w, 24.0));
+                    let rect = egui::Rect::from_min_size(
+                        egui::Pos2::new(x, y),
+                        egui::vec2(w, theme::H_PILL),
+                    );
                     painter.rect_filled(rect, 12.0, p.raised);
                     painter.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, p.border));
                     theme::paint_centered(painter, rect.center(), text, font, p.dim);
@@ -1322,6 +1920,54 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
             }
         });
     }
+}
+
+/// One check list: fixed check column, one straight text column,
+/// exact row heights, one G2 between rows and nothing after the last.
+/// Wrapped lines hang under the text, never under the check.
+fn check_list(ui: &mut egui::Ui, p: &Palette, lines: &[impl AsRef<str>], size: f32) {
+    let saved_spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(G2);
+        }
+        let width = ui.available_width();
+        let text_w = theme::check_text_width(width);
+        let font = theme::font_id(F::Reg, size);
+        let text_h = theme::wrapped_height(ui, line.as_ref(), font.clone(), text_w);
+        let row_h = theme::check_row_height(text_h);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
+        // Single line: text and check share one centre. Wrapped: the
+        // check centres on the first line, text starts at the top.
+        let text_y = if text_h <= theme::W_CHECK_ICON {
+            rect.top() + (row_h - text_h) / 2.0
+        } else {
+            rect.top()
+        };
+        let painter = ui.painter();
+        theme::paint_centered(
+            painter,
+            egui::pos2(
+                rect.left() + theme::W_CHECK_ICON / 2.0,
+                text_y + text_h.min(theme::W_CHECK_ICON) / 2.0,
+            ),
+            icons::CHECK,
+            egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
+            p.success,
+        );
+        theme::paint_wrapped(
+            painter,
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + theme::W_CHECK_ICON + G2, text_y),
+                egui::vec2(text_w, text_h),
+            ),
+            line.as_ref(),
+            font,
+            p.dim,
+        );
+    }
+    ui.spacing_mut().item_spacing = saved_spacing;
 }
 
 /// Compact skim tiles for the dashboard: icon chip, label, big value and
@@ -1570,6 +2216,8 @@ impl eframe::App for App {
             return;
         }
         self.poll();
+        self.follow_reduced_motion(ctx);
+        self.follow_system_theme(ctx);
         self.poll_update();
         self.poll_sensors(ctx);
         #[cfg(debug_assertions)]
@@ -1586,10 +2234,21 @@ impl eframe::App for App {
             }
         }
 
-        // Closing mid-apply asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && self.busy && !self.close_confirmed {
-            self.modal = Modal::CloseBusy;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // Closing mid-apply asks first, then closing with unsaved
+        // settings asks Save / Don't save / Cancel, so neither a
+        // half-applied mode nor unsaved work is lost silently.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            match close_action(self.busy, self.settings_dirty(), self.close_confirmed) {
+                CloseAction::AskBusy => {
+                    self.modal = Modal::CloseBusy;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                CloseAction::AskUnsaved => {
+                    self.modal = Modal::CloseUnsaved;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                CloseAction::Allow => {}
+            }
         }
         if self.busy {
             // Elapsed timer + progress: gentle repaint, no spin.
@@ -1621,6 +2280,7 @@ impl eframe::App for App {
             }
         }
 
+        self.keyboard_nav(ctx);
         self.sidebar(ctx);
         self.status_bar(ctx);
         self.header(ctx);
@@ -1726,6 +2386,139 @@ impl App {
             });
     }
 
+    /// Single page-switch path for sidebar clicks and keyboard
+    /// shortcuts, so first-run and saved-page state stay identical.
+    fn go_to_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab != Tab::Scan && self.first_run {
+            self.first_run = false;
+            self.state.scan_seen = true;
+        }
+        self.state.tab = tab.id_label().into();
+        platform::save_state(&self.state);
+    }
+
+    /// One refresh path for F5 and Ctrl+R, matching the Re-scan
+    /// buttons: show the Scan page so the progress is visible, then
+    /// read the machine again. Reading changes nothing.
+    fn refresh_key(&mut self) {
+        match refresh_key_action(self.busy, self.detecting, false) {
+            RefreshKeyAction::Rescan => {
+                if self.tab != Tab::Scan {
+                    self.go_to_tab(Tab::Scan);
+                }
+                self.detect_async();
+            }
+            RefreshKeyAction::AlreadyScanning => {
+                self.toast("Already scanning this machine.".into(), true)
+            }
+            RefreshKeyAction::WaitForJob => {
+                self.toast("A job is running. Re-scan when it finishes.".into(), false)
+            }
+            RefreshKeyAction::Ignore => {}
+        }
+    }
+
+    /// F1 lists every shortcut, Ctrl+1 to Ctrl+6 jump straight to a
+    /// page, Ctrl+Tab and Ctrl+Shift+Tab cycle, Ctrl+S saves settings
+    /// from any page, Ctrl+F finds in the Live log, F5 and Ctrl+R
+    /// re-scan this machine, and plain Esc
+    /// there clears the filter term. Never behind a modal, and plain
+    /// Ctrl only: Alt or Shift with a digit, S or F is left alone.
+    fn keyboard_nav(&mut self, ctx: &egui::Context) {
+        if self.modal != Modal::None {
+            return;
+        }
+        let mods = ctx.input(|i| i.modifiers);
+        if help_key_opens(false, mods.ctrl, mods.alt, mods.shift)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
+        {
+            self.modal = Modal::Shortcuts;
+            ctx.request_repaint();
+            return;
+        }
+        if !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && esc_clears_log_filter(self.tab, self.log_filter.is_empty(), false)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.log_filter.clear();
+            ctx.request_repaint();
+            return;
+        }
+        // Plain F5 only: Ctrl, Alt or Shift with F5 stays with
+        // Windows (Ctrl+F5 is its hard-refresh form elsewhere).
+        if !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
+        {
+            self.refresh_key();
+            ctx.request_repaint();
+            return;
+        }
+        if !mods.ctrl || mods.alt {
+            return;
+        }
+        if !mods.shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R)) {
+            self.refresh_key();
+            ctx.request_repaint();
+            return;
+        }
+        if !mods.shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
+            match save_key_action(self.settings_dirty(), self.busy, false) {
+                SaveKeyAction::Save => self.save_settings_ui(),
+                SaveKeyAction::AlreadySaved => self.toast("Settings already saved.".into(), true),
+                SaveKeyAction::WaitForJob => {
+                    self.toast("A job is running. Save when it finishes.".into(), false)
+                }
+                SaveKeyAction::Ignore => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if find_key_opens(false, mods.alt, mods.shift)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        {
+            if self.tab != Tab::Log {
+                self.go_to_tab(Tab::Log);
+            }
+            self.focus_log_filter = true;
+            ctx.request_repaint();
+            return;
+        }
+        let target = ctx.input_mut(|i| {
+            if i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Tab,
+            ) {
+                Some(cycled_tab(self.tab, false))
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) {
+                Some(cycled_tab(self.tab, true))
+            } else if mods.shift {
+                None
+            } else {
+                [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                ]
+                .into_iter()
+                .enumerate()
+                .find(|(_, key)| i.consume_key(egui::Modifiers::CTRL, *key))
+                .and_then(|(n, _)| tab_for_digit(n as u8 + 1))
+            }
+        });
+        if let Some(tab) = target {
+            self.go_to_tab(tab);
+            ctx.request_repaint();
+        }
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context) {
         let p = self.pal;
         egui::SidePanel::left("sidebar")
@@ -1786,29 +2579,39 @@ impl App {
                 );
                 ui.add_space(G6);
 
-                for (tab, glyph) in [
-                    (Tab::Dashboard, icons::ATOM),
-                    (Tab::Scan, icons::MAGNIFYING_GLASS),
-                    (Tab::Settings, icons::GEAR),
-                    (Tab::Log, icons::SCROLL),
-                    (Tab::Diagnostics, icons::STETHOSCOPE),
-                    (Tab::About, icons::INFO),
-                ] {
-                    if theme::nav_row(ui, &p, glyph, tab.title(), self.tab == tab).clicked() {
-                        self.tab = tab;
+                // Unsaved settings stay visible from every page: a dot
+                // on the Settings row until saved, however the user
+                // got here. Checked once for the whole sidebar.
+                let settings_unsaved = self.settings_dirty();
+                for tab in NAV_TABS {
+                    let glyph = match tab {
+                        Tab::Dashboard => icons::ATOM,
+                        Tab::Scan => icons::MAGNIFYING_GLASS,
+                        Tab::Settings => icons::GEAR,
+                        Tab::Log => icons::SCROLL,
+                        Tab::Diagnostics => icons::STETHOSCOPE,
+                        Tab::About => icons::INFO,
+                    };
+                    let unsaved = tab == Tab::Settings && settings_unsaved;
+                    let resp = theme::nav_row(ui, &p, glyph, tab.title(), self.tab == tab, unsaved)
+                        .on_hover_text(if unsaved {
+                            format!(
+                                "{} ({}) \u{b7} unsaved changes \u{b7} Ctrl+S saves",
+                                tab.title(),
+                                tab.shortcut()
+                            )
+                        } else {
+                            format!("{} ({})", tab.title(), tab.shortcut())
+                        });
+                    if resp.clicked() {
+                        self.go_to_tab(tab);
                         ui.ctx().request_repaint();
-                        if tab != Tab::Scan && self.first_run {
-                            self.first_run = false;
-                            self.state.scan_seen = true;
-                        }
-                        self.state.tab = tab.id_label().into();
-                        platform::save_state(&self.state);
                     }
                     ui.add_space(G1);
                 }
 
                 // Footer pinned to the bottom, left-aligned like the brand:
-                // credit buttons, Dark/Light switch, version.
+                // credit buttons, theme choice, version.
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     let full_w = ui.available_width();
                     let (vrow, _) =
@@ -1821,54 +2624,64 @@ impl App {
                         theme::font_id(F::Reg, 11.5),
                         p.faint,
                     );
-                    ui.add_space(G2);
-                    // Switch row: label left at the nav label x, switch
-                    // right after it. Only the switch itself is clickable
-                    // and focusable, so the ring hugs the exact control.
-                    let (trow, _) = ui.allocate_exact_size(
-                        egui::vec2(full_w, theme::H_SWITCH),
-                        egui::Sense::hover(),
-                    );
-                    let label = if self.theme_kind == ThemeKind::Dark {
-                        "Dark"
-                    } else {
-                        "Light"
-                    };
-                    let label_font = theme::font_id(F::Med, 12.5);
-                    let label_w = theme::text_width(ui, label, label_font.clone());
-                    let label_x = trow.left() + G3;
+                    ui.add_space(G1);
+                    // Shortcut hint, same left edge and size as the
+                    // version under it, so the keys are discoverable
+                    // without hovering anything.
+                    let (hrow, _) =
+                        ui.allocate_exact_size(egui::vec2(full_w, 16.0), egui::Sense::hover());
                     theme::paint_left_centered(
                         ui.painter(),
-                        label_x,
-                        trow.center().y,
-                        label,
-                        label_font,
-                        p.dim,
+                        hrow.left() + G3,
+                        hrow.center().y,
+                        "Ctrl+1-6 pages \u{b7} F1 shortcuts",
+                        theme::font_id(F::Reg, 11.5),
+                        p.faint,
                     );
-                    let sw_rect = egui::Rect::from_min_size(
-                        egui::Pos2::new(label_x + label_w + G3, trow.top()),
-                        egui::vec2(theme::W_SWITCH, theme::H_SWITCH),
+                    ui.add_space(G2);
+                    // Theme row: three equal buttons spanning the exact
+                    // sidebar width, System / Dark / Light. The picked
+                    // one is filled; each button is its own focusable
+                    // control, so the ring hugs the exact button.
+                    let mut picked_theme: Option<ThemePreference> = None;
+                    // Exact row first: a bare horizontal inside the
+                    // bottom-up footer does not reserve its height, so
+                    // the buttons painted over the hint below them.
+                    let (trow, _) = ui.allocate_exact_size(
+                        egui::vec2(full_w, H_CTRL_SM),
+                        egui::Sense::hover(),
                     );
-                    let mut dark = self.theme_kind == ThemeKind::Dark;
-                    let mut sw_child = ui.new_child(
+                    let mut tchild = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(sw_rect)
+                            .max_rect(trow)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    let (_, sw) =
-                        sw_child.allocate_exact_size(sw_rect.size(), egui::Sense::click());
-                    let t = ui.ctx().animate_bool(egui::Id::new("theme-switch"), dark);
-                    theme::paint_switch(ui.painter(), sw_rect, &p, t, true, sw.has_focus());
-                    if sw.clicked() {
-                        dark = !dark;
-                        self.set_theme(if dark {
-                            ThemeKind::Dark
-                        } else {
-                            ThemeKind::Light
-                        });
-                    }
-                    if sw.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    tchild.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                        let btn_w = (full_w - G2 * 2.0) / 3.0;
+                        for pref in ThemePreference::ALL {
+                            let kind = if self.theme_pref == pref {
+                                BtnKind::Primary
+                            } else {
+                                BtnKind::Secondary
+                            };
+                            let hover = match pref {
+                                ThemePreference::System => {
+                                    "Follow the Windows app mode (Settings > Personalization > Colors)"
+                                }
+                                ThemePreference::Dark => "Always dark",
+                                ThemePreference::Light => "Always light",
+                            };
+                            if theme::button(ui, &p, kind, pref.title(), btn_w, H_CTRL_SM, true)
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                picked_theme = Some(pref);
+                            }
+                        }
+                    });
+                    if let Some(pref) = picked_theme {
+                        self.set_theme_pref(pref);
                     }
                     ui.add_space(G3);
                     let (crow, _) =
@@ -2035,17 +2848,6 @@ impl App {
                         }
                     }
                 }
-                if self.demo_seed {
-                    let w = chip_w(ui, None, "Demo");
-                    if let Some(rect) = place(ui, w) {
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        theme::chip(&mut child, &p, None, "Demo");
-                    }
-                }
             });
     }
 
@@ -2177,6 +2979,8 @@ impl App {
             Modal::Rollback => self.busy || !self.has_backup(),
             Modal::Reset | Modal::ReloadSettings => self.busy,
             Modal::CloseBusy => !self.busy,
+            Modal::CloseUnsaved => self.busy || !self.settings_dirty(),
+            Modal::Shortcuts => false,
             Modal::None => false,
         };
         if stale {
@@ -2228,16 +3032,29 @@ impl App {
                 "Close anyway",
                 BtnKind::DangerFilled,
             ),
+            Modal::CloseUnsaved => (
+                "Save settings before closing?",
+                "You have unsaved settings changes. Save keeps them, Don't save throws them away, and Cancel keeps the app open.".to_string(),
+                "Save",
+                BtnKind::Primary,
+            ),
             Modal::ReloadSettings => (
                 "Reload settings from file?",
                 "You have unsaved changes. Reloading from the file discards them.".to_string(),
                 "Reload and discard",
                 BtnKind::DangerFilled,
             ),
+            Modal::Shortcuts => (
+                "Keyboard shortcuts",
+                String::new(),
+                "Close",
+                BtnKind::Primary,
+            ),
             Modal::None => unreachable!(),
         };
         let mut close_modal = false;
         let mut confirmed = false;
+        let mut discard_close = false;
         // Width is fixed, height follows the body. fixed_size(420, 0) would
         // set max_size.y = 0, and the window's inner rect is clamped to that,
         // clipping the dialog body on its first frame.
@@ -2261,9 +3078,112 @@ impl App {
                 ui.set_width(440.0 - G5 * 2.0);
                 ui.label(theme::rt(title, F::Sb, 16.0, p.text));
                 ui.add_space(G2);
-                ui.label(theme::rt(body, F::Reg, 13.5, p.dim));
+                if self.modal == Modal::Shortcuts {
+                    // Two exact columns: keys left, what they do right,
+                    // same left edges on every row.
+                    for (key, action) in shortcut_help_rows() {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(140.0);
+                                ui.label(theme::rt(key, F::Sb, 13.5, p.text));
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(440.0 - G5 * 2.0 - 140.0 - G3);
+                                ui.label(theme::rt(action, F::Reg, 13.5, p.dim));
+                            });
+                        });
+                        ui.add_space(G2);
+                    }
+                } else {
+                    ui.label(theme::rt(body, F::Reg, 13.5, p.dim));
+                }
                 ui.add_space(G5);
                 ui.horizontal(|ui| {
+                    if self.modal == Modal::Shortcuts {
+                        // Nothing to confirm: one Close button, focused
+                        // on open, Esc closes too.
+                        let close =
+                            theme::button(ui, &p, confirm_kind, confirm_label, 0.0, H_CTRL, true);
+                        if self.modal_focused != Some(self.modal) {
+                            close.request_focus();
+                            self.modal_focused = Some(self.modal);
+                        }
+                        if close.clicked() {
+                            close_modal = true;
+                        }
+                        return;
+                    }
+                    if self.modal == Modal::CloseUnsaved {
+                        // Windows order for this decision: Save,
+                        // Don't save, Cancel. Cancel is focused on
+                        // open, so Enter never saves or discards by
+                        // accident; Esc cancels too. Tab cycles all
+                        // three and stays inside the dialog.
+                        let save = theme::button(
+                            ui,
+                            &p,
+                            confirm_kind,
+                            confirm_label,
+                            CLOSE_UNSAVED_BUTTONS[0],
+                            H_CTRL,
+                            true,
+                        );
+                        if save.clicked() {
+                            confirmed = true;
+                            close_modal = true;
+                        }
+                        ui.add_space(G2);
+                        let discard = theme::button(
+                            ui,
+                            &p,
+                            BtnKind::Secondary,
+                            "Don't save",
+                            CLOSE_UNSAVED_BUTTONS[1],
+                            H_CTRL,
+                            true,
+                        );
+                        if discard.clicked() {
+                            discard_close = true;
+                            close_modal = true;
+                        }
+                        ui.add_space(G2);
+                        let cancel = theme::button(
+                            ui,
+                            &p,
+                            BtnKind::Secondary,
+                            "Cancel",
+                            CLOSE_UNSAVED_BUTTONS[2],
+                            H_CTRL,
+                            true,
+                        );
+                        if self.modal_focused != Some(self.modal) {
+                            cancel.request_focus();
+                            self.modal_focused = Some(self.modal);
+                        }
+                        if cancel.clicked() {
+                            close_modal = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            if shift {
+                                if save.has_focus() {
+                                    cancel.request_focus();
+                                } else if discard.has_focus() {
+                                    save.request_focus();
+                                } else {
+                                    discard.request_focus();
+                                }
+                            } else if cancel.has_focus() {
+                                save.request_focus();
+                            } else if save.has_focus() {
+                                discard.request_focus();
+                            } else {
+                                cancel.request_focus();
+                            }
+                        }
+                        return;
+                    }
                     // Cancel first in reading order and focused on open, so
                     // Enter never confirms by accident. Tab stays trapped
                     // between the two buttons.
@@ -2295,7 +3215,10 @@ impl App {
         if close_modal {
             let modal = self.modal;
             self.modal = Modal::None;
-            if confirmed {
+            if discard_close {
+                self.close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if confirmed {
                 match modal {
                     Modal::Rollback => self.rollback_async(),
                     Modal::Reset => {
@@ -2320,7 +3243,15 @@ impl App {
                         self.close_confirmed = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    Modal::None => {}
+                    Modal::CloseUnsaved => {
+                        // A failed save keeps the app open with the
+                        // changes still unsaved, never closes on them.
+                        if self.save_before_exit() {
+                            self.close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    Modal::Shortcuts | Modal::None => {}
                 }
             }
         }
@@ -2329,6 +3260,113 @@ impl App {
 
 // ---------------------------------------------------------------- dashboard
 impl App {
+    /// Three-step first-apply guide, shown on Scan and Dashboard until
+    /// a mode is applied and verified or the user hides it. One card,
+    /// three equal step cells, the current step filled, finished steps
+    /// checked, the rest plain. Nothing here blocks the page: every
+    /// control under it works exactly as it does without the guide.
+    fn first_apply_guide(&mut self, ui: &mut egui::Ui) {
+        let Some(current) = guide_current_step(self.tab) else {
+            return;
+        };
+        if !guide_visible(
+            self.state.guide_done,
+            self.state.last_mode.as_deref(),
+            self.guide_reshown,
+        ) {
+            return;
+        }
+        let p = self.pal;
+        theme::card(ui, &p, |ui| {
+            theme::card_title(
+                ui,
+                &p,
+                icons::POWER,
+                "Three quick steps",
+                "Nothing changes until you press Apply. A backup is taken first.",
+            );
+            ui.add_space(G3);
+            let width = ui.available_width();
+            let cell_w = guide_step_width(width);
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, H_CTRL), egui::Sense::hover());
+            let painter = ui.painter();
+            for (i, label) in GUIDE_STEPS.into_iter().enumerate() {
+                let cell = egui::Rect::from_min_size(
+                    egui::Pos2::new(row.left() + i as f32 * (cell_w + G2), row.top()),
+                    egui::vec2(cell_w, H_CTRL),
+                );
+                let (fill, border, fg) = if i == current {
+                    (p.selected_bg, p.accent, p.text)
+                } else if i < current {
+                    (p.inset, p.border, p.dim)
+                } else {
+                    (p.inset, p.border, p.faint)
+                };
+                painter.rect_filled(cell, R_CTRL, fill);
+                painter.rect_stroke(cell, R_CTRL, Stroke::new(1.0_f32, border));
+                // Number badge, or a check once the step is behind the
+                // user, dead-centred on the cell line; the label starts
+                // on one shared column in all three cells.
+                let badge_c = egui::Pos2::new(cell.left() + G3 + 10.0, cell.center().y);
+                if i < current {
+                    theme::paint_centered(
+                        painter,
+                        badge_c,
+                        icons::CHECK_CIRCLE,
+                        egui::FontId::new(20.0, egui::FontFamily::Name("Phosphor".into())),
+                        p.success,
+                    );
+                } else {
+                    painter.circle_filled(
+                        badge_c,
+                        10.0,
+                        if i == current { p.accent } else { p.raised },
+                    );
+                    theme::paint_centered(
+                        painter,
+                        badge_c,
+                        &(i + 1).to_string(),
+                        theme::font_id(F::Sb, 12.0),
+                        if i == current { p.on_accent } else { p.dim },
+                    );
+                }
+                theme::paint_elided(
+                    painter,
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(cell.left() + G3 + 20.0 + G2, cell.top()),
+                        egui::Pos2::new(cell.right() - G3, cell.bottom()),
+                    ),
+                    label,
+                    theme::font_id(F::Med, 13.0),
+                    fg,
+                    false,
+                );
+            }
+            ui.add_space(G3);
+            ui.horizontal(|ui| {
+                ui.label(theme::rt(
+                    match current {
+                        0 => "Step 1 of 3: check this scan, then continue to the Dashboard.",
+                        _ => "Steps 2 and 3 of 3: pick a mode card below, then press Apply.",
+                    },
+                    F::Reg,
+                    13.0,
+                    p.dim,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::button(ui, &p, BtnKind::Ghost, "Hide guide", 0.0, H_CTRL_SM, true)
+                        .clicked()
+                    {
+                        self.state.guide_done = true;
+                        self.guide_reshown = false;
+                        platform::save_state(&self.state);
+                    }
+                });
+            });
+        });
+        ui.add_space(G4);
+    }
+
     /// Machine scan, remade for skimming: hero summary, hardware tile grid,
     /// Maximum vs Efficient in two plain columns, plan and app chips.
     /// Full width at every window size; nothing is a paragraph wall.
@@ -2337,6 +3375,7 @@ impl App {
         let hw = self.hw.clone();
         let scanning = self.detecting && hw.is_none();
         let width = ui.available_width();
+        self.first_apply_guide(ui);
 
         let Some(hw) = hw else {
             theme::card(ui, &p, |ui| {
@@ -2569,7 +3608,7 @@ impl App {
                     "Unknown".into()
                 },
                 detail: format!(
-                    "{} stick{}{}{}{}",
+                    "{} stick{}{}{}{}{}",
                     hw.ram_sticks,
                     if hw.ram_sticks == 1 { "" } else { "s" },
                     if hw.ram_type.is_empty() {
@@ -2588,6 +3627,14 @@ impl App {
                         format!(" · {} MHz", hw.ram_speed_mhz)
                     } else {
                         String::new()
+                    },
+                    match (hw.commit_used_bytes, hw.commit_limit_bytes) {
+                        (Some(used), Some(limit)) if limit > 0 => format!(
+                            "\ncommit {:.1} of {:.1} GB",
+                            used as f64 / 1_073_741_824.0,
+                            limit as f64 / 1_073_741_824.0
+                        ),
+                        _ => String::new(),
                     }
                 ),
                 warn: if hw.ram_single_channel_risk() {
@@ -2648,6 +3695,9 @@ impl App {
                     if let Some(gb) = hw.storage_capacity_gb {
                         parts.push(format!("{gb} GB system volume"));
                     }
+                    if let Some(bytes) = hw.storage_free_bytes {
+                        parts.push(format!("{} free", storage_free_label(bytes)));
+                    }
                     if parts.is_empty() {
                         match hw.storage {
                             StorageKind::Unknown => "Bus not read, not guessed".into(),
@@ -2659,14 +3709,20 @@ impl App {
                         parts.join(" · ")
                     }
                 },
-                warn: None,
+                warn: match hw.storage_free_bytes {
+                    Some(b) if b < 6_000_000_000 => Some("Low free space".into()),
+                    _ => None,
+                },
                 chips: Vec::new(),
             },
             Tile {
                 glyph: icons::APP_WINDOW,
                 label: "OS",
                 value: os_big,
-                detail: os_detail,
+                detail: match hw.uptime_seconds {
+                    Some(s) => format!("{os_detail} · up {} (incl. sleep)", uptime_label(s)),
+                    None => os_detail,
+                },
                 warn: None,
                 chips: Vec::new(),
             },
@@ -2687,6 +3743,20 @@ impl App {
                         (Some(false), Some(h)) => format!("On battery · health {h}%"),
                         (Some(false), None) => "On battery".into(),
                         _ => "Power source unknown".into(),
+                    } + &match battery_runtime_minutes(
+                        hw.battery_percent,
+                        hw.battery_full_mwh,
+                        hw.discharge_watts.filter(|_| hw.on_ac == Some(false)),
+                    ) {
+                        Some(m) => format!(" · {}", battery_runtime_label(m)),
+                        None => String::new(),
+                    } + &match battery_charge_minutes(
+                        hw.battery_percent,
+                        hw.battery_full_mwh,
+                        hw.charge_watts.filter(|_| hw.on_ac == Some(true)),
+                    ) {
+                        Some(m) => format!(" · {}", battery_charge_label(m)),
+                        None => String::new(),
                     } + &match (
                         hw.battery_cycles,
                         hw.battery_design_mwh,
@@ -2940,7 +4010,7 @@ impl App {
         };
         if width >= 980.0 {
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3 - G2 * 2.0) / 2.0;
+                let col_w = (width - G3) / 2.0;
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     theme::card(ui, &p, |ui| bottom(ui, true));
@@ -2974,7 +4044,7 @@ impl App {
                 if self.detecting {
                     "Scanning..."
                 } else {
-                    "Re-scan"
+                    "Re-scan (F5)"
                 },
                 0.0,
                 H_CTRL + G1,
@@ -3040,9 +4110,11 @@ impl App {
         let eff_hz = hw
             .as_ref()
             .and_then(|h| choose_refresh(Mode::Efficient, &self.cfg, &h.display_rates_hz));
-        let max_lines = mode_card_lines(Mode::Maximum, desktop, hybrid, max_hz);
-        let eff_lines = mode_card_lines(Mode::Efficient, desktop, hybrid, eff_hz);
+        let max_lines = mode_card_lines(Mode::Maximum, desktop, hybrid, max_hz, &self.cfg);
+        let eff_lines = mode_card_lines(Mode::Efficient, desktop, hybrid, eff_hz, &self.cfg);
         let _ = portable;
+
+        self.first_apply_guide(ui);
 
         // ---- Two Mode Cards, side by side or stacked when narrow.
         // Equal width, equal height, same inner grid in both cards:
@@ -3253,6 +4325,10 @@ impl App {
             )
             .clicked()
             {
+                // Relaunching closes this window: save first.
+                if !self.save_before_exit() {
+                    return;
+                }
                 match platform::relaunch_elevated() {
                     Ok(()) => {
                         self.push_log(
@@ -3364,7 +4440,11 @@ impl App {
                 self.modal = Modal::Rollback;
             }
             ui.add_space(G2);
-            let label = if self.detecting { "Scanning..." } else { "Re-scan" };
+            let label = if self.detecting {
+                "Scanning..."
+            } else {
+                "Re-scan (F5)"
+            };
             if theme::button_icon(
                 ui,
                 &p,
@@ -3416,8 +4496,13 @@ impl App {
         }
 
         if let Some(report) = &self.last_report {
-            if !report.manual.is_empty() {
+            // Dashboard stays clean: only real manual actions here.
+            // The ~152 per-setting Why lines are detail on demand,
+            // collapsed in the Live log behind its section header.
+            let (actions, why_count) = split_manual(&report.manual);
+            if !actions.is_empty() || why_count > 0 {
                 ui.add_space(G4);
+                let mut show_why = false;
                 theme::card(ui, &p, |ui| {
                     theme::card_title(
                         ui,
@@ -3427,6 +4512,7 @@ impl App {
                         "Only what the app cannot safely set itself.",
                     );
                     ui.add_space(G3);
+                    let mut shown: Vec<&str> = actions.clone();
                     if let Some(hw) = &self.hw {
                         let brand = hw.brand();
                         let vendor_manual = report.steps.iter().any(|s| {
@@ -3438,40 +4524,46 @@ impl App {
                                 ui.label(theme::rt(brand.manual_notice(), F::Med, 12.5, p.warning));
                             });
                             ui.add_space(G2);
+                            // The banner already says it; do not
+                            // repeat the same line in the list.
+                            shown.retain(|line| !line.contains("was not changed by this app"));
                         }
                     }
-                    let manual_row = |ui: &mut egui::Ui, item: &str| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::icon_rt(icons::CHECK, false, 16.0, p.success));
-                            ui.add_space(G1);
-                            ui.label(theme::rt(item, F::Reg, 13.5, p.dim));
-                        });
-                        ui.add_space(G2);
-                    };
-                    if ui.available_width() >= 980.0 && report.manual.len() > 1 {
-                        let half = report.manual.len().div_ceil(2);
-                        ui.horizontal_top(|ui| {
-                            let col_w = (ui.available_width() - G3 - G2 * 2.0) / 2.0;
-                            ui.vertical(|ui| {
-                                ui.set_width(col_w);
-                                for item in &report.manual[..half] {
-                                    manual_row(ui, item);
-                                }
-                            });
-                            ui.add_space(G3);
-                            ui.vertical(|ui| {
-                                ui.set_width(col_w);
-                                for item in &report.manual[half..] {
-                                    manual_row(ui, item);
-                                }
-                            });
-                        });
-                    } else {
-                        for item in &report.manual {
-                            manual_row(ui, item);
+                    if !shown.is_empty() {
+                        check_list(ui, &p, &shown, 13.5);
+                    }
+                    if why_count > 0 {
+                        ui.add_space(G3);
+                        if theme::button_icon(
+                            ui,
+                            &p,
+                            BtnKind::Secondary,
+                            Some(icons::SCROLL),
+                            &format!("Show why each setting ({why_count})"),
+                            0.0,
+                            H_CTRL,
+                            true,
+                        )
+                        .on_hover_text("Opens the collapsed Why section in the Live log")
+                        .clicked()
+                        {
+                            show_why = true;
                         }
                     }
                 });
+                if show_why {
+                    // Open the Why section in the Live log, searchable
+                    // there, instead of dumping it on the Dashboard.
+                    for section in log_sections(&self.log) {
+                        if section.group == LogGroup::Why {
+                            self.log_toggled.insert(self.log[section.start].seq);
+                        }
+                    }
+                    self.log_filter.clear();
+                    self.log_level_filter = None;
+                    self.log_follow = false;
+                    self.tab = Tab::Log;
+                }
             }
         }
     }
@@ -3725,7 +4817,7 @@ impl App {
                         ui,
                         p,
                         Some(icons::LIST_BULLETS),
-                        &format!("Manual checks: {}", r.manual.len()),
+                        &format!("Manual checks: {}", split_manual(&r.manual).0.len()),
                         p.text,
                     );
                     theme::chip_tone(
@@ -3830,7 +4922,7 @@ impl App {
     /// (gpu_state); a display-driving GPU reads Active.
     fn gauge_strip(&mut self, ui: &mut egui::Ui, hw: &Option<Hardware>, width: f32) {
         let p = self.pal;
-        let s = self.sensors.clone();
+        let s = self.sensors;
         struct Gauge {
             label: String,
             value: String,
@@ -3873,55 +4965,76 @@ impl App {
                     },
                 },
                 GaugeKind::Gpu => {
-                    let featured = hw
-                        .as_ref()
-                        .and_then(|h| featured_gpu_with_display(&h.gpus, &h.display_gpus));
-                    let name = featured
-                        .as_deref()
-                        .map(short_gpu_name)
-                        .unwrap_or_else(|| "graphics".into());
-                    let state = hw
-                        .as_ref()
-                        .map(|h| gpu_state(kind, &h.gpus, &h.display_gpus, &s))
-                        .unwrap_or(GpuState::None);
-                    match state {
-                        GpuState::Active => match s.gpu_load_percent {
+                    let real = hw.as_ref().map(|h| real_gpus(&h.gpus)).unwrap_or_default();
+                    let discrete_name = real
+                        .iter()
+                        .find(|g| is_discrete_gpu(g))
+                        .map(|g| short_gpu_name(g));
+                    let integrated_name = real
+                        .iter()
+                        .find(|g| is_integrated_gpu(g))
+                        .map(|g| short_gpu_name(g));
+                    if real.len() > 1 && discrete_name.is_some() {
+                        // Hybrid: count BOTH adapters. Discrete is the
+                        // headline (games run there); integrated in sub.
+                        // No discrete instances = asleep/idle: dash,
+                        // never a fake 0%.
+                        let fmt_pct = |v: Option<f32>| {
+                            v.map(|l| format!("{l:.0}%"))
+                                .unwrap_or_else(|| "\u{2014}".into())
+                        };
+                        Gauge {
+                            label: "GPU LOAD".into(),
+                            value: format!(
+                                "{} / {}",
+                                fmt_pct(s.gpu_discrete_percent),
+                                fmt_pct(s.gpu_display_percent)
+                            ),
+                            sub: format!(
+                                "discrete {} \u{00b7} integrated {}",
+                                discrete_name.clone().unwrap_or_default(),
+                                integrated_name.clone().unwrap_or_else(|| "display".into())
+                            ),
+                            fraction: s
+                                .gpu_discrete_percent
+                                .map(|l| gauge_fraction(l, 0.0, 100.0)),
+                            color: if s.gpu_discrete_percent.is_some() {
+                                p.accent
+                            } else {
+                                p.faint
+                            },
+                        }
+                    } else {
+                        let featured = hw
+                            .as_ref()
+                            .and_then(|h| featured_gpu_with_display(&h.gpus, &h.display_gpus));
+                        let name = featured
+                            .as_deref()
+                            .map(short_gpu_name)
+                            .unwrap_or_else(|| "graphics".into());
+                        match s.gpu_load_percent {
                             Some(l) => Gauge {
                                 label: "GPU LOAD".into(),
                                 value: format!("{l:.0}%"),
-                                sub: name.clone(),
+                                sub: name,
                                 fraction: Some(gauge_fraction(l, 0.0, 100.0)),
                                 color: p.accent,
+                            },
+                            None if real.is_empty() => Gauge {
+                                label: "GPU".into(),
+                                value: "Unknown".into(),
+                                sub: "no GPU detected".into(),
+                                fraction: None,
+                                color: p.faint,
                             },
                             None => Gauge {
                                 label: "GPU".into(),
                                 value: "Active".into(),
-                                sub: name.clone(),
+                                sub: name,
                                 fraction: None,
                                 color: p.success,
                             },
-                        },
-                        GpuState::NotMeasured => Gauge {
-                            label: "GPU".into(),
-                            value: "Not measured".into(),
-                            sub: format!("{name} · not polled"),
-                            fraction: None,
-                            color: p.faint,
-                        },
-                        GpuState::Integrated => Gauge {
-                            label: "GPU".into(),
-                            value: "Active".into(),
-                            sub: name.clone(),
-                            fraction: None,
-                            color: p.success,
-                        },
-                        GpuState::None => Gauge {
-                            label: "GPU".into(),
-                            value: "Unknown".into(),
-                            sub: "no GPU detected".into(),
-                            fraction: None,
-                            color: p.faint,
-                        },
+                        }
                     }
                 }
                 GaugeKind::Battery => {
@@ -3935,14 +5048,35 @@ impl App {
                         value: pct
                             .map(|b| format!("{b}%"))
                             .unwrap_or_else(|| "Unknown".into()),
-                        sub: match (on_ac, s.discharge_watts, health) {
-                            (Some(false), Some(w), _) => format!("Discharging · {w:.1} W"),
-                            (Some(false), None, Some(h)) => {
+                        sub: match (on_ac, s.discharge_watts, s.charge_watts, health) {
+                            (Some(false), Some(w), _, _) => {
+                                let estimate = battery_runtime_minutes(
+                                    pct,
+                                    hw.as_ref().and_then(|h| h.battery_full_mwh),
+                                    s.discharge_watts,
+                                )
+                                .map(|m| format!(" · {}", battery_runtime_short_label(m)))
+                                .unwrap_or_default();
+                                format!("Discharging · {w:.1} W{estimate}")
+                            }
+                            (Some(false), None, _, Some(h)) => {
                                 format!("On battery · health {h}%")
                             }
-                            (Some(false), None, None) => "On battery".into(),
-                            (Some(true), _, Some(h)) => format!("Plugged in · health {h}%"),
-                            (Some(true), _, None) => "Plugged in (AC)".into(),
+                            (Some(false), None, _, None) => "On battery".into(),
+                            (Some(true), _, Some(w), _) => {
+                                let estimate = battery_charge_minutes(
+                                    pct,
+                                    hw.as_ref().and_then(|h| h.battery_full_mwh),
+                                    s.charge_watts,
+                                )
+                                .map(|m| format!(" · {}", battery_charge_short_label(m)))
+                                .unwrap_or_default();
+                                format!("Charging · {w:.1} W{estimate}")
+                            }
+                            (Some(true), _, None, Some(h)) => {
+                                format!("Plugged in · health {h}%")
+                            }
+                            (Some(true), _, None, None) => "Plugged in (AC)".into(),
                             _ => "Source unknown".into(),
                         },
                         fraction: pct.map(|b| gauge_fraction(b as f32, 0.0, 100.0)),
@@ -4017,9 +5151,12 @@ impl App {
             if row > 0 {
                 ui.add_space(G4);
             }
-            // Flat stat cards: caps label, thin bar top-right, big value,
-            // one sub line. Every card shares the same y for label, value
-            // and sub, so the row reads on three straight lines.
+            // Flat stat cards: caps label, big value, one sub line, then
+            // a full-width bar under the value it measures. Every card
+            // shares the same y for label, value, sub and bar, so the
+            // row reads on four straight lines, and every bar has the
+            // same scale: the same percentage fills the same length in
+            // every card, at any width.
             card_row(ui, &p, cols, H_STAT_CARD, G4, |ui, i| {
                 let g = &gauges[row * cols + i];
                 let r = ui.max_rect();
@@ -4027,38 +5164,11 @@ impl App {
                 theme::paint_left_centered(
                     painter,
                     r.left(),
-                    r.top() + 8.0,
+                    r.top() + theme::STAT_LABEL_CY,
                     &g.label,
                     theme::font_id(F::Sb, 11.0),
                     p.dim,
                 );
-                // Thin flat bar, right-aligned on the label line. No
-                // measured fraction = a state dot on an empty track,
-                // never a fake fill.
-                let bar_w = (r.width() * 0.42).clamp(40.0, 96.0);
-                let bar = egui::Rect::from_min_size(
-                    egui::Pos2::new(r.right() - bar_w, r.top() + 5.0),
-                    egui::vec2(bar_w, 6.0),
-                );
-                painter.rect_filled(bar, 3.0, p.inset);
-                painter.rect_stroke(bar, 3.0, Stroke::new(1.0_f32, p.border));
-                match g.fraction {
-                    Some(f) if f > 0.0 => {
-                        let fill_w = (bar.width() * f.clamp(0.0, 1.0)).max(6.0).min(bar.width());
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(bar.min, egui::vec2(fill_w, 6.0)),
-                            3.0,
-                            g.color,
-                        );
-                    }
-                    _ => {
-                        painter.circle_filled(
-                            egui::Pos2::new(bar.left() + 3.0, bar.center().y),
-                            3.0,
-                            g.color,
-                        );
-                    }
-                }
                 // Big value shrinks to the card instead of eliding.
                 let vbase = 28.0;
                 let vw = theme::text_width(ui, &g.value, theme::font_id(F::Sb, vbase));
@@ -4066,7 +5176,7 @@ impl App {
                 theme::paint_left_centered(
                     painter,
                     r.left(),
-                    r.top() + 36.0,
+                    r.top() + theme::STAT_VALUE_CY,
                     &g.value,
                     theme::font_id(F::Sb, vsize),
                     p.text,
@@ -4074,7 +5184,7 @@ impl App {
                 theme::paint_elided(
                     painter,
                     egui::Rect::from_min_size(
-                        egui::Pos2::new(r.left(), r.bottom() - 16.0),
+                        egui::Pos2::new(r.left(), r.top() + theme::STAT_SUB_TOP),
                         egui::vec2(r.width(), 16.0),
                     ),
                     &g.sub,
@@ -4082,6 +5192,34 @@ impl App {
                     p.dim,
                     false,
                 );
+                // Full-width flat bar below the sub line. No measured
+                // fraction = a state dot on an empty track, never a
+                // fake fill.
+                let bar = theme::stat_bar_rect(r);
+                painter.rect_filled(bar, theme::H_PROGRESS * 0.5, p.inset);
+                painter.rect_stroke(bar, theme::H_PROGRESS * 0.5, Stroke::new(1.0_f32, p.border));
+                match g.fraction {
+                    Some(f) if f > 0.0 => {
+                        let fill_w = (bar.width() * f.clamp(0.0, 1.0))
+                            .max(theme::H_PROGRESS)
+                            .min(bar.width());
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                bar.min,
+                                egui::vec2(fill_w, theme::H_PROGRESS),
+                            ),
+                            theme::H_PROGRESS * 0.5,
+                            g.color,
+                        );
+                    }
+                    _ => {
+                        painter.circle_filled(
+                            egui::Pos2::new(bar.left() + theme::H_PROGRESS * 0.5, bar.center().y),
+                            theme::H_PROGRESS * 0.5,
+                            g.color,
+                        );
+                    }
+                }
             });
         }
     }
@@ -4096,13 +5234,16 @@ impl App {
         // moves the graph to the live series instead of pinning it to
         // an old one.
         let last_t = |b: &SampleBuffer| b.points.last().map(|pt| pt.0).unwrap_or(f64::MIN);
-        let discharge_fresh = now - last_t(&self.discharge_samples) <= 5.0;
+        let discharge_fresh =
+            now - last_t(&self.discharge_samples) <= self.live_speed.fresh_window_secs();
         let use_discharge =
             discharge_fresh && last_t(&self.discharge_samples) >= last_t(&self.cpu_load_samples);
-        let (title, unit) = if use_discharge {
-            ("Live discharge", "W")
-        } else {
-            ("Live CPU load", "%")
+        let paused = self.live_speed == LiveUpdateSpeed::Paused;
+        let (title, unit) = match (use_discharge, paused) {
+            (true, false) => ("Live discharge", "W"),
+            (true, true) => ("Discharge (paused)", "W"),
+            (false, false) => ("Live CPU load", "%"),
+            (false, true) => ("CPU load (paused)", "%"),
         };
         // Fixed 60 s window + stable zero-anchored axis + smoothed
         // resample, all computed once per frame from real samples.
@@ -4188,24 +5329,30 @@ impl App {
             .map(|r| r.verify_checked)
             .filter(|c| *c > 0)
             .unwrap_or(applied_rows.len());
-        #[derive(Clone)]
-        enum DisplayRow {
-            Row(VerifyRow),
+        // Borrow the cached rows: cloning them copied three strings
+        // per shown row on every animation frame (measured 4.09 s vs
+        // 20.8 ms per 200k frames expanded, 152 rows).
+        enum DisplayRow<'a> {
+            Row(&'a VerifyRow),
             SkippedHeader(usize),
         }
-        let mut display_rows: Vec<DisplayRow> = Vec::new();
+        let shown = if self.verify_expanded {
+            total_rows + usize::from(!skipped_rows.is_empty())
+        } else {
+            applied_rows.len().min(theme::TABLE_ROWS_SHOWN) + 1
+        };
+        let mut display_rows: Vec<DisplayRow> = Vec::with_capacity(shown);
         if self.verify_expanded {
-            display_rows.extend(applied_rows.iter().cloned().map(DisplayRow::Row));
+            display_rows.extend(applied_rows.iter().map(DisplayRow::Row));
             if !skipped_rows.is_empty() {
                 display_rows.push(DisplayRow::SkippedHeader(skipped_rows.len()));
-                display_rows.extend(skipped_rows.iter().cloned().map(DisplayRow::Row));
+                display_rows.extend(skipped_rows.iter().map(DisplayRow::Row));
             }
         } else {
             display_rows.extend(
                 applied_rows
                     .iter()
                     .take(theme::TABLE_ROWS_SHOWN)
-                    .cloned()
                     .map(DisplayRow::Row),
             );
             if display_rows.is_empty() && !skipped_rows.is_empty() {
@@ -4245,8 +5392,13 @@ impl App {
                 p.text,
             );
             let now_label = match last_value {
-                Some(v) if unit == "%" => format!("Now {v:.1}%"),
-                Some(v) if !unit.is_empty() => format!("Now {v:.1} {unit}"),
+                Some(v) if unit == "%" => {
+                    format!("{} {v:.1}%", if paused { "Last" } else { "Now" })
+                }
+                Some(v) if !unit.is_empty() => {
+                    format!("{} {v:.1} {unit}", if paused { "Last" } else { "Now" })
+                }
+                _ if paused => "Paused".to_string(),
                 _ => "Collecting".to_string(),
             };
             theme::paint_elided(
@@ -4310,16 +5462,28 @@ impl App {
                         },
                     );
                 }
-                theme::paint_centered(
+                // Wrapped inside the plot, never past it: at the
+                // narrowest side-by-side width the sentence is wider
+                // than the plot, so it takes two centred lines in a
+                // reserved 36 px box below the dots instead of
+                // painting over the card edges.
+                theme::paint_centered_wrapped(
                     painter,
-                    egui::Pos2::new(centre.x, centre.y + 28.0),
-                    if real_in_window == 0 {
+                    theme::centered_wrapped_rect(
+                        egui::Pos2::new(centre.x, centre.y + 34.0),
+                        plot.width(),
+                        36.0,
+                    ),
+                    if paused {
+                        "Live updates are paused. Pick Normal or Low in Settings to resume."
+                    } else if real_in_window == 0 {
                         "Collecting live samples from real readings only."
                     } else {
                         "Collecting live samples. The graph draws itself from real readings only."
                     },
                     theme::font_id(F::Reg, 12.0),
                     p.dim,
+                    2,
                 );
             }
             let left_label = "-60 s".to_string();
@@ -4594,85 +5758,198 @@ impl App {
 impl App {
     fn log_page(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        ui.label(theme::rt(
-            "Everything the app did, in order. Filter by word or level.",
-            F::Reg,
-            14.0,
-            p.dim,
-        ));
-        ui.add_space(G3);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
-            let edit = egui::TextEdit::singleline(&mut self.log_filter)
-                .hint_text("Filter log...")
-                .desired_width(260.0)
-                .font(theme::font_id(F::Reg, 13.5))
-                .margin(egui::Margin::symmetric(G3, G2));
-            ui.add(edit);
-            // Level filter chips with live counts. Click toggles.
-            // Rows + counts cached: filtering lowercases every log line,
-            // which must not run per animation frame.
-            let cache_key = (
-                self.log.len(),
-                self.log_filter.clone(),
-                self.log_level_filter,
-            );
-            let cache_hit = self
-                .log_rows_cache
-                .as_ref()
-                .map(|(len, filter, level, _, _)| {
-                    *len == cache_key.0 && *filter == cache_key.1 && *level == cache_key.2
-                })
-                .unwrap_or(false);
-            if !cache_hit {
-                let filter = self.log_filter.to_ascii_lowercase();
-                let mut counts = [0usize; 4];
-                let mut rows: Vec<usize> = Vec::new();
+        // View model, cached: filtering lowercases every log line and
+        // sectioning scans the log, neither may run per frame. Keyed
+        // by log sequence (length alone went stale at the 2000 cap),
+        // filter, level, expanded set and measured width.
+        let filtering = !self.log_filter.is_empty() || self.log_level_filter.is_some();
+        let expanded_hash = {
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mut keys: Vec<u64> = self.log_toggled.iter().copied().collect();
+            keys.sort_unstable();
+            for k in keys {
+                h = (h ^ k).wrapping_mul(0x100000001b3);
+            }
+            h
+        };
+        let inner_w = (ui.available_width() - PAD_INSET * 2.0).max(200.0);
+        let width_key = inner_w.round() as i32;
+        let cache_hit = self
+            .log_rows_cache
+            .as_ref()
+            .map(|c| {
+                c.seq == self.log_seq
+                    && c.filter == self.log_filter
+                    && c.level == self.log_level_filter
+                    && c.expanded_hash == expanded_hash
+                    && c.width_key == width_key
+            })
+            .unwrap_or(false);
+        if !cache_hit {
+            let filter = self.log_filter.to_ascii_lowercase();
+            let mut counts = [0usize; 4];
+            for l in &self.log {
+                counts[match l.level {
+                    LogLevel::Info => 0,
+                    LogLevel::Ok => 1,
+                    LogLevel::Warn => 2,
+                    LogLevel::Error => 3,
+                }] += 1;
+            }
+            let sections = log_sections(&self.log);
+            let mut rows: Vec<LogRow> = Vec::new();
+            if filtering {
+                // A filter means "show me matches": flat, no headers
+                // hiding the very lines being searched for.
                 for (i, l) in self.log.iter().enumerate() {
-                    counts[match l.level {
-                        LogLevel::Info => 0,
-                        LogLevel::Ok => 1,
-                        LogLevel::Warn => 2,
-                        LogLevel::Error => 3,
-                    }] += 1;
                     if (filter.is_empty() || l.text.to_ascii_lowercase().contains(&filter))
                         && self.log_level_filter.map(|f| f == l.level).unwrap_or(true)
                     {
-                        rows.push(i);
+                        rows.push(LogRow::Line(i));
                     }
                 }
-                self.log_rows_cache = Some((cache_key.0, cache_key.1, cache_key.2, rows, counts));
+            } else {
+                for (si, section) in sections.iter().enumerate() {
+                    rows.push(LogRow::Header(si));
+                    let open = !section.group.starts_collapsed()
+                        ^ self.log_toggled.contains(&self.log[section.start].seq);
+                    if open {
+                        for i in section.start..section.start + section.len {
+                            rows.push(LogRow::Line(i));
+                        }
+                    }
+                }
             }
-            let level_counts = self.log_rows_cache.as_ref().unwrap().4;
-            let counts = [
-                (None, "All", self.log.len(), p.text),
-                (Some(LogLevel::Info), "Info", level_counts[0], p.dim),
-                (Some(LogLevel::Ok), "OK", level_counts[1], p.success),
-                (Some(LogLevel::Warn), "Warn", level_counts[2], p.warning),
-                (Some(LogLevel::Error), "Error", level_counts[3], p.danger),
-            ];
-            for (level, label, count, color) in counts {
-                let selected = self.log_level_filter == level;
-                let text = format!("{label} · {count}");
-                let font = theme::font_id(F::Med, 12.5);
-                let tw = theme::text_width(ui, &text, font.clone());
+            // Row heights from text length only (mono font): exact
+            // enough for wrap counts, zero text layout per rebuild.
+            let char_w = theme::text_width(ui, "MMMMMMMMMM", theme::font_id(F::Mono, 12.0)) / 10.0;
+            let text_w = (inner_w - LOG_TIME_W - LOG_CHIP_W - G2 * 2.0 - G3).max(80.0);
+            let mut offsets = Vec::with_capacity(rows.len() + 1);
+            offsets.push(0.0f32);
+            for row in &rows {
+                let h = match row {
+                    LogRow::Header(_) => LOG_HEADER_H,
+                    LogRow::Line(i) => {
+                        let chars = self.log[*i].text.chars().count() as f32;
+                        let lines = (chars * char_w / text_w).ceil().max(1.0);
+                        (lines * LOG_LINE_H + 4.0).max(20.0)
+                    }
+                };
+                offsets.push(offsets.last().unwrap() + h);
+            }
+            self.log_rows_cache = Some(LogRowsCache {
+                seq: self.log_seq,
+                filter: self.log_filter.clone(),
+                level: self.log_level_filter,
+                expanded_hash,
+                width_key,
+                rows,
+                sections,
+                counts,
+                offsets,
+            });
+        }
+        let level_counts = self.log_rows_cache.as_ref().unwrap().counts;
+        let counts = [
+            (None, "All", self.log.len(), p.text),
+            (Some(LogLevel::Info), "Info", level_counts[0], p.dim),
+            (Some(LogLevel::Ok), "OK", level_counts[1], p.success),
+            (Some(LogLevel::Warn), "Warn", level_counts[2], p.warning),
+            (Some(LogLevel::Error), "Error", level_counts[3], p.danger),
+        ];
+        // Two deliberate toolbar rows, never a wrapped one: filter and
+        // level chips first, then Follow and Copy with Clear alone at
+        // the right edge. Every control is H_CTRL tall and centred, the
+        // filter box takes exactly the width the chips leave, and both
+        // rows end flush with the log card below at any window width.
+        let toolbar_w = ui.available_width();
+        let chip_font = theme::font_id(F::Med, 12.5);
+        let chip_texts: Vec<String> = counts
+            .iter()
+            .map(|(_, label, count, _)| format!("{label} \u{b7} {count}"))
+            .collect();
+        let chip_widths: Vec<f32> = chip_texts
+            .iter()
+            .map(|text| theme::text_width(ui, text, chip_font.clone()) + G3 * 2.0)
+            .collect();
+        let chips_w: f32 = chip_widths.iter().sum::<f32>() + G2 * (counts.len() - 1) as f32;
+        let filter_w = theme::log_filter_width(toolbar_w, chips_w);
+        let divider = |ui: &mut egui::Ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [rect.center_top(), rect.center_bottom()],
+                Stroke::new(1.0_f32, p.border),
+            );
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            // Hand-painted field surface in the app palette: the stock
+            // TextEdit frame follows egui visuals, which the OS theme
+            // can reset, leaving a white box in the dark theme.
+            let (field_rect, _) = ui.allocate_exact_size(
+                egui::vec2(filter_w, theme::H_LOG_TOOLBAR_ROW),
+                egui::Sense::hover(),
+            );
+            theme::inset_surface(ui.painter(), field_rect, R_CTRL, &p, p.inset, p.border);
+            let mut field = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(field_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let edit = egui::TextEdit::singleline(&mut self.log_filter)
+                .hint_text("Filter log... (Ctrl+F)")
+                .desired_width(filter_w)
+                .frame(false)
+                .text_color(p.text)
+                .font(theme::font_id(F::Reg, 13.5))
+                .margin(egui::Margin::symmetric(G3, G2));
+            let field_resp = field.add_sized([filter_w, theme::H_LOG_TOOLBAR_ROW], edit);
+            if self.focus_log_filter {
+                // Ctrl+F landed here: take the cursor and select any
+                // term already typed, so typing starts a new search
+                // instead of appending to the old one.
+                self.focus_log_filter = false;
+                field_resp.request_focus();
+                if let Some(mut state) =
+                    egui::widgets::text_edit::TextEditState::load(ui.ctx(), field_resp.id)
+                {
+                    let len = self.log_filter.chars().count();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(len),
+                        )));
+                    state.store(ui.ctx(), field_resp.id);
+                }
+            }
+            theme::focus_ring(ui.painter(), field_rect, R_CTRL, field_resp.has_focus(), &p);
+            ui.add_space(G3);
+            divider(ui);
+            ui.add_space(G3);
+            for (idx, (level, _, _, color)) in counts.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(G2);
+                }
+                let selected = self.log_level_filter == *level;
                 let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(tw + G4 * 2.0, H_CHIP + G1),
+                    egui::vec2(chip_widths[idx], theme::H_LOG_TOOLBAR_ROW),
                     egui::Sense::click(),
                 );
                 let painter = ui.painter();
+                let radius = theme::H_LOG_TOOLBAR_ROW * 0.5;
                 painter.rect_filled(
                     rect,
-                    (H_CHIP + G1) * 0.5,
+                    radius,
                     if selected {
-                        theme::tint(&p, color)
+                        theme::tint(&p, *color)
                     } else {
                         p.raised
                     },
                 );
                 painter.rect_stroke(
                     rect,
-                    (H_CHIP + G1) * 0.5,
+                    radius,
                     Stroke::new(
                         if selected { 1.5_f32 } else { 1.0_f32 },
                         if selected {
@@ -4682,35 +5959,52 @@ impl App {
                         },
                     ),
                 );
-                theme::focus_ring(painter, rect, (H_CHIP + G1) * 0.5, resp.has_focus(), &p);
+                theme::focus_ring(painter, rect, radius, resp.has_focus(), &p);
                 theme::paint_centered(
                     painter,
                     rect.center(),
-                    &text,
-                    font,
-                    if selected { color } else { p.dim },
+                    &chip_texts[idx],
+                    chip_font.clone(),
+                    if selected { *color } else { p.dim },
                 );
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if resp.clicked() {
-                    self.log_level_filter = if self.log_level_filter == level && level.is_some() {
+                    self.log_level_filter = if self.log_level_filter == *level && level.is_some() {
                         None
                     } else {
-                        level
+                        *level
                     };
                 }
             }
+        });
+        ui.add_space(G2);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            let follow_w = theme::text_width(ui, "Follow", theme::font_id(F::Med, 13.5));
+            let left_w = follow_w + G2 + theme::W_SWITCH + G3 + 1.0 + G3 + theme::W_LOG_ACTION;
             ui.label(theme::rt("Follow", F::Med, 13.5, p.dim));
-            theme::switch(ui, &p, "log-follow", &mut self.log_follow, true);
+            ui.add_space(G2);
+            theme::switch(
+                ui,
+                &p,
+                "log-follow",
+                &mut self.log_follow,
+                true,
+                self.reduced_motion,
+            );
+            ui.add_space(G3);
+            divider(ui);
+            ui.add_space(G3);
             if theme::button_icon(
                 ui,
                 &p,
                 BtnKind::Secondary,
                 Some(icons::COPY),
                 "Copy",
-                0.0,
-                H_CTRL,
+                theme::W_LOG_ACTION,
+                theme::H_LOG_TOOLBAR_ROW,
                 true,
             )
             .on_hover_text("Copy the visible log")
@@ -4721,29 +6015,32 @@ impl App {
                 ui.ctx().copy_text(text);
                 self.toast(format!("Log copied ({count} lines)."), true);
             }
+            ui.add_space(theme::log_actions_spacer(toolbar_w, left_w));
             if theme::button_icon(
                 ui,
                 &p,
                 BtnKind::Secondary,
                 Some(icons::TRASH),
                 "Clear",
-                0.0,
-                H_CTRL,
+                theme::W_LOG_ACTION,
+                theme::H_LOG_TOOLBAR_ROW,
                 true,
             )
             .on_hover_text("Clear the log")
             .clicked()
             {
                 self.log.clear();
+                self.log_toggled.clear();
+                self.log_seq += 1;
                 self.diag_dirty = true;
             }
         });
         ui.add_space(G3);
-        let rows: Vec<usize> = self
+        let rows_len = self
             .log_rows_cache
             .as_ref()
-            .map(|(_, _, _, rows, _)| rows.clone())
-            .unwrap_or_default();
+            .map(|c| c.rows.len())
+            .unwrap_or(0);
         let avail_h = (ui.available_height() - G2).max(160.0);
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, avail_h), egui::Sense::hover());
@@ -4759,7 +6056,7 @@ impl App {
             child.label(theme::rt("Log is empty.", F::Reg, 14.0, p.faint));
             return;
         }
-        if rows.is_empty() {
+        if rows_len == 0 {
             child.label(theme::rt(
                 "No log line matches the filter.",
                 F::Reg,
@@ -4768,61 +6065,217 @@ impl App {
             ));
             return;
         }
-        // Only visible rows are laid out. Each row: level chip + readable
-        // mono text, one line, never wrapped into a wall.
-        egui::ScrollArea::both()
+        // Virtualized by viewport over cached prefix heights: with
+        // 2000 lines and every section open, only the rows on screen
+        // are laid out. Text wraps inside the card; there is no
+        // horizontal scroll and no 300-line wall by default.
+        let mut toggle: Option<u64> = None;
+        egui::ScrollArea::vertical()
             .id_salt("live-log")
             .stick_to_bottom(self.log_follow)
-            .show_rows(&mut child, 24.0, rows.len(), |ui, range| {
-                for idx in range {
-                    let line = &self.log[rows[idx]];
-                    let (label, color) = match line.level {
-                        LogLevel::Info => ("INFO", p.dim),
-                        LogLevel::Ok => ("OK", p.success),
-                        LogLevel::Warn => ("WARN", p.warning),
-                        LogLevel::Error => ("ERROR", p.danger),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
-                        let (chip, _) =
-                            ui.allocate_exact_size(egui::vec2(52.0, 20.0), egui::Sense::hover());
-                        ui.painter().rect_filled(chip, 10.0, theme::tint(&p, color));
-                        theme::paint_centered(
-                            ui.painter(),
-                            chip.center(),
-                            label,
-                            theme::font_id(F::Sb, 10.5),
-                            color,
-                        );
-                        ui.add(
-                            egui::Label::new(theme::rt(
-                                &line.text,
-                                F::Mono,
-                                12.5,
-                                if line.level == LogLevel::Info {
-                                    p.dim
+            .show_viewport(&mut child, |ui, viewport| {
+                let cache = self.log_rows_cache.as_ref().unwrap();
+                let total_h = *cache.offsets.last().unwrap_or(&0.0);
+                ui.set_width(inner.width());
+                ui.set_height(total_h);
+                let origin = ui.min_rect().min;
+                let first = cache
+                    .offsets
+                    .partition_point(|&y| y < viewport.min.y)
+                    .saturating_sub(1);
+                let last = cache
+                    .offsets
+                    .partition_point(|&y| y < viewport.max.y)
+                    .min(cache.rows.len());
+                for idx in first..last {
+                    let y = origin.y + cache.offsets[idx];
+                    let h = cache.offsets[idx + 1] - cache.offsets[idx];
+                    let row_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, y),
+                        egui::vec2(inner.width(), h),
+                    );
+                    match cache.rows[idx] {
+                        LogRow::Header(si) => {
+                            let section = &cache.sections[si];
+                            let open = !section.group.starts_collapsed()
+                                ^ self.log_toggled.contains(&self.log[section.start].seq);
+                            let resp = ui.interact(
+                                row_rect.shrink2(egui::vec2(0.0, 3.0)),
+                                ui.id().with(("log-section", self.log[section.start].seq)),
+                                egui::Sense::click(),
+                            );
+                            let bar = row_rect.shrink2(egui::vec2(0.0, 3.0));
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                bar,
+                                8.0,
+                                if resp.hovered() { p.hover } else { p.raised },
+                            );
+                            painter.rect_stroke(bar, 8.0, Stroke::new(1.0_f32, p.border));
+                            theme::focus_ring(painter, bar, 8.0, resp.has_focus(), &p);
+                            let cy = bar.center().y;
+                            theme::paint_centered(
+                                painter,
+                                egui::pos2(bar.min.x + G3 + 8.0, cy),
+                                if open {
+                                    icons::CARET_DOWN
                                 } else {
-                                    color
+                                    icons::CARET_RIGHT
                                 },
-                            ))
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
-                    });
+                                theme::font_id(F::Reg, 16.0),
+                                p.dim,
+                            );
+                            let label_x = bar.min.x + G3 + 16.0 + G2;
+                            let label = section.group.label();
+                            let label_w = theme::text_width(ui, label, theme::font_id(F::Sb, 13.5));
+                            painter.text(
+                                egui::pos2(label_x, cy),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                theme::font_id(F::Sb, 13.5),
+                                p.text,
+                            );
+                            // Summary, then severity counts pinned right.
+                            let mut right = bar.max.x - G3;
+                            for (n, word, color) in [
+                                (section.errors, "errors", p.danger),
+                                (section.warnings, "warnings", p.warning),
+                            ] {
+                                if n > 0 {
+                                    let t = format!("{n} {word}");
+                                    let w = theme::text_width(ui, &t, theme::font_id(F::Sb, 12.0));
+                                    painter.text(
+                                        egui::pos2(right, cy),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &t,
+                                        theme::font_id(F::Sb, 12.0),
+                                        color,
+                                    );
+                                    right -= w + G3;
+                                }
+                            }
+                            let summary_x = label_x + label_w + G3;
+                            if summary_x < right - G2 {
+                                painter.text(
+                                    egui::pos2(summary_x, cy),
+                                    egui::Align2::LEFT_CENTER,
+                                    &section.summary,
+                                    theme::font_id(F::Reg, 12.5),
+                                    p.dim,
+                                );
+                            }
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                toggle = Some(self.log[section.start].seq);
+                            }
+                        }
+                        LogRow::Line(i) => {
+                            let line = &self.log[i];
+                            let (label, color) = match line.level {
+                                LogLevel::Info => ("INFO", p.dim),
+                                LogLevel::Ok => ("OK", p.success),
+                                LogLevel::Warn => ("WARN", p.warning),
+                                LogLevel::Error => ("ERROR", p.danger),
+                            };
+                            // Zebra inside long sections so the eye
+                            // keeps its row; severity tint wins.
+                            if line.level == LogLevel::Warn || line.level == LogLevel::Error {
+                                ui.painter()
+                                    .rect_filled(row_rect, 6.0, theme::tint(&p, color));
+                            } else if i % 2 == 1 {
+                                ui.painter().rect_filled(row_rect, 6.0, p.raised);
+                            }
+                            let mut row = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(row_rect.shrink2(egui::vec2(G2, 3.0)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                            );
+                            row.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                            let (time_rect, _) = row.allocate_exact_size(
+                                egui::vec2(LOG_TIME_W, 16.0),
+                                egui::Sense::hover(),
+                            );
+                            theme::paint_centered(
+                                row.painter(),
+                                time_rect.center(),
+                                &elapsed_label(line.at_secs),
+                                theme::font_id(F::Mono, 11.5),
+                                p.faint,
+                            );
+                            let (chip, _) = row.allocate_exact_size(
+                                egui::vec2(LOG_CHIP_W, 16.0),
+                                egui::Sense::hover(),
+                            );
+                            row.painter().rect_filled(chip, 8.0, theme::tint(&p, color));
+                            theme::paint_centered(
+                                row.painter(),
+                                chip.center(),
+                                label,
+                                theme::font_id(F::Sb, 10.5),
+                                color,
+                            );
+                            row.add(
+                                egui::Label::new(theme::rt(
+                                    &line.text,
+                                    F::Mono,
+                                    12.5,
+                                    if line.level == LogLevel::Info {
+                                        p.text
+                                    } else {
+                                        color
+                                    },
+                                ))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                    }
                 }
             });
+        if let Some(seq) = toggle {
+            if !self.log_toggled.remove(&seq) {
+                self.log_toggled.insert(seq);
+            }
+        }
     }
 
     fn visible_log_text(&self) -> String {
-        let filter = self.log_filter.to_ascii_lowercase();
-        self.log
-            .iter()
-            .filter(|l| {
-                (filter.is_empty() || l.text.to_ascii_lowercase().contains(&filter))
-                    && self.log_level_filter.map(|f| f == l.level).unwrap_or(true)
-            })
-            .map(|l| l.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let filtering = !self.log_filter.is_empty() || self.log_level_filter.is_some();
+        if filtering {
+            let filter = self.log_filter.to_ascii_lowercase();
+            return self
+                .log
+                .iter()
+                .filter(|l| {
+                    (filter.is_empty() || l.text.to_ascii_lowercase().contains(&filter))
+                        && self.log_level_filter.map(|f| f == l.level).unwrap_or(true)
+                })
+                .map(|l| format!("[{}] {}", elapsed_label(l.at_secs), l.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        // Unfiltered copy keeps the grouping the page shows, with
+        // every line present: collapsed on screen, complete on copy.
+        let mut out = String::new();
+        for section in log_sections(&self.log) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "== {} - {} ==\n",
+                section.group.label(),
+                section.summary
+            ));
+            for line in &self.log[section.start..section.start + section.len] {
+                out.push_str(&format!(
+                    "[{}] {}\n",
+                    elapsed_label(line.at_secs),
+                    line.text
+                ));
+            }
+        }
+        out.trim_end().to_string()
     }
 }
 
@@ -4843,6 +6296,75 @@ impl App {
         ));
         ui.add_space(G4);
 
+        // Presets: one click fills the numeric values below. Nothing is
+        // saved or applied until the usual Save / Apply, lists and
+        // switches are untouched, and tweaking a slider afterwards
+        // renames the set Custom.
+        let current_preset = SettingsPreset::matching(&self.cfg);
+        let mut picked_preset: Option<SettingsPreset> = None;
+        theme::card(ui, &p, |ui| {
+            theme::card_title(
+                ui,
+                &p,
+                icons::SQUARES_FOUR,
+                "Presets",
+                match current_preset {
+                    Some(preset) => preset.summary(),
+                    None => "Custom values. Pick a preset to start from a known set.",
+                },
+            );
+            ui.add_space(G3);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                let btn_w = (ui.available_width() - G2 * (SettingsPreset::ALL.len() - 1) as f32)
+                    / SettingsPreset::ALL.len() as f32;
+                for preset in SettingsPreset::ALL {
+                    let kind = if current_preset == Some(preset) {
+                        BtnKind::Primary
+                    } else {
+                        BtnKind::Secondary
+                    };
+                    if theme::button(ui, &p, kind, preset.label(), btn_w, H_CTRL, !busy)
+                        .on_hover_text(preset.summary())
+                        .clicked()
+                    {
+                        picked_preset = Some(preset);
+                    }
+                }
+            });
+            ui.add_space(G2);
+            theme::chip_tone(
+                ui,
+                &p,
+                None,
+                &format!(
+                    "Current: {}",
+                    current_preset
+                        .map(|preset| preset.label())
+                        .unwrap_or("Custom")
+                ),
+                p.text,
+            );
+            ui.add_space(G2);
+            ui.label(theme::rt(
+                "Sets brightness, refresh, timers, Energy Saver, battery warning and idle dim only. App lists and switches stay as they are.",
+                F::Reg,
+                13.0,
+                p.faint,
+            ));
+        });
+        if let Some(preset) = picked_preset {
+            preset.apply_to(&mut self.cfg);
+            self.toast(
+                format!(
+                    "{} preset filled in. Save settings, then apply a mode.",
+                    preset.label()
+                ),
+                true,
+            );
+        }
+        ui.add_space(G4);
+
         let display_card = |ui: &mut egui::Ui, cfg: &mut Config, desktop: bool| {
             theme::card(ui, &p, |ui| {
                 theme::card_title(
@@ -4856,12 +6378,12 @@ impl App {
                         "Brightness and refresh per mode."
                     },
                 );
-                ui.add_space(G2);
+                ui.add_space(G3);
                 slider_row(
                     ui,
                     &p,
-                    "Maximum brightness",
-                    "Panel brightness in Maximum.",
+                    "Maximum brightness plugged in",
+                    "Plugged-in level.",
                     &mut cfg.maximum_brightness,
                     10..=100,
                     "%",
@@ -4870,8 +6392,28 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient brightness",
-                    "Panel brightness in Efficient.",
+                    "Maximum brightness on battery",
+                    "Battery level.",
+                    &mut cfg.maximum_brightness_battery,
+                    10..=100,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient brightness plugged in",
+                    "Plugged-in level.",
+                    &mut cfg.efficient_brightness_plugged,
+                    10..=100,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient brightness on battery",
+                    "Battery level.",
                     &mut cfg.efficient_brightness,
                     10..=100,
                     "%",
@@ -4905,15 +6447,75 @@ impl App {
                     ui,
                     &p,
                     icons::TIMER,
-                    "Efficient timers",
-                    "Maximum never sleeps. Screen stays on.",
+                    "Timers",
+                    "Both modes per power source.",
                 );
-                ui.add_space(G2);
+                ui.add_space(G3);
                 slider_row(
                     ui,
                     &p,
-                    "Sleep after",
-                    "Standby timer in Efficient.",
+                    "Maximum sleep plugged in",
+                    "Plugged in. 0 = never.",
+                    &mut cfg.maximum_standby_minutes,
+                    0..=240,
+                    " min",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Maximum screen plugged in",
+                    "Plugged in. 0 = stays on.",
+                    &mut cfg.maximum_monitor_minutes,
+                    0..=120,
+                    " min",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Maximum sleep on battery",
+                    "Battery. Sooner only, never later.",
+                    &mut cfg.maximum_standby_battery_minutes,
+                    5..=30,
+                    " min",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Maximum screen on battery",
+                    "Battery. Sooner only, never later.",
+                    &mut cfg.maximum_monitor_battery_minutes,
+                    1..=10,
+                    " min",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient sleep plugged in",
+                    "Plugged-in sleep timer.",
+                    &mut cfg.efficient_standby_plugged_minutes,
+                    1..=240,
+                    " min",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient screen plugged in",
+                    "Plugged-in screen timer.",
+                    &mut cfg.efficient_monitor_plugged_minutes,
+                    1..=120,
+                    " min",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient sleep on battery",
+                    "Battery sleep timer.",
                     &mut cfg.efficient_standby_minutes,
                     1..=240,
                     " min",
@@ -4922,8 +6524,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Screen off after",
-                    "Display timer in Efficient.",
+                    "Efficient screen on battery",
+                    "Battery screen timer.",
                     &mut cfg.efficient_monitor_minutes,
                     1..=120,
                     " min",
@@ -4931,7 +6533,10 @@ impl App {
                 );
             });
         };
-        let policies_card = |ui: &mut egui::Ui, cfg: &mut Config| {
+        let live_speed = self.live_speed;
+        let reduced_motion = self.reduced_motion;
+        let policies_card = |ui: &mut egui::Ui, cfg: &mut Config| -> Option<LiveUpdateSpeed> {
+            let mut picked_speed: Option<LiveUpdateSpeed> = None;
             theme::card(ui, &p, |ui| {
                 theme::card_title(
                     ui,
@@ -4940,7 +6545,7 @@ impl App {
                     "Policies",
                     "What else follows the mode.",
                 );
-                ui.add_space(G2);
+                ui.add_space(G3);
                 switch_row(
                     ui,
                     &p,
@@ -4949,6 +6554,7 @@ impl App {
                     "Tab sleeping and battery saver follow the mode. Restart browsers after switching.",
                     &mut cfg.apply_browser_policies,
                     !busy,
+                    reduced_motion,
                 );
                 switch_row(
                     ui,
@@ -4958,6 +6564,7 @@ impl App {
                     "Useful apps run in Maximum, stay off in Efficient. Junk stays off in both.",
                     &mut cfg.apply_startup_apps,
                     !busy,
+                    reduced_motion,
                 );
                 switch_row(
                     ui,
@@ -4967,6 +6574,7 @@ impl App {
                     "On hybrid machines, browsers and chat use the integrated GPU in Efficient. Pinned apps prefer the discrete GPU where one exists.",
                     &mut cfg.apply_gpu_preferences,
                     !busy,
+                    reduced_motion,
                 );
                 switch_row(
                     ui,
@@ -4975,6 +6583,47 @@ impl App {
                     "Check for updates",
                     "Ask GitHub at startup if a newer release exists. Check only: installing always needs your click in About.",
                     &mut cfg.check_updates,
+                    !busy,
+                    reduced_motion,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient Energy Saver from",
+                    "Battery only, never plugged in.",
+                    &mut cfg.efficient_energy_saver_percent,
+                    10..=50,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Maximum Energy Saver guard from",
+                    "Battery only, last-charge guard.",
+                    &mut cfg.maximum_energy_saver_percent,
+                    10..=30,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Low battery warning at",
+                    "Both modes, earlier only.",
+                    &mut cfg.low_battery_warning_percent,
+                    10..=30,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient idle dim to",
+                    "Battery only, before screen off.",
+                    &mut cfg.efficient_dimmed_brightness_percent,
+                    20..=60,
+                    "%",
                     !busy,
                 );
                 switch_row(
@@ -4985,9 +6634,42 @@ impl App {
                     "Exact manual profile and fan steps for your brand. This app calls no other app.",
                     &mut cfg.show_vendor_guidance,
                     !busy,
+                    reduced_motion,
                 );
+                // Live update speed: a display preference like the
+                // theme, so it applies at once and is not part of the
+                // Save flow above it. Three equal buttons spanning the
+                // exact card width, same shape as the theme row.
+                ui.add_space(G2);
+                ui.label(theme::rt("Live update speed", F::Med, 15.0, p.text));
+                ui.label(theme::rt(
+                    "Dashboard gauges and graph. Applies at once, no Save needed. Low or Paused wakes the machine less.",
+                    F::Reg,
+                    13.0,
+                    p.dim,
+                ));
+                ui.add_space(G2);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                    let btn_w = (ui.available_width() - G2 * 2.0) / 3.0;
+                    for speed in LiveUpdateSpeed::ALL {
+                        let kind = if live_speed == speed {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Secondary
+                        };
+                        if theme::button(ui, &p, kind, speed.title(), btn_w, H_CTRL_SM, true)
+                            .on_hover_text(speed.summary())
+                            .clicked()
+                        {
+                            picked_speed = Some(speed);
+                        }
+                    }
+                });
             });
+            picked_speed
         };
+        let mut picked_live_speed: Option<LiveUpdateSpeed> = None;
         let desktop = self
             .hw
             .as_ref()
@@ -4995,7 +6677,7 @@ impl App {
             .unwrap_or(false);
         if width >= 980.0 {
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3 - G2 * 2.0) / 2.0;
+                let col_w = (width - G3) / 2.0;
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     display_card(ui, &mut self.cfg, desktop);
@@ -5005,7 +6687,9 @@ impl App {
                 ui.add_space(G3);
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
-                    policies_card(ui, &mut self.cfg);
+                    if let Some(speed) = policies_card(ui, &mut self.cfg) {
+                        picked_live_speed = Some(speed);
+                    }
                     ui.add_space(G3);
                     theme::card(ui, &p, |ui| {
                         theme::card_title(
@@ -5016,52 +6700,106 @@ impl App {
                             "The values both modes will use.",
                         );
                         ui.add_space(G3);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
-                            theme::chip_tone(
-                                ui,
-                                &p,
-                                Some(icons::LIGHTNING),
-                                &format!(
-                                    "Maximum {}% · {}",
+                        // Aligned label/value rows, not wrapped chips
+                        // with ragged right edges.
+                        let glance: Vec<(&str, String)> = vec![
+                            (
+                                "Maximum",
+                                format!(
+                                    "{}% plugged in · {}% battery · {}",
                                     self.cfg.maximum_brightness,
+                                    self.cfg.maximum_brightness_battery,
                                     if self.cfg.maximum_refresh_hz == 0 {
                                         "display max".to_string()
                                     } else {
                                         format!("{} Hz", self.cfg.maximum_refresh_hz)
                                     }
                                 ),
-                                p.text,
-                            );
-                            theme::chip_tone(
-                                ui,
-                                &p,
-                                Some(icons::LEAF),
-                                &format!(
-                                    "Efficient {}% · {} Hz",
-                                    self.cfg.efficient_brightness, self.cfg.efficient_refresh_hz
+                            ),
+                            (
+                                "Efficient",
+                                format!(
+                                    "{}% plugged in · {}% battery · {} Hz",
+                                    self.cfg.efficient_brightness_plugged,
+                                    self.cfg.efficient_brightness,
+                                    self.cfg.efficient_refresh_hz
                                 ),
-                                p.text,
-                            );
-                            theme::chip_tone(
-                                ui,
-                                &p,
-                                Some(icons::TIMER),
-                                &format!(
-                                    "Sleep {} min · screen {} min",
+                            ),
+                            (
+                                "Maximum timers",
+                                format!(
+                                    "sleep {} · screen {} plugged in · sleep {} min · screen {} min battery",
+                                    if self.cfg.maximum_standby_minutes == 0 {
+                                        "never".to_string()
+                                    } else {
+                                        format!("{} min", self.cfg.maximum_standby_minutes)
+                                    },
+                                    if self.cfg.maximum_monitor_minutes == 0 {
+                                        "never".to_string()
+                                    } else {
+                                        format!("{} min", self.cfg.maximum_monitor_minutes)
+                                    },
+                                    self.cfg.maximum_standby_battery_minutes,
+                                    self.cfg.maximum_monitor_battery_minutes
+                                ),
+                            ),
+                            (
+                                "Efficient timers",
+                                format!(
+                                    "sleep {}/{} min · screen {}/{} min (plugged in/battery)",
+                                    self.cfg.efficient_standby_plugged_minutes,
                                     self.cfg.efficient_standby_minutes,
+                                    self.cfg.efficient_monitor_plugged_minutes,
                                     self.cfg.efficient_monitor_minutes
                                 ),
+                            ),
+                            (
+                                "Energy Saver",
+                                format!(
+                                    "from {}% Efficient · {}% Maximum guard (battery)",
+                                    self.cfg.efficient_energy_saver_percent,
+                                    self.cfg.maximum_energy_saver_percent
+                                ),
+                            ),
+                            (
+                                "Battery warning",
+                                format!("at {}%", self.cfg.low_battery_warning_percent),
+                            ),
+                            (
+                                "Idle dim",
+                                format!(
+                                    "Efficient to {}% (battery)",
+                                    self.cfg.efficient_dimmed_brightness_percent
+                                ),
+                            ),
+                            ("Fans", self.fan_label()),
+                        ];
+                        for (label, value) in glance {
+                            let row_w = ui.available_width();
+                            let (row, _) = ui.allocate_exact_size(
+                                egui::vec2(row_w, 26.0),
+                                egui::Sense::hover(),
+                            );
+                            theme::paint_left_centered(
+                                ui.painter(),
+                                row.left(),
+                                row.center().y,
+                                label,
+                                theme::font_id(F::Med, 13.0),
+                                p.dim,
+                            );
+                            theme::paint_elided(
+                                ui.painter(),
+                                egui::Rect::from_min_max(
+                                    egui::Pos2::new(row.left() + 132.0, row.top()),
+                                    row.max,
+                                ),
+                                &value,
+                                theme::font_id(F::Reg, 13.0),
                                 p.text,
+                                false,
                             );
-                            theme::chip_tone(
-                                ui,
-                                &p,
-                                Some(icons::FAN),
-                                &self.fan_label(),
-                                p.success,
-                            );
-                        });
+                        }
                     });
                 });
             });
@@ -5070,7 +6808,12 @@ impl App {
             ui.add_space(G3);
             timers_card(ui, &mut self.cfg);
             ui.add_space(G3);
-            policies_card(ui, &mut self.cfg);
+            if let Some(speed) = policies_card(ui, &mut self.cfg) {
+                picked_live_speed = Some(speed);
+            }
+        }
+        if let Some(speed) = picked_live_speed {
+            self.set_live_speed(speed);
         }
         ui.add_space(G4);
 
@@ -5237,15 +6980,16 @@ impl App {
                 p.faint,
             ));
             ui.add_space(G3);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                let btn_w = (ui.available_width() - G2 * 3.0) / 4.0;
                 if theme::button_icon(
                     ui,
                     &p,
                     BtnKind::Secondary,
                     Some(icons::FILE_TEXT),
                     "Open config",
-                    0.0,
+                    btn_w,
                     H_CTRL,
                     true,
                 )
@@ -5261,7 +7005,7 @@ impl App {
                     BtnKind::Secondary,
                     Some(icons::FOLDER_OPEN),
                     "Open folder",
-                    0.0,
+                    btn_w,
                     H_CTRL,
                     true,
                 )
@@ -5281,7 +7025,7 @@ impl App {
                     BtnKind::Secondary,
                     Some(icons::ARROW_CLOCKWISE),
                     "Reload from file",
-                    0.0,
+                    btn_w,
                     H_CTRL,
                     !busy,
                 )
@@ -5299,7 +7043,7 @@ impl App {
                     BtnKind::Danger,
                     Some(icons::ARROW_COUNTER_CLOCKWISE),
                     "Reset to defaults",
-                    0.0,
+                    btn_w,
                     H_CTRL,
                     !busy,
                 )
@@ -5337,22 +7081,14 @@ impl App {
                     ui,
                     &p,
                     BtnKind::Primary,
-                    "Save settings",
+                    "Save settings (Ctrl+S)",
                     0.0,
                     H_CTRL,
                     !busy,
                 )
                 .clicked()
                 {
-                    match self.save_settings() {
-                        Ok(corrections) => {
-                            for c in &corrections {
-                                self.push_log(format!("Settings corrected: {c}"), LogLevel::Warn);
-                            }
-                            self.toast("Settings saved.".into(), true);
-                        }
-                        Err(e) => self.toast(format!("Save failed: {e}"), false),
-                    }
+                    self.save_settings_ui();
                 }
                 ui.add_space(G2);
                 if theme::button(ui, &p, BtnKind::Secondary, "Revert", 0.0, H_CTRL, !busy).clicked()
@@ -5367,6 +7103,11 @@ impl App {
     }
 }
 
+/// One settings slider, same geometry in every card: label left and
+/// value right on one line, full-width track under it, help under
+/// the track. Track start/end, value right edge and help left edge
+/// are identical for every row at any card width; the old side-by-
+/// side layout let long labels run into the track and truncated help.
 #[allow(clippy::too_many_arguments)]
 fn slider_row(
     ui: &mut egui::Ui,
@@ -5379,32 +7120,35 @@ fn slider_row(
     enabled: bool,
 ) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::hover());
-    let label_w = 208.0_f32.min((width - 76.0 - G3 - G2 - 80.0).max(90.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 68.0), egui::Sense::hover());
     let value_w = 76.0;
     let painter = ui.painter();
-    theme::paint_left_centered(
+    theme::paint_elided(
         painter,
-        rect.left(),
-        rect.top() + 14.0,
+        egui::Rect::from_min_max(
+            rect.min,
+            egui::Pos2::new(rect.right() - value_w - G2, rect.top() + 20.0),
+        ),
         label,
         theme::font_id(F::Med, 14.5),
         if enabled { p.text } else { p.faint },
-    );
-    theme::paint_elided(
-        painter,
-        egui::Rect::from_min_size(
-            egui::Pos2::new(rect.left(), rect.top() + 28.0),
-            egui::vec2(label_w, 18.0),
-        ),
-        help,
-        theme::font_id(F::Reg, 12.0),
-        p.faint,
         false,
     );
+    let text = format!("{value}{unit}");
+    theme::paint_elided(
+        painter,
+        egui::Rect::from_min_max(
+            egui::Pos2::new(rect.right() - value_w, rect.top()),
+            egui::Pos2::new(rect.right(), rect.top() + 20.0),
+        ),
+        &text,
+        theme::font_id(F::Sb, 17.0),
+        if enabled { p.text } else { p.faint },
+        true,
+    );
     let slider_rect = egui::Rect::from_min_max(
-        egui::Pos2::new(rect.left() + label_w + G3, rect.top() + 12.0),
-        egui::Pos2::new(rect.right() - value_w - G2, rect.bottom() - 12.0),
+        egui::Pos2::new(rect.left(), rect.top() + 22.0),
+        egui::Pos2::new(rect.right(), rect.top() + 48.0),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -5420,20 +7164,20 @@ fn slider_row(
         *range.end(),
         enabled,
     );
-    let text = format!("{value}{unit}");
     theme::paint_elided(
         ui.painter(),
         egui::Rect::from_min_max(
-            egui::Pos2::new(rect.right() - value_w, rect.top()),
-            rect.max,
+            egui::Pos2::new(rect.left(), rect.top() + 50.0),
+            egui::Pos2::new(rect.right(), rect.bottom()),
         ),
-        &text,
-        theme::font_id(F::Sb, 17.0),
-        if enabled { p.text } else { p.faint },
-        true,
+        help,
+        theme::font_id(F::Reg, 12.0),
+        p.faint,
+        false,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn switch_row(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -5442,16 +7186,17 @@ fn switch_row(
     desc: &str,
     on: &mut bool,
     enabled: bool,
+    reduced_motion: bool,
 ) {
     let width = ui.available_width();
     let desc_font = theme::font_id(F::Reg, 13.0);
-    let text_w = (width - theme::W_SWITCH - G3 * 2.0 - G3).max(120.0);
+    let text_w = (width - theme::W_SWITCH - G3).max(120.0);
     let desc_h = theme::wrapped_height(ui, desc, desc_font.clone(), text_w);
     let row_h = (G2 * 2.0 + 20.0 + G1 + desc_h).max(56.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
     let sw_rect = egui::Rect::from_min_size(
         egui::Pos2::new(
-            rect.right() - G3 - theme::W_SWITCH,
+            rect.right() - theme::W_SWITCH,
             rect.center().y - theme::H_SWITCH * 0.5,
         ),
         egui::vec2(theme::W_SWITCH, theme::H_SWITCH),
@@ -5468,14 +7213,18 @@ fn switch_row(
     if enabled && sw.clicked() {
         *on = !*on;
     }
-    let t = ui.ctx().animate_bool(egui::Id::new(id), *on);
+    let t = switch_position(
+        *on,
+        ui.ctx().animate_bool(egui::Id::new(id), *on),
+        reduced_motion,
+    );
     let painter = ui.painter();
     if sw.hovered() && enabled {
         painter.rect_filled(rect, R_CTRL, p.hover);
     }
     theme::paint_left_centered(
         painter,
-        rect.left() + G3,
+        rect.left(),
         rect.top() + G2 + 10.0,
         title,
         theme::font_id(F::Med, 15.0),
@@ -5483,12 +7232,12 @@ fn switch_row(
     );
     theme::paint_wrapped(
         &painter.with_clip_rect(egui::Rect::from_min_max(
-            egui::Pos2::new(rect.left() + G3, rect.top() + G2 + 20.0 + G1),
-            egui::Pos2::new(rect.right() - theme::W_SWITCH - G3 * 2.0, rect.bottom()),
+            egui::Pos2::new(rect.left(), rect.top() + G2 + 20.0 + G1),
+            egui::Pos2::new(rect.right() - theme::W_SWITCH - G3, rect.bottom()),
         )),
         egui::Rect::from_min_max(
-            egui::Pos2::new(rect.left() + G3, rect.top() + G2 + 20.0 + G1),
-            egui::Pos2::new(rect.right() - theme::W_SWITCH - G3 * 2.0, rect.bottom()),
+            egui::Pos2::new(rect.left(), rect.top() + G2 + 20.0 + G1),
+            egui::Pos2::new(rect.right() - theme::W_SWITCH - G3, rect.bottom()),
         ),
         desc,
         desc_font,
@@ -5509,18 +7258,46 @@ fn list_editor(
     text: &mut String,
     enabled: bool,
 ) {
-    ui.label(theme::rt(title, F::Med, 14.5, p.text));
-    ui.add_space(G1);
-    ui.label(theme::rt(desc, F::Reg, 12.5, p.dim));
-    ui.add_space(G2);
-    ui.add_enabled(
-        enabled,
-        egui::TextEdit::multiline(text)
-            .desired_rows(4)
-            .desired_width(ui.available_width())
-            .font(theme::font_id(F::Mono, 12.5))
-            .margin(egui::Margin::same(G2)),
+    // Fixed title and two-line description heights: in the three-
+    // column layout every field starts on the same line.
+    let width = ui.available_width();
+    let (title_rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
+    theme::paint_left_centered(
+        ui.painter(),
+        title_rect.left(),
+        title_rect.center().y,
+        title,
+        theme::font_id(F::Med, 14.5),
+        p.text,
     );
+    ui.add_space(G1);
+    let (desc_rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
+    theme::paint_wrapped(
+        ui.painter(),
+        desc_rect,
+        desc,
+        theme::font_id(F::Reg, 12.5),
+        p.dim,
+    );
+    ui.add_space(G2);
+    // Same hand-painted surface as the log filter, so the field
+    // follows the app theme instead of the OS-reset egui visuals.
+    egui::Frame::none()
+        .fill(p.inset)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(R_CTRL)
+        .show(ui, |ui| {
+            ui.add_enabled(
+                enabled,
+                egui::TextEdit::multiline(text)
+                    .desired_rows(4)
+                    .desired_width(ui.available_width())
+                    .frame(false)
+                    .text_color(p.text)
+                    .font(theme::font_id(F::Mono, 12.5))
+                    .margin(egui::Margin::same(G2)),
+            );
+        });
     ui.add_space(G2);
 }
 
@@ -5551,222 +7328,304 @@ impl App {
     fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
         self.refresh_diag_cache();
-        ui.label(theme::rt(
-            "Summary first. Full plain-text report below for support.",
-            F::Reg,
-            14.0,
-            p.dim,
-        ));
-        ui.add_space(G3);
-        // Summary tiles: machine, current mode, verify, log size.
-        let tiles = vec![
-            Tile {
-                glyph: icons::DESKTOP_TOWER,
-                label: "MACHINE",
-                value: self
-                    .hw
-                    .as_ref()
-                    .map(|h| short_machine_name(&h.manufacturer, &h.model))
-                    .unwrap_or_else(|| "Scanning".into()),
-                detail: self
-                    .hw
-                    .as_ref()
-                    .map(|h| h.machine_kind().label().to_string())
-                    .unwrap_or_default(),
-                warn: None,
-                chips: Vec::new(),
-            },
-            Tile {
-                glyph: icons::POWER,
-                label: "CURRENT MODE",
-                value: self.current.label().into(),
-                detail: match &self.last_report {
-                    Some(r) if !r.finished_at.is_empty() => {
-                        format!("Applied {}", r.finished_at)
-                    }
-                    _ => "No apply this session".into(),
-                },
-                warn: None,
-                chips: Vec::new(),
-            },
-            Tile {
-                glyph: icons::SHIELD_CHECK,
-                label: "VERIFIED",
-                value: match &self.last_report {
-                    Some(r) if r.verify_checked > 0 => {
-                        format!("{}/{}", r.verify_ok, r.verify_checked)
-                    }
-                    _ => "Not yet".into(),
-                },
-                detail: match &self.last_report {
-                    Some(r) if r.verify_checked > 0 && r.verify_ok == r.verify_checked => {
-                        "Every value read back exact".into()
-                    }
-                    Some(r) if r.verify_checked > 0 => "Some values differ".into(),
-                    _ => "Apply a mode to verify".into(),
-                },
-                warn: None,
-                chips: Vec::new(),
-            },
-            Tile {
-                glyph: icons::SCROLL,
-                label: "SESSION LOG",
-                value: format!("{} lines", self.log.len()),
-                detail: format!(
-                    "{} warnings · {} errors",
-                    self.log
-                        .iter()
-                        .filter(|l| l.level == LogLevel::Warn)
-                        .count(),
-                    self.log
-                        .iter()
-                        .filter(|l| l.level == LogLevel::Error)
-                        .count()
-                ),
-                warn: None,
-                chips: Vec::new(),
-            },
-        ];
-        let width = ui.available_width();
-        let cols = if width >= 980.0 { 4 } else { 2 };
-        mini_tiles(ui, &p, &tiles, cols);
-        ui.add_space(G3);
-        // Self-diagnosis: proven problems first, with evidence and the
-        // next step. Clean machine = one honest line.
-        if self.hw.is_some() {
-            let stale = self
-                .problems_cache
-                .as_ref()
-                .map(|(at, _)| at.elapsed() >= Duration::from_secs(2))
-                .unwrap_or(true);
-            if stale || self.diag_dirty {
-                // Clone only on the 2 s recompute, never per frame.
-                let problems = match self.hw.clone() {
-                    Some(hw_now) => diagnose(
-                        &hw_now,
-                        &self.cfg,
-                        self.last_report.as_ref(),
-                        Some(&self.sensors),
-                        &self.log,
-                    ),
-                    None => Vec::new(),
-                };
-                self.problems_cache = Some((Instant::now(), problems));
-            }
-            let problems = self
-                .problems_cache
-                .as_ref()
-                .map(|(_, problems)| problems.clone())
-                .unwrap_or_default();
-            theme::card(ui, &p, |ui| {
-                theme::card_title(
-                    ui,
-                    &p,
-                    icons::SHIELD_WARNING,
-                    "Problems found",
-                    "Self-diagnosis over scan, config, sensors and the last apply.",
-                );
-                ui.add_space(G2);
-                if problems.is_empty() {
-                    ui.label(theme::rt(
-                        "None. Every checked subsystem reported healthy.",
-                        F::Reg,
-                        13.5,
-                        p.success,
-                    ));
-                }
-                for problem in &problems {
-                    let color = match problem.severity {
-                        Severity::Error => p.danger,
-                        Severity::Warn => p.warning,
-                        Severity::Info => p.dim,
+        // Tiles, problems and buttons scroll as one top region; the
+        // report preview keeps a fixed place below. At the 940x620
+        // minimum nothing is clipped or pushed off the page.
+        let top_h = if self.diag_report_open {
+            (ui.available_height() - 168.0).max(180.0)
+        } else {
+            ui.available_height().max(180.0)
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics-top")
+            .max_height(top_h)
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - theme::SCROLL_GUTTER).max(0.0));
+                // One compact summary strip instead of four big tiles:
+                // machine, mode, verify and log counts in a single row.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
+                    let machine = self
+                        .hw
+                        .as_ref()
+                        .map(|h| short_machine_name(&h.manufacturer, &h.model))
+                        .unwrap_or_else(|| "Scanning".into());
+                    theme::chip_tone(ui, &p, Some(icons::DESKTOP_TOWER), &machine, p.text);
+                    theme::chip_tone(
+                        ui,
+                        &p,
+                        Some(icons::POWER),
+                        &format!("Mode: {}", self.current.label()),
+                        p.text,
+                    );
+                    let verified = match &self.last_report {
+                        Some(r) if r.verify_checked > 0 => {
+                            format!("Verified {}/{}", r.verify_ok, r.verify_checked)
+                        }
+                        _ => "Not verified yet".into(),
                     };
-                    ui.horizontal_wrapped(|ui| {
-                        theme::chip_tone(ui, &p, None, problem.severity.label(), color);
-                        ui.label(theme::rt(
-                            format!("{}: {}", problem.area, problem.finding),
-                            F::Med,
-                            13.5,
-                            p.text,
-                        ));
-                    });
-                    ui.label(theme::rt(
-                        format!("Evidence: {}", problem.evidence),
-                        F::Reg,
-                        12.5,
+                    theme::chip_tone(ui, &p, Some(icons::SHIELD_CHECK), &verified, p.success);
+                    theme::chip_tone(
+                        ui,
+                        &p,
+                        Some(icons::SCROLL),
+                        &format!(
+                            "Log {} lines \u{b7} {} warn \u{b7} {} err",
+                            self.log.len(),
+                            self.log
+                                .iter()
+                                .filter(|l| l.level == LogLevel::Warn)
+                                .count(),
+                            self.log
+                                .iter()
+                                .filter(|l| l.level == LogLevel::Error)
+                                .count()
+                        ),
                         p.dim,
-                    ));
-                    ui.label(theme::rt(
-                        format!("Next step: {}", problem.fix),
-                        F::Reg,
-                        12.5,
-                        p.dim,
-                    ));
-                    ui.add_space(G2);
-                }
-            });
-            ui.add_space(G3);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
-            if theme::button_icon(
-                ui,
-                &p,
-                BtnKind::Primary,
-                Some(icons::COPY),
-                "Copy diagnostic report",
-                0.0,
-                H_CTRL,
-                true,
-            )
-            .clicked()
-            {
-                ui.ctx().copy_text(self.diag_cache.clone());
-                self.toast("Diagnostic report copied.".into(), true);
-            }
-            if theme::button_icon(
-                ui,
-                &p,
-                BtnKind::Secondary,
-                Some(icons::EXPORT),
-                "Export report",
-                0.0,
-                H_CTRL,
-                true,
-            )
-            .clicked()
-            {
-                let path = platform::data_dir().join(diagnostic_file_name());
-                match platform::write_atomic(&path, &self.diag_cache) {
-                    Ok(()) => {
-                        self.push_log(
-                            format!("Diagnostic report exported: {}", path.display()),
-                            LogLevel::Ok,
-                        );
-                        self.toast(format!("Exported to {}", path.display()), true);
+                    );
+                });
+                ui.add_space(G2);
+                // Self-diagnosis: proven problems first, with evidence and the
+                // next step. Clean machine = one honest line.
+                if self.hw.is_some() {
+                    let stale = self
+                        .problems_cache
+                        .as_ref()
+                        .map(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if stale || self.diag_dirty {
+                        // Clone only on the 2 s recompute, never per frame.
+                        let problems = match self.hw.clone() {
+                            Some(hw_now) => diagnose(
+                                &hw_now,
+                                &self.cfg,
+                                self.last_report.as_ref(),
+                                Some(&self.sensors),
+                                &self.log,
+                            ),
+                            None => Vec::new(),
+                        };
+                        self.problems_cache = Some((Instant::now(), problems));
                     }
-                    Err(e) => self.toast(format!("Export failed: {e}"), false),
+                    let problems = self
+                        .problems_cache
+                        .as_ref()
+                        .map(|(_, problems)| problems.clone())
+                        .unwrap_or_default();
+                    let (n_errors, n_warnings, n_info) = problem_counts(&problems);
+                    let healthy = self.hw.as_ref().map(healthy_checks).unwrap_or_default();
+                    let healthy_open = self.diag_healthy_open;
+                    let mut toggle_healthy = false;
+                    // Bounded: a long problem list scrolls inside its card
+                    // instead of pushing the report off the page at 940x620.
+                    // Reserve card chrome, the buttons row and a usable
+                    // report preview, so nothing is pushed off the page at
+                    // the 940x620 minimum size.
+                    theme::card(ui, &p, |ui| {
+                        theme::card_title(
+                            ui,
+                            &p,
+                            icons::SHIELD_WARNING,
+                            "Problems found",
+                            "Self-diagnosis over scan, config, sensors and the last apply.",
+                        );
+                        ui.add_space(G2);
+                        // Counts header: the whole diagnosis in one row.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                            for (text, color) in [
+                                (format!("{n_errors} errors"), p.danger),
+                                (format!("{n_warnings} warnings"), p.warning),
+                                (format!("{n_info} info"), p.dim),
+                                (format!("{} checks healthy", healthy.len()), p.success),
+                            ] {
+                                theme::chip_tone(ui, &p, None, &text, color);
+                            }
+                        });
+                        ui.add_space(G3);
+                        if problems.is_empty() {
+                            ui.label(theme::rt(
+                                "None. Every checked subsystem reported healthy.",
+                                F::Reg,
+                                13.5,
+                                p.success,
+                            ));
+                        }
+                        // Parallel list rows: fixed severity column, then one
+                        // text column where finding, evidence and next step all
+                        // start on the same line, divider between problems.
+                        let last = problems.len().saturating_sub(1);
+                        for (i, problem) in problems.iter().enumerate() {
+                            let color = match problem.severity {
+                                Severity::Error => p.danger,
+                                Severity::Warn => p.warning,
+                                Severity::Info => p.dim,
+                            };
+                            let row_w = ui.available_width();
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
+                                theme::chip_tone_fixed(
+                                    ui,
+                                    &p,
+                                    problem.severity.label(),
+                                    color,
+                                    theme::W_SEVERITY_CHIP,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.set_width(theme::problem_text_width(row_w));
+                                    ui.spacing_mut().item_spacing = egui::vec2(0.0, G1);
+                                    ui.label(theme::rt(
+                                        format!("{}: {}", problem.area, problem.finding),
+                                        F::Med,
+                                        13.0,
+                                        p.text,
+                                    ));
+                                    ui.label(theme::rt(
+                                        format!("Evidence: {}", problem.evidence),
+                                        F::Reg,
+                                        12.0,
+                                        p.dim,
+                                    ));
+                                    ui.label(theme::rt(
+                                        format!("Next step: {}", problem.fix),
+                                        F::Reg,
+                                        12.0,
+                                        p.dim,
+                                    ));
+                                });
+                            });
+                            if i != last {
+                                ui.add_space(G2);
+                                ui.separator();
+                                ui.add_space(G2);
+                            }
+                        }
+                        if !healthy.is_empty() {
+                            ui.add_space(G3);
+                            ui.separator();
+                            ui.add_space(G2);
+                            let label = format!(
+                                "{} checks with no problem ({})",
+                                if healthy_open { "Hide" } else { "Show" },
+                                healthy.len()
+                            );
+                            if theme::button(
+                                ui,
+                                &p,
+                                BtnKind::Secondary,
+                                &label,
+                                280.0,
+                                H_CTRL_SM,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                toggle_healthy = true;
+                            }
+                            if healthy_open {
+                                ui.add_space(G2);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
+                                    for check in &healthy {
+                                        theme::chip_tone(
+                                            ui,
+                                            &p,
+                                            Some(icons::CHECK),
+                                            check,
+                                            p.success,
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    if toggle_healthy {
+                        self.diag_healthy_open = !self.diag_healthy_open;
+                    }
+                    ui.add_space(G3);
                 }
-            }
-            if theme::button_icon(
-                ui,
-                &p,
-                BtnKind::Secondary,
-                Some(icons::FOLDER_OPEN),
-                "Open folder",
-                0.0,
-                H_CTRL,
-                true,
-            )
-            .clicked()
-            {
-                if let Err(e) = platform::open_path(&platform::data_dir()) {
-                    self.toast(e, false);
-                }
-            }
-        });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Primary,
+                        Some(icons::COPY),
+                        "Copy diagnostic report",
+                        0.0,
+                        H_CTRL,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(self.diag_cache.clone());
+                        self.toast("Diagnostic report copied.".into(), true);
+                    }
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::EXPORT),
+                        "Export report",
+                        0.0,
+                        H_CTRL,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let path = platform::data_dir().join(diagnostic_file_name());
+                        match platform::write_atomic(&path, &self.diag_cache) {
+                            Ok(()) => {
+                                self.push_log(
+                                    format!("Diagnostic report exported: {}", path.display()),
+                                    LogLevel::Ok,
+                                );
+                                self.toast(format!("Exported to {}", path.display()), true);
+                            }
+                            Err(e) => self.toast(format!("Export failed: {e}"), false),
+                        }
+                    }
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::FOLDER_OPEN),
+                        "Open folder",
+                        0.0,
+                        H_CTRL,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        if let Err(e) = platform::open_path(&platform::data_dir()) {
+                            self.toast(e, false);
+                        }
+                    }
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::SCROLL),
+                        if self.diag_report_open {
+                            "Hide report preview"
+                        } else {
+                            "Show report preview"
+                        },
+                        0.0,
+                        H_CTRL,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.diag_report_open = !self.diag_report_open;
+                    }
+                });
+            });
+        if !self.diag_report_open {
+            return;
+        }
         ui.add_space(G3);
-        let avail_h = (ui.available_height() - G2).max(160.0);
+        let avail_h = (ui.available_height() - G2).max(110.0);
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, avail_h), egui::Sense::hover());
         theme::inset_surface(ui.painter(), rect, R_CARD, &p, p.inset, p.inset_border);
@@ -5777,13 +7636,65 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         child.set_clip_rect(ui.clip_rect().intersect(inner));
+        // Grouped report preview: section headers stand out, body
+        // wraps inside the card, only visible lines are laid out.
+        let report_lines: Vec<&str> = self.diag_cache.lines().collect();
+        let char_w = theme::text_width(&child, "MMMMMMMMMM", theme::font_id(F::Mono, 12.5)) / 10.0;
+        let text_w = inner.width().max(80.0);
+        let mut offsets = Vec::with_capacity(report_lines.len() + 1);
+        offsets.push(0.0f32);
+        for line in &report_lines {
+            let h = if line.starts_with('#') {
+                30.0
+            } else if line.is_empty() {
+                10.0
+            } else {
+                let wrapped = (line.chars().count() as f32 * char_w / text_w)
+                    .ceil()
+                    .max(1.0);
+                wrapped * LOG_LINE_H + 3.0
+            };
+            offsets.push(offsets.last().unwrap() + h);
+        }
         egui::ScrollArea::vertical()
             .id_salt("diagnostic-scroll")
-            .show(&mut child, |ui| {
-                ui.add(
-                    egui::Label::new(theme::rt(&self.diag_cache, F::Mono, 12.5, p.dim))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+            .show_viewport(&mut child, |ui, viewport| {
+                ui.set_width(inner.width());
+                ui.set_height(*offsets.last().unwrap_or(&0.0));
+                let origin = ui.min_rect().min;
+                let first = offsets
+                    .partition_point(|&y| y < viewport.min.y)
+                    .saturating_sub(1);
+                let last = offsets
+                    .partition_point(|&y| y < viewport.max.y)
+                    .min(report_lines.len());
+                for idx in first..last {
+                    let line = report_lines[idx];
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, origin.y + offsets[idx]),
+                        egui::vec2(inner.width(), offsets[idx + 1] - offsets[idx]),
+                    );
+                    let mut row = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    if let Some(head) = line.strip_prefix("## ") {
+                        row.label(theme::rt(head, F::Sb, 15.0, p.text));
+                    } else if let Some(head) = line.strip_prefix("### ") {
+                        row.label(theme::rt(head, F::Sb, 13.5, p.accent_text));
+                    } else if let Some(head) = line.strip_prefix("# ") {
+                        row.label(theme::rt(head, F::Sb, 16.0, p.text));
+                    } else {
+                        row.add(
+                            egui::Label::new(theme::rt(line, F::Mono, 12.5, p.dim))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                }
             });
     }
 }
@@ -5987,14 +7898,7 @@ impl App {
             theme::card(ui, &p, |ui| {
                 theme::card_title(ui, &p, glyph, title, sub);
                 ui.add_space(G3);
-                for line in lines {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::icon_rt(icons::CHECK, false, 16.0, p.success));
-                        ui.add_space(G1);
-                        ui.label(theme::rt(*line, F::Reg, 14.0, p.dim));
-                    });
-                    ui.add_space(G2);
-                }
+                check_list(ui, &p, lines, 14.0);
             });
         };
         let max_lines = [
@@ -6011,7 +7915,7 @@ impl App {
         ];
         if width >= 980.0 {
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3 - G2 * 2.0) / 2.0;
+                let col_w = (width - G3) / 2.0;
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     mode_card(
@@ -6067,7 +7971,7 @@ impl App {
                 "Backup before anything changes. Rollback restores it.",
                 "Every value read back and verified after applying.",
                 "Fan boost stays OFF. No services or drivers disabled.",
-                "Discrete GPU is never polled awake on a portable.",
+                "GPU load is passive Windows counters only; a sleeping discrete GPU is never woken to read it.",
                 (if platform::using_fallback_home() {
                     "Settings are plain text in %LOCALAPPDATA%. No accounts."
                 } else {
@@ -6077,30 +7981,66 @@ impl App {
             if width >= 980.0 {
                 ui.horizontal_top(|ui| {
                     let col_w = (ui.available_width() - G3 - G2 * 2.0) / 2.0;
-                    for chunk in rules.chunks(3) {
+                    for (i, chunk) in rules.chunks(3).enumerate() {
+                        if i > 0 {
+                            ui.add_space(G3);
+                        }
                         ui.vertical(|ui| {
                             ui.set_width(col_w);
-                            for line in chunk {
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::icon_rt(icons::CHECK, false, 16.0, p.success));
-                                    ui.add_space(G1);
-                                    ui.label(theme::rt(*line, F::Reg, 14.0, p.dim));
-                                });
-                                ui.add_space(G2);
-                            }
+                            check_list(ui, &p, chunk, 14.0);
                         });
-                        ui.add_space(G3);
                     }
                 });
             } else {
-                for line in rules {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::icon_rt(icons::CHECK, false, 16.0, p.success));
-                        ui.add_space(G1);
-                        ui.label(theme::rt(line, F::Reg, 14.0, p.dim));
-                    });
-                    ui.add_space(G2);
-                }
+                check_list(ui, &p, &rules, 14.0);
+            }
+        });
+        ui.add_space(G4);
+
+        // Help card: the few states a user can hit, symptom first,
+        // one next step each, in the same aligned list as the rules.
+        theme::card(ui, &p, |ui| {
+            theme::card_title(
+                ui,
+                &p,
+                icons::QUESTION,
+                "If something looks wrong",
+                "One symptom, one next step.",
+            );
+            ui.add_space(G3);
+            if width >= 980.0 {
+                ui.horizontal_top(|ui| {
+                    let col_w = (ui.available_width() - G3 - G2 * 2.0) / 2.0;
+                    for (i, chunk) in HELP_LINES.chunks(3).enumerate() {
+                        if i > 0 {
+                            ui.add_space(G3);
+                        }
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            check_list(ui, &p, chunk, 14.0);
+                        });
+                    }
+                });
+            } else {
+                check_list(ui, &p, &HELP_LINES, 14.0);
+            }
+            ui.add_space(G3);
+            // The guide never repeats on its own, but hiding it or
+            // finishing the first apply must not make it unreachable:
+            // one quiet way back, for this session only.
+            if theme::button(
+                ui,
+                &p,
+                BtnKind::Secondary,
+                "Show the three-step guide again",
+                0.0,
+                H_CTRL,
+                true,
+            )
+            .clicked()
+            {
+                self.guide_reshown = true;
+                self.go_to_tab(Tab::Dashboard);
             }
         });
         ui.add_space(G4);
@@ -6158,4 +8098,257 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn digits_follow_sidebar_order() {
+        let titles: Vec<&str> = (1..=6).map(|d| tab_for_digit(d).unwrap().title()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Dashboard",
+                "Scan",
+                "Settings",
+                "Live log",
+                "Diagnostics",
+                "About"
+            ]
+        );
+        assert_eq!(tab_for_digit(0), None);
+        assert_eq!(tab_for_digit(7), None);
+    }
+
+    #[test]
+    fn shortcut_labels_match_digits() {
+        for (i, tab) in NAV_TABS.into_iter().enumerate() {
+            assert_eq!(tab.shortcut(), format!("Ctrl+{}", i + 1));
+            assert_eq!(tab_for_digit(i as u8 + 1), Some(tab));
+        }
+    }
+
+    #[test]
+    fn cycling_wraps_both_ways() {
+        assert_eq!(cycled_tab(Tab::Dashboard, true), Tab::Scan);
+        assert_eq!(cycled_tab(Tab::About, true), Tab::Dashboard);
+        assert_eq!(cycled_tab(Tab::Dashboard, false), Tab::About);
+        assert_eq!(cycled_tab(Tab::Settings, false), Tab::Scan);
+        let mut tab = Tab::Dashboard;
+        for _ in 0..NAV_TABS.len() {
+            tab = cycled_tab(tab, true);
+        }
+        assert_eq!(tab, Tab::Dashboard);
+    }
+
+    #[test]
+    fn ctrl_s_decision_is_exact() {
+        assert_eq!(save_key_action(true, false, false), SaveKeyAction::Save);
+        assert_eq!(
+            save_key_action(false, false, false),
+            SaveKeyAction::AlreadySaved
+        );
+        // A running job wins over dirty: Apply already saved first.
+        assert_eq!(
+            save_key_action(true, true, false),
+            SaveKeyAction::WaitForJob
+        );
+        assert_eq!(
+            save_key_action(false, true, false),
+            SaveKeyAction::WaitForJob
+        );
+        // A modal wins over everything.
+        assert_eq!(save_key_action(true, false, true), SaveKeyAction::Ignore);
+        assert_eq!(save_key_action(true, true, true), SaveKeyAction::Ignore);
+    }
+
+    #[test]
+    fn close_decision_never_loses_unsaved_settings() {
+        // Clean close passes, dirty close asks, busy asks its own
+        // question first, a confirmed close always passes.
+        assert_eq!(close_action(false, false, false), CloseAction::Allow);
+        assert_eq!(close_action(false, true, false), CloseAction::AskUnsaved);
+        assert_eq!(close_action(true, false, false), CloseAction::AskBusy);
+        assert_eq!(close_action(true, true, false), CloseAction::AskBusy);
+        assert_eq!(close_action(false, true, true), CloseAction::Allow);
+        assert_eq!(close_action(true, true, true), CloseAction::Allow);
+        // Save / Don't save / Cancel fill the dialog exactly.
+        assert_eq!(
+            CLOSE_UNSAVED_BUTTONS.iter().sum::<f32>() + G2 * 2.0,
+            440.0 - G5 * 2.0
+        );
+        assert!(CLOSE_UNSAVED_BUTTONS.iter().all(|w| *w >= 120.0));
+    }
+
+    #[test]
+    fn f1_help_list_is_complete_and_exact() {
+        assert!(help_key_opens(false, false, false, false));
+        // Plain F1 only, never behind a modal.
+        assert!(!help_key_opens(true, false, false, false));
+        assert!(!help_key_opens(false, true, false, false));
+        assert!(!help_key_opens(false, false, true, false));
+        assert!(!help_key_opens(false, false, false, true));
+        let rows = shortcut_help_rows();
+        // Every page key is listed with its real page, in sidebar order.
+        for (i, tab) in NAV_TABS.into_iter().enumerate() {
+            assert_eq!(
+                rows[i + 1],
+                (tab.shortcut().to_string(), format!("Go to {}", tab.title()))
+            );
+        }
+        let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        for key in [
+            "F1",
+            "Ctrl+Tab",
+            "Ctrl+Shift+Tab",
+            "Ctrl+S",
+            "Ctrl+F",
+            "F5 / Ctrl+R",
+            "Esc",
+        ] {
+            assert!(keys.contains(&key), "help list misses {key}");
+        }
+        // No key is listed twice, no row is blank.
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len());
+        assert!(rows.iter().all(|(k, a)| !k.is_empty() && !a.is_empty()));
+    }
+
+    #[test]
+    fn help_lines_cover_the_real_states_and_stay_scannable() {
+        // Every state a user can hit has its next step named, with
+        // the real control or page it lives on.
+        let joined = HELP_LINES.join("\n");
+        for needle in [
+            "Relaunch as administrator",
+            "Check drift",
+            "Roll back",
+            "unknown is never guessed",
+            "old exe is restored",
+            "@AskKawaBot",
+            "removing anything personal",
+        ] {
+            assert!(joined.contains(needle), "help misses {needle}");
+        }
+        // Symptom first on every line, short enough to scan, no
+        // line repeated and none blank.
+        for line in HELP_LINES {
+            assert!(line.contains(": "), "no symptom first: {line}");
+            assert!(line.chars().count() <= 140, "too long to scan: {line}");
+        }
+        let mut sorted = HELP_LINES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), HELP_LINES.len());
+    }
+
+    #[test]
+    fn ctrl_f_and_esc_decisions_are_exact() {
+        // Plain Ctrl+F finds; Shift or Alt with it, or a modal, does not.
+        assert!(find_key_opens(false, false, false));
+        assert!(!find_key_opens(true, false, false));
+        assert!(!find_key_opens(false, true, false));
+        assert!(!find_key_opens(false, false, true));
+        // Esc clears only a non-empty log filter on the Live log page.
+        assert!(esc_clears_log_filter(Tab::Log, false, false));
+        assert!(!esc_clears_log_filter(Tab::Log, true, false));
+        assert!(!esc_clears_log_filter(Tab::Log, false, true));
+        for tab in NAV_TABS {
+            if tab != Tab::Log {
+                assert!(!esc_clears_log_filter(tab, false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_key_decision_is_exact() {
+        // Idle refreshes; a running scan or job answers instead of
+        // starting a second scan, and a modal wins over everything.
+        assert_eq!(
+            refresh_key_action(false, false, false),
+            RefreshKeyAction::Rescan
+        );
+        assert_eq!(
+            refresh_key_action(false, true, false),
+            RefreshKeyAction::AlreadyScanning
+        );
+        assert_eq!(
+            refresh_key_action(true, false, false),
+            RefreshKeyAction::WaitForJob
+        );
+        assert_eq!(
+            refresh_key_action(true, true, false),
+            RefreshKeyAction::WaitForJob
+        );
+        assert_eq!(
+            refresh_key_action(false, false, true),
+            RefreshKeyAction::Ignore
+        );
+        assert_eq!(
+            refresh_key_action(true, true, true),
+            RefreshKeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn first_apply_guide_shows_until_done_and_fills_its_row() {
+        // Shows while nothing was applied and it was never hidden,
+        // so quitting before the first apply resumes it next launch.
+        assert!(guide_visible(false, None, false));
+        // Hiding it, or any applied mode, ends it on its own: existing
+        // installs that already applied a mode never see it unasked.
+        assert!(!guide_visible(true, None, false));
+        assert!(!guide_visible(false, Some("Maximum"), false));
+        assert!(!guide_visible(true, Some("Efficient"), false));
+        // Asking for it again from About always brings it back for
+        // the session, hidden or long finished alike.
+        assert!(guide_visible(true, None, true));
+        assert!(guide_visible(true, Some("Maximum"), true));
+        // Scan is step one, Dashboard carries steps two and three,
+        // other pages carry no guide.
+        assert_eq!(guide_current_step(Tab::Scan), Some(0));
+        assert_eq!(guide_current_step(Tab::Dashboard), Some(1));
+        for tab in [Tab::Settings, Tab::Log, Tab::Diagnostics, Tab::About] {
+            assert_eq!(guide_current_step(tab), None);
+        }
+        assert_eq!(GUIDE_STEPS.len(), 3);
+        assert!(GUIDE_STEPS.iter().all(|s| !s.is_empty()));
+        // Three equal cells and their two gaps fill the row exactly,
+        // from the narrowest content width to a wide window.
+        for row_w in [640.0_f32, 900.0, 1200.0] {
+            assert_eq!(guide_step_width(row_w) * 3.0 + G2 * 2.0, row_w);
+        }
+        assert_eq!(guide_step_width(0.0), 0.0);
+    }
+
+    #[test]
+    fn text_list_matches_agrees_with_text_to_list() {
+        // The allocation-free unsaved check must answer exactly what
+        // building the list answered, whitespace and blank lines
+        // included, in both directions.
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[]),
+            ("  \n\n", &[]),
+            ("a.exe", &["a.exe"]),
+            (" a.exe \n b.exe ", &["a.exe", "b.exe"]),
+            ("a.exe\n\nb.exe\n", &["a.exe", "b.exe"]),
+            ("a.exe\r\nb.exe", &["a.exe", "b.exe"]),
+            ("a.exe", &["a.exe", "b.exe"]),
+            ("a.exe\nb.exe", &["a.exe"]),
+            ("b.exe\na.exe", &["a.exe", "b.exe"]),
+            ("A.exe", &["a.exe"]),
+        ];
+        for (text, saved) in cases {
+            let saved: Vec<String> = saved.iter().map(|s| s.to_string()).collect();
+            assert_eq!(
+                text_list_matches(text, &saved),
+                text_to_list(text) == saved,
+                "text={text:?} saved={saved:?}"
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "aethermode"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "One-switch Maximum / Efficient power modes for any laptop, desktop or handheld. Pure Rust."
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
@@ -25,6 +25,7 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
@@ -33,6 +34,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",

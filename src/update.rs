@@ -67,19 +67,32 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     version_cmp(candidate, current) == Some(Ordering::Greater)
 }
 
-/// Pick the installable asset: exact AetherMode.exe first, then any .exe.
+/// Pick the installable asset: the exact AetherMode.exe only. Any
+/// other exe in a release is not this app and is never installed.
 /// A .7z-only release cannot self-install standalone (no archiver is
 /// bundled or called), so it is reported honestly instead of faked.
 pub fn pick_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
     assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("AetherMode.exe"))
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        })
         .cloned()
+}
+
+/// Hosts an update URL may ever name: GitHub's API, release download
+/// and asset CDN hosts. Anything else is rejected before any request,
+/// so crafted release data cannot point the installer elsewhere.
+pub fn update_url_allowed(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    matches!(
+        host,
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
 }
 
 pub fn parse_release_json(text: &str) -> Result<Release, String> {
@@ -112,7 +125,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             ) else {
                 continue;
             };
-            if !url.starts_with("https://") {
+            if !update_url_allowed(url) {
                 continue;
             }
             let sha256 = a
@@ -211,7 +224,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn verify_download(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), String> {
-    if asset.size > 0 && bytes.len() as u64 != asset.size {
+    // No digest, no install: size and MZ magic alone never prove the
+    // download is the release asset.
+    let Some(want) = &asset.sha256 else {
+        return Err(
+            "release asset has no SHA-256 digest, so the download cannot be verified; not installed"
+                .into(),
+        );
+    };
+    if asset.size == 0 || bytes.len() as u64 != asset.size {
         return Err(format!(
             "download size mismatch: got {} bytes, release says {}",
             bytes.len(),
@@ -221,11 +242,8 @@ pub fn verify_download(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), String>
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("download is not a Windows exe".into());
     }
-    if let Some(want) = &asset.sha256 {
-        let got = sha256_hex(bytes);
-        if got != *want {
-            return Err("download SHA-256 does not match the release digest".into());
-        }
+    if sha256_hex(bytes) != *want {
+        return Err("download SHA-256 does not match the release digest".into());
     }
     Ok(())
 }
@@ -249,7 +267,13 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
             .map(|_| ())
             .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
     }) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Marker proves the .old file is ours, so the next launch
+            // may delete it. Best-effort: a missing marker only leaves
+            // the old exe behind, never a broken install.
+            let _ = std::fs::write(old_marker_path(exe), b"aethermode update");
+            Ok(())
+        }
         Err(e) => {
             let _ = std::fs::remove_file(exe);
             let _ = std::fs::rename(&old, exe);
@@ -258,9 +282,22 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
     }
 }
 
+fn old_marker_path(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_os_string();
+    s.push(".old.marker");
+    PathBuf::from(s)
+}
+
+/// Delete the previous exe left by an update, only when the update
+/// itself left its marker: a user file that happens to share the
+/// .old name is never deleted.
 pub fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(old_exe_path(&exe));
+        let marker = old_marker_path(&exe);
+        if marker.exists() {
+            let _ = std::fs::remove_file(old_exe_path(&exe));
+            let _ = std::fs::remove_file(marker);
+        }
     }
 }
 
@@ -281,8 +318,37 @@ pub fn download_and_install(release: &Release) -> Result<PathBuf, String> {
         .ok_or("own exe has no folder")?
         .join("AetherMode-update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("update folder: {e}"))?;
-    let staged = dir.join("AetherMode-new.exe");
-    std::fs::write(&staged, &bytes).map_err(|e| format!("write update: {e}"))?;
+    // Unique staging name, created exclusively: a pre-planted file or
+    // junction at a predictable path is never written through.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let staged = dir.join(format!(
+        "AetherMode-new-{}-{}.exe",
+        std::process::id(),
+        STAGE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let write_staged = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|e| format!("write update: {e}"))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("write update: {e}"))
+    })();
+    if let Err(e) = write_staged {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    // Re-verify the staged file from disk, not just the bytes in
+    // memory, so what gets installed is what was checked.
+    let staged_bytes = std::fs::read(&staged).map_err(|e| format!("read staged update: {e}"))?;
+    if let Err(e) = verify_download(&staged_bytes, &release.asset) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
     replace_exe(&exe, &staged)?;
     let _ = std::fs::remove_dir(&dir);
     Ok(exe)
@@ -291,6 +357,9 @@ pub fn download_and_install(release: &Release) -> Result<PathBuf, String> {
 #[cfg(windows)]
 fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
+    if !update_url_allowed(url) {
+        return Err("update URL host is not allowed".into());
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or("only https update URLs are allowed")?;
@@ -421,12 +490,13 @@ mod tests {
         let assets = vec![mk("AetherMode.7z"), mk("other.exe"), mk("AetherMode.exe")];
         assert_eq!(pick_asset(&assets).unwrap().name, "AetherMode.exe");
         assert!(pick_asset(&[mk("AetherMode.7z")]).is_none());
+        assert!(pick_asset(&[mk("other.exe")]).is_none());
     }
 
     #[test]
     fn release_json_parses_digest() {
         let text = r#"{"tag_name":"v0.2.0","body":"notes","assets":[
-          {"name":"AetherMode.exe","browser_download_url":"https://example.invalid/AetherMode.exe","size":3,"digest":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#;
+          {"name":"AetherMode.exe","browser_download_url":"https://github.com/iK4w4/AetherMode/releases/download/v0.2.0/AetherMode.exe","size":3,"digest":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#;
         let r = parse_release_json(text).unwrap();
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.asset.sha256.as_deref(), Some(&"a".repeat(64)[..]));
@@ -442,6 +512,30 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn download_needs_digest_and_github_host() {
+        let bytes = b"MZ-new";
+        let no_digest = ReleaseAsset {
+            name: "AetherMode.exe".into(),
+            url: "https://github.com/x".into(),
+            size: bytes.len() as u64,
+            sha256: None,
+        };
+        assert!(verify_download(bytes, &no_digest).is_err());
+        let with_digest = ReleaseAsset {
+            sha256: Some(sha256_hex(bytes)),
+            ..no_digest.clone()
+        };
+        assert!(verify_download(bytes, &with_digest).is_ok());
+        assert!(update_url_allowed("https://github.com/iK4w4/AetherMode/x"));
+        assert!(update_url_allowed(
+            "https://release-assets.githubusercontent.com/x"
+        ));
+        assert!(!update_url_allowed("https://example.invalid/x"));
+        assert!(!update_url_allowed("https://github.com@example.invalid/x"));
+        assert!(!update_url_allowed("http://github.com/x"));
     }
 
     #[test]

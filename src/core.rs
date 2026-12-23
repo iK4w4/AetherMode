@@ -530,6 +530,9 @@ pub struct PowerSetting {
     pub dc: u32,
     /// Class-1 (P-core) copy: absent on non-hybrid CPUs, skip without failing.
     pub class1: bool,
+    /// Class-2 copy: Windows 11 exposes a third efficiency class;
+    /// absent on Windows 10, skip without failing.
+    pub class2: bool,
     /// True when the setting only makes sense on a machine with a battery or
     /// a lid. Skipped with an explanation on desktops.
     pub portable_only: bool,
@@ -545,6 +548,14 @@ const SUB_ENERGYSAVER: &str = "de830923-a562-41af-a086-e3a2c6bad2da";
 const SUB_USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
 const SUB_PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
 const SUB_WIFI: &str = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1";
+const SUB_BATTERY: &str = "e73a048d-bf27-4f12-9731-8b2076e8891f";
+const SUB_MULTIMEDIA: &str = "9596fb26-9850-41fd-ac3e-f7c3c00afd4b";
+const SUB_DESKTOP: &str = "0d7dbae2-4294-402a-ba8e-26777e8488cd";
+const SUB_NONE: &str = "fea3413e-7e05-4911-9a71-700331f1c294";
+const SUB_INTSTEER: &str = "48672f38-7a9a-4bb2-8bf8-3d85be19de4e";
+const SUB_IGPU: &str = "44f3beca-a7c0-460e-9df2-bb8b99e0cba6";
+const SUB_PRESENCE: &str = "8619b916-e004-4dd8-9b66-dae86f806698";
+const SUB_IDLE_RESILIENCY: &str = "2e601130-5351-4d9d-8e04-252966bad054";
 
 /// The full setting table for a mode. Values are the standard set, generalized
 /// only where config or hardware demands it (brightness from config, lid and
@@ -564,52 +575,1259 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
     let park_e = if max { (100, 50) } else { (25, 25) };
     let park_p = if max { (100, 50) } else { (25, 0) };
     let hetero = if max { (0, 0) } else { (4, 4) };
+    // Soft park latency, in microseconds: the anticipated
+    // execution latency at which a soft-parked core may be
+    // used by the scheduler. Above zero, some parked cores
+    // can be selected as soft-parked; zero disables soft
+    // parking. The plain Windows default is 0 in every
+    // built-in plan, while provisioned systems store 10 or
+    // 1000. Maximum keeps 0 on both sources, so a parked
+    // core is never handed work until it is properly
+    // unparked and a leftover large value can never put
+    // latency-sensitive work on a parked core. Efficient
+    // uses the provisioned 1000 on both sources, so work
+    // that can tolerate a millisecond may use a soft-parked
+    // core instead of paying to unpark another core where
+    // each wake costs charge. Never above the provisioned
+    // 1000. Hidden setting; drift treats an absent row as
+    // skipped with a reason, never permanent drift. Applies
+    // on desktops too.
+    let soft_park_latency = if max { (0, 0) } else { (1000, 1000) };
     let sched = if max { (2, 2) } else { (4, 4) };
+    // Short-running threads are the latency-sensitive bursts (input, UI,
+    // brief wake-ups), separate from the long-running policy above:
+    // 2 Prefer performant, 4 Prefer efficient. Maximum prefers fast
+    // cores on both sources. Efficient still prefers fast cores plugged
+    // in, so the machine stays snappy while long work runs on efficient
+    // cores, and prefers efficient cores on battery, so a brief burst
+    // does not wake a parked performance core for milliseconds of work.
+    // Exclusive policies (1/3) are never used: every core stays
+    // available when real load arrives. Inert on single-class CPUs;
+    // drift treats an absent row as skipped with a reason.
+    let short_sched = if max { (2, 2) } else { (2, 4) };
     let cool = if max { (1, 1) } else { (0, 0) };
     let boost_pol = if max { (100, 50) } else { (25, 0) };
+    // Maximum timers are the user's choice per power source, as
+    // Windows itself stores them. Plugged in they are never by
+    // default (0): screen and sleep are independent timers, as in
+    // Windows Settings, so a desktop or docked laptop can blank the
+    // panel or sleep after a long idle without giving up Maximum
+    // while it works. On battery the choice lives inside the old
+    // guardrail: sleep 5-30 minutes and screen 1-10, defaults the
+    // old fixed 30 and 10, so Maximum on battery can end idle time
+    // sooner but can never sleep later, blank later or never sleep,
+    // whatever the plugged-in choice is, and a bagged machine
+    // cannot drain or heat.
+    // Efficient timers are chosen per power source, as Windows itself
+    // stores them (separate plugged-in and battery screen and sleep
+    // values): defaults keep the old derived pair exactly (sleep 30
+    // plugged in / 15 on battery, screen 10 / 5), and a config from
+    // before these fields derives the plugged-in values exactly as
+    // the old table computed them, so nothing changes until a slider
+    // moves. Never is not offered in Efficient on either source: the
+    // mode's promise is that idle time ends in screen-off and sleep.
     let standby = if max {
-        (0, 1800)
+        (
+            cfg.maximum_standby_minutes * 60,
+            cfg.maximum_standby_battery_minutes * 60,
+        )
     } else {
         (
-            (cfg.efficient_standby_minutes * 60).max(1800),
+            cfg.efficient_standby_plugged_minutes * 60,
             cfg.efficient_standby_minutes * 60,
         )
     };
     let monitor = if max {
-        (0, 600)
+        (
+            cfg.maximum_monitor_minutes * 60,
+            cfg.maximum_monitor_battery_minutes * 60,
+        )
     } else {
         (
-            (cfg.efficient_monitor_minutes * 60).max(600),
+            cfg.efficient_monitor_plugged_minutes * 60,
             cfg.efficient_monitor_minutes * 60,
         )
     };
     // Disk spin-down only pays on spinning disks and costs wake latency;
     // a short timer is wear for nothing, so the floor is minutes, not 60 s.
     let disk = if max { (0, 0) } else { (600, 300) };
+    // Disk burst ignore time, in seconds: the period of
+    // inactivity Windows may ignore when attempting to
+    // aggressively power down the disk; 0 means do not
+    // ignore disk activity. Balanced ships 0 plugged in
+    // and 30 on battery. Maximum never spins the disk
+    // down at all (timeout 0 on both sources), so it
+    // ignores nothing on either source and a leftover
+    // large value can never change how activity counts
+    // if the timeout is ever set. Efficient mirrors the
+    // Balanced pair exactly with its 600/300 second
+    // timeouts: nothing ignored plugged in, the shipped
+    // 30 second allowance on battery, never more, so
+    // aggressive spin-down stays bounded and a leftover
+    // value of minutes or hours is capped. Hidden
+    // setting; drift treats an absent row as skipped
+    // with a reason, never permanent drift. Applies on
+    // desktops too.
+    let disk_burst_ignore = if max { (0, 0) } else { (0, 30) };
+    // Disk maximum power level, in percent: the ceiling
+    // on the power level the disk may use while active.
+    // Real powercfg dumps show 100 on both sources, the
+    // top of the 0-100 range. Both modes keep 100: a
+    // leftover lowered ceiling would cap storage speed
+    // under real work in Maximum, and in Efficient it
+    // is still the wrong saving, because slower active
+    // storage only stretches the work out; Efficient
+    // saves when the disk is idle, through the timeout
+    // and link rows, not by capping it while it works.
+    // Hidden setting; drift treats an absent row as
+    // skipped with a reason, never permanent drift.
+    // Applies on desktops too.
+    let disk_max_power = (100, 100);
+    // Hibernate follows a chosen Maximum sleep timer the same way it
+    // follows Efficient's: half an hour after standby, at least an
+    // hour, so a machine left sleeping plugged in stops draining.
+    // With no Maximum sleep timer chosen it stays never plugged in.
     let hibernate = if max {
-        (0, 3600)
+        (
+            if standby.0 == 0 {
+                0
+            } else {
+                (standby.0 + 1800).max(3600)
+            },
+            (standby.1 + 1800).max(3600),
+        )
     } else {
         ((standby.0 + 1800).max(3600), (standby.1 + 1800).max(3600))
     };
     // Lid: do-nothing only plugged in (docked/external screen). On
     // battery a closed lid always sleeps: heat in a bag is the risk.
     let lid = if max { (0, 1) } else { (1, 1) };
-    // Energy Saver: never on AC. Maximum only as a low-battery guard;
-    // Efficient from half charge, not from 100% (that cripples all day).
-    let es = if max { (0, 20) } else { (0, 50) };
-    let bright = if max {
-        (cfg.maximum_brightness, cfg.maximum_brightness.min(80))
+    // Energy Saver: never on AC. Maximum only as a low-battery guard
+    // at the level chosen in Settings, 20% by default and clamped to
+    // 10-30%: Windows offers 10-50% presets between Never and Always,
+    // and Maximum keeps the late end of that range, so it never gives
+    // up the last-charge saving and never starts saving while plenty
+    // of charge remains. Efficient starts at its own chosen level,
+    // half charge by default, bounded to the full 10-50% preset range.
+    let es = if max {
+        (0, cfg.maximum_energy_saver_percent)
     } else {
-        (cfg.efficient_brightness.max(60), cfg.efficient_brightness)
+        (0, cfg.efficient_energy_saver_percent)
+    };
+    // Low battery warning level, chosen in Settings, same in both
+    // modes: 10% by default, and the 10-30% clamp means it can only
+    // ever warn earlier than the old fixed level, never later, so the
+    // reserve (7%) and critical (5%) steps below it never move.
+    let low_battery = (
+        cfg.low_battery_warning_percent,
+        cfg.low_battery_warning_percent,
+    );
+    // Brightness is chosen per power source, as Windows itself stores
+    // it: Maximum plugged in and on battery, Efficient plugged in and
+    // on battery. Defaults keep the old pair exactly (Maximum 100/80,
+    // Efficient 60/45); a config from before these fields derives the
+    // new values from the old ones, so nothing changes until the user
+    // moves a slider. The 10% floor in validate keeps a panel readable.
+    let bright = if max {
+        (cfg.maximum_brightness, cfg.maximum_brightness_battery)
+    } else {
+        (cfg.efficient_brightness_plugged, cfg.efficient_brightness)
     };
     // Devices: full speed plugged in where latency is felt; moderate
     // saving on battery, never maximum saving (wake latency, drops).
     let usb = if max { (0, 1) } else { (1, 1) };
+    // USB 3 link power (U1/U2 idle states): off plugged in for Maximum so
+    // storage, audio and input links never drop or stutter; minimum saving
+    // where power matters, moderate only for Efficient on battery. Never
+    // maximum saving: aggressive link timeouts are a classic source of
+    // USB disconnects, and the saving over moderate is small.
+    let usb3_link = if max { (0, 1) } else { (1, 2) };
+    // Hub selective suspend timeout, in milliseconds: how long a USB
+    // hub must be idle before it may suspend, where selective suspend
+    // above is enabled. A near-immediate timeout suspends a hub in
+    // every brief gap between bursts, and a suspended upstream hub can
+    // idle every device behind it, so audio, input and storage behind
+    // a dock or hub pay wake latency or drop. Maximum waits 5 seconds
+    // plugged in (inert while selective suspend is off there, and safe
+    // if it is ever turned on) and 1 second on battery, so bursty
+    // work never pays a hub wake between short pauses. Efficient waits
+    // 1 second plugged in and 100 ms on battery, so the saving arrives
+    // promptly without suspending on every brief gap. Zero is never
+    // used: sources disagree on whether it means immediate or never,
+    // so the timeout stays an explicit, bounded wait in both modes.
+    let usb_hub_timeout = if max { (5000, 1000) } else { (1000, 100) };
     let pcie = if max { (0, 1) } else { (1, 1) };
     let wifi = if max { (0, 1) } else { (1, 2) };
     // Wake timers: important-only on AC (updates still land), off on
     // battery so nothing wakes the machine in a bag.
     let wake = (2, 0);
+    // Unattended sleep: after a wake nobody is sitting at (update, wake
+    // timer, lock screen), Windows re-sleeps on this hidden timer, often
+    // 2 minutes by default, cutting the work that woke it. Maximum on AC
+    // never re-sleeps, matching its never-sleep standby. On battery both
+    // modes return to sleep in 5 minutes, so a wake in a bag cannot drain
+    // or heat for long, while still giving the waking task time to finish.
+    // Efficient on AC allows 10 minutes, then sleeps: nobody is present.
+    let unattended = if max { (0, 300) } else { (600, 300) };
+    // Execution Required request timeout, in seconds: in the
+    // Desktop Activity Moderator phase of Modern Standby, an
+    // app holding an execution-required power request keeps
+    // the system from the deepest standby state, and Windows
+    // waits this long for the request to drop before moving
+    // on. Zero disables such requests entirely, so started
+    // background work is cut at once; the all-ones value
+    // waits indefinitely. Windows ships indefinite plugged
+    // in and 300 seconds on battery. Maximum keeps that pair
+    // exactly, so work an app explicitly asked to finish in
+    // standby is never cut plugged in, and gets the shipped
+    // five minutes on battery. Efficient bounds the wait,
+    // 600 seconds plugged in and 120 on battery, so a stuck
+    // or forgotten request can never hold the machine out of
+    // deep standby for hours draining and heating, while
+    // real work still gets minutes to finish. Zero is never
+    // used. Only Modern Standby systems expose the row;
+    // drift treats an absent row as skipped with a reason,
+    // never permanent drift. Desktops with Modern Standby
+    // get the row too.
+    let exec_request = if max { (u32::MAX, 300) } else { (600, 120) };
+    // Idle dim: halfway to screen-off, derived from the monitor timeout so
+    // the dim always lands before the panel turns off, never after it.
+    // Where the screen never turns off (Maximum on AC) there is no dim
+    // either: a gaming or photo session is never dimmed under the user.
+    // The dim level is an absolute brightness percentage, as Windows
+    // stores it, not a share of the current level: Efficient on battery
+    // uses the level chosen in Settings, 40% by default and bounded to
+    // 20-60%, so it is never near-black and never so high the dim saves
+    // nothing. Every dim value is also capped 5 points below the normal
+    // brightness for that source (floor 10%), so a dim can never sit
+    // above the level the user chose and brighten an idle screen, which
+    // the old fixed 40% did when Efficient brightness was set lower.
+    let dim_after = (
+        if monitor.0 == 0 { 0 } else { monitor.0 / 2 },
+        if monitor.1 == 0 { 0 } else { monitor.1 / 2 },
+    );
+    let dim_cap = |normal: u32| normal.saturating_sub(5).max(10);
+    let dim_level = if max {
+        (50.min(dim_cap(bright.0)), 50.min(dim_cap(bright.1)))
+    } else {
+        (
+            50.min(dim_cap(bright.0)),
+            cfg.efficient_dimmed_brightness_percent
+                .min(dim_cap(bright.1)),
+        )
+    };
+    // Hybrid sleep writes RAM to disk, then sleeps: plugged in, a power
+    // cut during sleep still restores the session, and the machine is
+    // sitting still while it writes. On battery it stays off, so closing
+    // the lid sleeps at once with no long disk write, and the battery
+    // plus critical-charge hibernate already guard the session.
+    let hybrid_sleep = (1, 0);
+    // Sleep with remote files open: both values block automatic
+    // sleep while a remote network file has been updated since it
+    // was opened, so changed work is never slept over. Off (0)
+    // blocks it for any open remote file outside the offline
+    // cache; On (1) also allows sleep when the open files are
+    // unchanged since opening. Maximum keeps Off on both
+    // sources, so a shared-folder session is never cut by the
+    // idle timer. Efficient keeps Off plugged in and uses On on
+    // battery, where an unchanged file someone left open on a
+    // share should not hold the machine awake and drain charge;
+    // a changed file still blocks sleep. Hidden setting; drift
+    // treats an absent row as skipped with a reason, never
+    // permanent drift. Applies on desktops too.
+    let remote_open_sleep = if max { (0, 0) } else { (0, 1) };
+    // Buttons: a short press sleeps in both modes, on AC and battery. An
+    // accidental press can never shut the machine down or cut the session;
+    // a real shutdown stays one deliberate click away in the Start menu.
+    // The sleep button, where the keyboard has one, only ever sleeps.
+    let button_sleep = (1, 1);
+    // Forced shutdown guardrail: 0 normal, 1 forced. It only
+    // matters if a power-button (or lid) action is ever set to
+    // Shut Down, which these modes never do: the buttons sleep.
+    // A leftover forced value would then close open documents
+    // without saving on that press. Off in both modes on both
+    // sources, so any button shutdown that ever happens is a
+    // normal one that lets apps save or prompt. Hidden setting;
+    // drift treats an absent row as skipped with a reason,
+    // never permanent drift. Applies on desktops too.
+    let forced_shutdown = (0, 0);
+    // Start menu power button: 0 Sleep, 1 Hibernate,
+    // 2 Shut down. The physical buttons above only sleep,
+    // so the deliberate Start menu click is the one real
+    // shutdown path, and it must actually shut down. A
+    // leftover Sleep or Hibernate value (a real powercfg
+    // dump shows Sleep on both sources) would leave a
+    // machine the user believes is off merely sleeping,
+    // draining and heating in a bag. Shut down in both
+    // modes on both sources; with forced shutdown off
+    // above it is a normal shutdown that lets open
+    // documents save or prompt. Hidden setting; drift
+    // treats an absent row as skipped with a reason,
+    // never permanent drift. Applies on desktops too.
+    let start_button = (2, 2);
+    // Disconnected Standby Mode: 0 Normal, 1 Aggressive.
+    // A real powercfg /qh dump ships Normal on both
+    // sources. Both modes keep Normal: a leftover
+    // Aggressive value from a previous tweak would make
+    // disconnected standby behave more aggressively than
+    // Windows ships it, in ways neither mode asked for,
+    // while Efficient already saves through its sleep,
+    // hibernate and wake timers, which are bounded and
+    // predictable. Hidden setting; drift treats an
+    // absent row as skipped with a reason, never
+    // permanent drift. Applies on desktops too.
+    let disconnected_standby = (0, 0);
+    // Power plan type (personality): 0 Power saver,
+    // 1 High performance, 2 Balanced, in no subgroup.
+    // Every plan carries a personality that tells
+    // Windows, drivers and apps its overall savings
+    // behavior, and derived defaults follow it.
+    // Both AetherMode schemes are duplicated from
+    // Balanced, and Microsoft allows only Balanced or
+    // Balanced-derived plans on Modern Standby
+    // machines, so both modes keep the Balanced
+    // personality on both sources: a leftover
+    // High performance or Power saver label can never
+    // make drivers and apps apply derived defaults
+    // that fight the mode, and the explicit rows in
+    // this table, not the label, do the performance
+    // and the saving. Hidden setting; drift treats
+    // an absent row as skipped with a reason, never
+    // permanent drift. Applies on desktops too.
+    let plan_type = (2, 2);
+    // IO coalescing timeout, in milliseconds, in the Idle
+    // Resiliency subgroup: how long pending IO work may be
+    // stored up and completed together instead of waking
+    // the machine for each piece, so standby can stay in
+    // its deepest idle longer. Windows ships 0 plugged in
+    // and 60000 on battery. Both modes keep 0 plugged in,
+    // so no IO is ever deferred while power is free.
+    // Efficient keeps the shipped 60 seconds on battery,
+    // where batching background IO is a real saving and
+    // nothing the user is waiting on runs in standby.
+    // Maximum bounds the battery wait to 10 seconds, so
+    // background sync and IO still complete promptly on
+    // battery, and a leftover value far above the shipped
+    // minute can never hold work back in either mode.
+    // Hidden setting; drift treats an absent row as
+    // skipped with a reason, never permanent drift.
+    // Applies on desktops too.
+    let io_coalescing = if max { (0, 10000) } else { (0, 60000) };
+    // Lid open: turn the display on in both modes, on AC and battery.
+    // Opening the lid is the clearest "I am back" signal there is; a
+    // leftover do-nothing value leaves a black screen that looks like
+    // a dead machine and forces a button press. It is the Windows
+    // default, it cannot wake a closed lid in a bag, and sign-in on
+    // wake still guards the session. Portable-only; drift treats an
+    // absent row (no lid switch) as skipped with a reason.
+    let lid_open = (1, 1);
+    // Adaptive brightness follows an ambient light sensor, where the
+    // machine has one. Maximum keeps it off on both sources, so the
+    // chosen brightness stays exact for games and photo work and no
+    // sensor fights the plan value. Efficient enables it on battery
+    // only: a dark room then dims the panel and saves charge, while
+    // plugged in at a desk the brightness stays predictable. Machines
+    // without a light sensor may not expose the row at all; drift
+    // treats an absent row as skipped, never permanent drift.
+    let adaptive_brightness = if max { (0, 0) } else { (0, 1) };
+    // Advanced Color quality bias: 0 battery life, 1 visual
+    // quality, for Advanced Color capable displays (HDR /
+    // wide-gamut panels). Maximum biases to visual quality
+    // on both sources, so colour work and HDR video never
+    // sit in a leftover battery-life bias. Efficient keeps
+    // visual quality plugged in and biases to battery life
+    // only on battery, where the panel pipeline is a steady
+    // drain. Desktops get the row too: an external Advanced
+    // Color monitor is governed by the AC value. Hidden
+    // setting; drift treats an absent row (no Advanced
+    // Color display path) as skipped with a reason, never
+    // permanent drift.
+    let advanced_color_bias = if max { (1, 1) } else { (1, 0) };
+    // Presence inattentive dim, in seconds: where a human
+    // presence sensor reports the user looking away, the
+    // display dims after this long. The Windows default is
+    // 5 seconds, which dims while reading notes, checking a
+    // second screen or watching a scene the sensor misreads.
+    // Maximum waits 30 seconds plugged in and 15 on battery,
+    // so a brief look away never dims work, while a truly
+    // inattentive screen still dims. Efficient waits 15
+    // seconds plugged in and keeps the Windows 5 seconds on
+    // battery, where the panel is a steady drain. Zero is
+    // never used: it stops the dimming entirely and would
+    // defeat adaptive dimming the user turned on. Only
+    // machines with a presence sensor expose the row;
+    // drift treats an absent row as skipped with a reason,
+    // never permanent drift. Desktops with a sensor get
+    // the row too.
+    let presence_dim = if max { (30, 15) } else { (15, 5) };
+    // Presence display timeout: seconds of looking away
+    // before the sensor turns the display fully off, the
+    // step after the dim above. It always lands well after
+    // the dim timeout, so the screen dims as a warning long
+    // before it goes dark, and a long look at notes or a
+    // second screen never blanks work. Maximum waits 120 s
+    // plugged in and 60 s on battery; Efficient waits 60 s
+    // plugged in and 30 s on battery, where a lit panel
+    // nobody is watching is pure drain. Zero is never used:
+    // its meaning is not documented, so it could defeat the
+    // feature or blank instantly. Only machines with a
+    // presence sensor expose the row; drift treats an
+    // absent row as skipped with a reason, never permanent
+    // drift. Desktops with a sensor get the row too.
+    let presence_display = if max { (120, 60) } else { (60, 30) };
+    // Presence away timeouts: seconds after the sensor
+    // reports the user not present at all, as opposed to
+    // present but looking away above. Nobody is there, so
+    // both steps land sooner than the inattentive pair,
+    // but the dim still warns well before the display
+    // goes dark in case the sensor misread a still user.
+    // Away dim: Maximum 15 s plugged in, 10 s on battery;
+    // Efficient 10 s plugged in, 5 s on battery. Away
+    // display off: Maximum 60/30, Efficient 30/15. Zero
+    // is never used for either, so a feature the user
+    // turned on is never defeated or made instant. Only
+    // machines with a presence sensor expose the rows;
+    // drift treats absent rows as skipped with a reason,
+    // never permanent drift. Desktops with a sensor get
+    // the rows too.
+    let presence_away_dim = if max { (15, 10) } else { (10, 5) };
+    let presence_away_display = if max { (60, 30) } else { (30, 15) };
+    // Video playback has two levers. Quality bias: 0 power-saving,
+    // 1 performance. When playing video: 0 optimize quality,
+    // 1 balanced, 2 optimize power savings. Maximum keeps the
+    // performance bias everywhere and full quality plugged in,
+    // stepping only to balanced on battery. Efficient keeps the
+    // performance bias plugged in with a balanced pipeline, and
+    // only on battery uses both saving levers, where a long video
+    // is exactly the load that drains a charge. Desktops get these
+    // rows too: playback quality is not a battery-only concern.
+    let video_bias = if max { (1, 1) } else { (1, 0) };
+    let video_playing = if max { (0, 1) } else { (1, 2) };
+    // Desktop background slideshow: 0 available, 1 paused. This row
+    // never turns a slideshow on; it only decides whether one the
+    // user already chose may rotate. Maximum leaves it available on
+    // both sources, so a chosen slideshow is never silently frozen.
+    // Efficient pauses it on battery only, where periodic wallpaper
+    // changes are background churn with no work value, and leaves it
+    // available plugged in. Desktops get the row too: the AC value
+    // is the one that governs there.
+    let slideshow = if max { (0, 0) } else { (0, 1) };
+    // When sharing media: 0 allow the computer to sleep, 1 prevent
+    // idling to sleep, 2 allow Away Mode. Maximum plugged in prevents
+    // idle sleep, so streaming or sharing to another screen is never
+    // cut mid-session. On battery both modes allow sleep: a sharing
+    // request must never keep a closed, bagged machine awake draining
+    // and heating. Efficient allows sleep on AC too, so an idle
+    // machine still sleeps on schedule; sharing without interruption
+    // is what Maximum is for. Away Mode is never used: it is a legacy
+    // half-awake state with surprising display and fan behaviour.
+    let media_sharing = if max { (1, 0) } else { (0, 0) };
+    // Console lock display off timeout: how long the lock screen stays
+    // lit after Windows+L, in seconds, 0 = never. It is separate from
+    // the monitor timeout, so even Maximum on AC, where an unlocked
+    // session never blanks, would otherwise leave a locked screen lit
+    // for as long as a previous tweak set. Nobody is using a locked
+    // machine: Maximum plugged in keeps the lock screen readable for
+    // 5 minutes, then turns it off. On battery, and in Efficient on
+    // both sources, it is the 60-second Windows default. Never 0:
+    // a permanently lit lock screen wastes power, wears the panel,
+    // and shows clock and notifications to anyone walking past.
+    let lock_display = if max { (300, 60) } else { (60, 60) };
+    // AHCI link power management for SATA disks: 0 Active (no link
+    // saving), 1 HIPM (host-initiated), 2 HIPM+DIPM (host and device).
+    // Maximum plugged in stays Active, so a SATA SSD or HDD never pays
+    // a link wake-up delay mid-work. On battery, and in Efficient on
+    // AC, HIPM lets the controller drop an idle link. Only Efficient
+    // on battery adds DIPM, where the saving is worth it. The deeper
+    // Lowest/DEVSLP state some systems expose is never used: its slow
+    // wake is a known source of storage stalls. NVMe drives do not
+    // use this row; drift treats an absent row as skipped with a
+    // reason, never permanent drift.
+    let ahci_link = if max { (0, 1) } else { (1, 2) };
+    // AHCI adaptive idle, in milliseconds: how long the SATA link must
+    // be idle before it may drop from the shallow partial state to the
+    // deeper slumber state, where HIPM or DIPM above is enabled. Zero
+    // means only the partial state is used and slumber never happens;
+    // a small nonzero value slumbers almost at once, and slumber wake
+    // is the slow, stall-prone step on some SATA SSDs. Maximum plugged
+    // in is Active above, and zero here keeps even a later HIPM change
+    // to partial only. Maximum on battery waits 1000 ms of true idle
+    // before slumber, so bursty storage work never pays the slumber
+    // wake between short pauses, while a truly idle link still
+    // slumbers within a second. Efficient waits 100 ms on both
+    // sources, so the saving arrives promptly without slumbering on
+    // every brief gap between I/O. Sources disagree on the shipped
+    // default, so no default is claimed; the values follow the
+    // documented semantics and stay far below the 300000 ms maximum.
+    // NVMe-only machines may not expose the row; drift treats an
+    // absent row as skipped with a reason, never permanent drift.
+    let ahci_adaptive = if max { (0, 1000) } else { (100, 100) };
+    // NVMe idle timeouts, in milliseconds: how long the drive must be
+    // idle before Windows moves it toward a non-operational power
+    // state. Windows Balanced defaults are primary 200 AC / 100 DC
+    // and secondary 2000 AC / 1000 DC, so an NVMe drive can start
+    // sleeping a tenth of a second after the last I/O, and bursty
+    // work pays the wake latency again and again. Maximum waits
+    // longer before idling (primary 1000 AC / 200 DC, secondary
+    // 5000 AC / 2000 DC), so short pauses between bursts stay fast,
+    // while a truly idle drive still sleeps within seconds and heat
+    // stays bounded. Efficient keeps the Windows defaults exactly:
+    // the saving is real and the wake cost is the accepted price.
+    // Zero is never used: sources disagree on whether it disables
+    // idle power management or evaluates at once, and neither is
+    // wanted. SATA-only machines and vendor NVMe drivers may not
+    // expose these rows; drift treats an absent row as skipped
+    // with a reason, never permanent drift.
+    let nvme_primary = if max { (1000, 200) } else { (200, 100) };
+    let nvme_secondary = if max { (5000, 2000) } else { (2000, 1000) };
+    // NVMe transition latency tolerance, in milliseconds: once a drive
+    // has been idle past the timeouts above, Windows may move it to the
+    // lowest non-operational state whose entry plus exit latency fits
+    // this budget, so the budget decides how deep it may sleep and how
+    // long the first I/O after idle waits. Windows Balanced defaults
+    // are primary 15 AC / 50 DC and secondary 100 / 100; Power Saver
+    // widens them to 100 / 200 and 200, which lets a drive pick a deep
+    // state whose wake shows up as stutter after every short pause.
+    // Maximum caps primary at 15 on both sources and secondary at 50,
+    // so only shallow states are chosen and wake stays quick, without
+    // the High Performance 0 that blocks non-operational states
+    // entirely and keeps the drive burning idle power. Efficient keeps
+    // the Balanced defaults exactly, where the deeper saving pays.
+    // SATA-only machines and vendor NVMe drivers may not expose these
+    // rows; drift treats an absent row as skipped with a reason.
+    let nvme_primary_latency = if max { (15, 15) } else { (15, 50) };
+    let nvme_secondary_latency = if max { (50, 50) } else { (100, 100) };
+    // NVMe idle background work (NOPPME): 0 Off, 1 On. In a
+    // non-operational idle state no I/O is processed, and
+    // permissive mode lets the controller briefly exceed that
+    // state's power cap, up to the last operational state, to
+    // run its own background work such as trim and garbage
+    // collection. Windows ships On plugged in in every built-in
+    // plan, and the bit is observed clear on battery. Both
+    // modes keep that pair exactly: plugged in, drive
+    // maintenance finishes while idle instead of competing
+    // with returning work, and a leftover Off can never defer
+    // it indefinitely; on battery the idle cap is never
+    // exceeded, so a sleeping drive cannot spend charge above
+    // its idle budget in a bag. SATA-only machines and vendor
+    // NVMe drivers may not expose the row; drift treats an
+    // absent row as skipped with a reason, never permanent
+    // drift. Applies on desktops too.
+    let nvme_noppme = (1, 0);
+    // Away Mode is a legacy half-awake state: screen off, audio muted,
+    // input blocked, but the machine still running. If the policy
+    // allows it, a program can request it and the machine that looks
+    // asleep is not, draining and heating where real sleep would not.
+    // Both modes disable the policy on both sources, so sleep always
+    // means sleep. Work that must keep running uses the normal
+    // keep-awake paths instead, which stay visible and honest.
+    let away_mode = (0, 0);
+    // Prompt for password on resume: 0 returns straight to the desktop,
+    // 1 returns to the secure desktop and asks for sign-in. It is the
+    // Windows default on desktop editions, but a previous tweak or plan
+    // can leave it off, so waking from sleep in a cafe, office or bag
+    // hands an open session to whoever opened the lid. Both modes keep
+    // it on, on both sources: performance and saving never need an
+    // unlocked wake, and the sign-in the user already set up (PIN,
+    // fingerprint, face or password) is what gets asked for.
+    let password_on_wake = (1, 1);
+    // Allow standby states: 0 makes ACPI S1/S2/S3 unavailable, 1 makes
+    // them available. A previous tweak or plan can leave this off, and
+    // then every sleep request the modes rely on (lid close, standby
+    // timeout, power button) cannot use real sleep at all and falls
+    // back to slow hibernate-only behaviour. Both modes keep it on, on
+    // both sources: the timers above decide when the machine sleeps,
+    // this row only guarantees sleep exists to enter. Machines using
+    // Modern Standby may not expose the row; drift treats an absent
+    // row as skipped with a reason, never permanent drift.
+    let allow_standby = (1, 1);
+    // Adaptive display idle timeout: 0 never extends the display
+    // timeout, 1 lets Windows extend it when input arrives shortly
+    // after the screen turned off, which proves the user is still
+    // there and was only reading or thinking. Maximum enables it on
+    // both sources, and Efficient plugged in too, so a present user
+    // is not fought by repeated blanking. Efficient on battery keeps
+    // the timeout exact: the panel is the biggest battery cost, and
+    // the chosen screen-off time should mean what it says. Desktops
+    // get the row too; drift treats an absent row as skipped with a
+    // reason, never permanent drift.
+    let adaptive_display = if max { (1, 1) } else { (1, 0) };
+    // App keep-awake requests: 0 ignores them, 1 accepts them. A
+    // system-required request is how a download, render, backup or
+    // stream says work is in progress and idle sleep must wait; a
+    // display-required request is how a video player or presentation
+    // keeps the screen from dimming or turning off mid-playback. A
+    // previous tweak can leave either policy off, and then the timers
+    // above cut work and playback the user explicitly started, in
+    // both modes. Both modes accept both requests on both sources:
+    // the request ends with the work, and the timers still govern
+    // every idle minute nobody asked to keep.
+    let app_keep_awake = (1, 1);
+    // Processor performance autonomous mode: 0 lets operating system
+    // algorithms determine the target performance state, 1 lets the
+    // processor determine it autonomously (hardware P-states). On
+    // systems with the newer CPPC interface the energy performance
+    // preference above is only programmed while autonomous mode is
+    // enabled, so a previous tweak that disabled it silently neuters
+    // the EPP rows in both modes and leaves frequency scaling to the
+    // slower OS algorithm. Both modes keep it enabled on both
+    // sources: the EPP and boost values still decide how far the
+    // processor leans toward performance or saving, this row only
+    // guarantees the fast hardware path those values act through.
+    // Machines without hardware P-states may not expose the row, and
+    // platforms that support only one mode ignore it; drift treats
+    // an absent row as skipped with a reason, never permanent drift.
+    let autonomous_mode = (1, 1);
+    // Autonomous activity window, in microseconds: how long the
+    // processor observes utilization before deciding its performance
+    // state on the hardware path above. Longer values make it less
+    // sensitive to short spikes and dips. Maximum plugged in uses a
+    // short 10 ms window, so a real burst is answered at once instead
+    // of being averaged away, and a leftover window of seconds can
+    // never leave the processor reacting late. On battery, and in
+    // Efficient plugged in, the window is 30 ms, the value observed
+    // on shipping hardware, so brief spikes do not buy heat.
+    // Efficient on battery doubles it to 60 ms, where smoothing over
+    // brief bursts saves charge and the steady preference still
+    // governs sustained work. Zero is never used: its meaning is not
+    // documented, so the window stays explicit and bounded. Inert
+    // without the newer CPPC interface; drift treats an absent row
+    // as skipped with a reason, never permanent drift.
+    let autonomous_window = if max { (10000, 30000) } else { (30000, 60000) };
+    // Performance increase/decrease thresholds, in percent busy: the
+    // OS-managed ramp for systems where autonomous mode above does not
+    // apply (no hardware P-states, or a platform that ignores it).
+    // Microsoft documents these rows as not applicable on autonomous
+    // systems, so there they are inert and the hardware path governs;
+    // where the OS does pick the state, a leftover tweak must not leave
+    // the ramp sluggish or pinned. Maximum plugged in uses the client
+    // sustained-profile pair (increase 30, decrease 10): real load ramps
+    // up early and the state is held until the core is nearly idle.
+    // On battery the pair steps to 60/30, and Efficient uses 60/40
+    // plugged in and 75/50 on battery, so brief bursts do not buy heat
+    // and idle periods step down sooner. The decrease threshold always
+    // sits well below the increase threshold: that gap is the
+    // hysteresis that stops the state oscillating around one load level.
+    let perf_inc = if max { (30, 60) } else { (60, 75) };
+    let perf_dec = if max { (10, 30) } else { (40, 50) };
+    // Performance increase/decrease policy: how far one ramp step moves
+    // when a threshold above is crossed, on the same OS-managed path.
+    // Increase: 0 Ideal (straight to the calculated state), 1 Single
+    // (one state closer), 2 Rocket (highest state), 3 IdealAggressive
+    // (ideal, biased toward responsiveness). Decrease: 0 Ideal,
+    // 1 Single, 2 Rocket (lowest state). Maximum plugged in increases
+    // IdealAggressive, so bursts are answered fast without Rocket
+    // pinning the highest state on every ramp, and decreases Single,
+    // so clocks step down gently instead of dropping away under work
+    // that is about to return. On battery Maximum returns to Ideal in
+    // both directions. Efficient increases Ideal plugged in and
+    // Single on battery, so a brief burst buys one step, not a jump,
+    // and decreases Ideal on both sources. Rocket is never used in
+    // either direction: straight to the extreme is heat going up and
+    // stutter coming down. Inert on autonomous systems, like the
+    // thresholds; drift treats absent rows as skipped with a reason.
+    let perf_inc_pol = if max { (3, 0) } else { (0, 1) };
+    let perf_dec_pol = if max { (1, 0) } else { (0, 0) };
+    // Ramp timing, the third leg beside the thresholds and policies
+    // above: Windows re-evaluates the OS-managed performance state and
+    // core parking every time-check interval (milliseconds), and the
+    // increase/decrease times are the minimum spacing between two
+    // steps, counted in those intervals. A leftover latency tweak can
+    // leave the interval at 2000 or 5000 ms, and then every ramp and
+    // unpark decision waits seconds, silently undoing the thresholds
+    // and policies; the Power Saver defaults (200 ms interval, increase
+    // time 3) space increases 600 ms apart. Maximum checks every 15 ms
+    // plugged in (the High performance default) and 30 ms on battery,
+    // increases at most one interval apart, and holds two intervals
+    // before stepping down plugged in, so brief dips do not drop clocks
+    // under returning work. Efficient checks every 30 ms and spaces
+    // increases two intervals apart on battery, so a burst still ramps
+    // within 60 ms while brief spikes buy less heat. No spacing in
+    // either mode exceeds 60 ms. Inert on autonomous systems, where
+    // the hardware path governs; drift treats absent rows as skipped.
+    let perf_check = if max { (15, 30) } else { (30, 30) };
+    let perf_inc_time = if max { (1, 1) } else { (1, 2) };
+    let perf_dec_time = if max { (2, 1) } else { (1, 1) };
+    // Performance history count: how many time-check intervals
+    // Windows averages when it calculates processor utility for
+    // the ramp decisions above (1 to 128 intervals, hidden; the
+    // class-1 copy carries the same values). Windows ships 1 in
+    // every built-in plan on both sources, so utility is the
+    // latest interval only. A leftover large count averages a
+    // burst away: at the 30 ms check interval, 128 intervals is
+    // almost four seconds of history, and real load crosses the
+    // increase threshold seconds late, silently undoing the
+    // thresholds, policies and timing above. Maximum keeps 1 on
+    // both sources, so a burst is seen at the next check.
+    // Efficient keeps 1 plugged in and averages 3 intervals on
+    // battery (90 ms at its 30 ms check), so a spike shorter
+    // than that does not buy heat, while real load still crosses
+    // within a tenth of a second. The averaged window never
+    // exceeds 90 ms in either mode. The class-1 copy is marked,
+    // so non-hybrid CPUs skip it with a reason; drift treats an
+    // absent base row as skipped with a reason, never drift.
+    let perf_history = if max { (1, 1) } else { (1, 3) };
+    // Idle-state thresholds, in percent idleness: a core is promoted to
+    // a deeper idle state once its idleness rises above the promote
+    // threshold, and demoted back to a lighter state once idleness
+    // falls below the demote threshold. Windows defaults are promote
+    // 60/60 and demote 40/40 for High performance, 60/40 and 40/20 for
+    // Balanced, 40/40 and 20/20 for Power saver, so a higher pair means
+    // shallower idle and a faster wake. Maximum plugged in keeps the
+    // High performance pair, so a briefly idle core does not sink deep
+    // and pay wake latency on the next burst; on battery it steps
+    // halfway toward Balanced. Efficient uses the halfway pair plugged
+    // in and the Balanced battery pair on battery, so idle cores sink
+    // deeper where the saving pays. The Power saver pair is never
+    // used, and promote always sits 20 points above demote: that gap
+    // is the hysteresis that stops a core bouncing between states.
+    // Idle states themselves stay enabled by the guardrail below;
+    // these rows only set how readily a core enters and leaves them.
+    let idle_promote = if max { (60, 50) } else { (50, 40) };
+    let idle_demote = if max { (40, 30) } else { (30, 20) };
+    // Core parking increase/decrease times, in performance time check
+    // intervals: the minimum spacing before Windows may unpark more
+    // cores, and before it may park more cores. Windows defaults space
+    // unparking about 90 to 105 ms apart (Balanced 3 intervals at 30 ms,
+    // High performance 7 at 15 ms) and parking about 300 ms apart
+    // (Balanced 10, High performance 20), so the counts only mean
+    // anything beside the check interval above. Maximum unparks after
+    // one interval plugged in and two on battery (15 and 60 ms), so a
+    // burst that needs cores back never waits on a leftover parking
+    // delay, and holds cores awake about 300 ms after a burst on both
+    // sources, so the next burst finds them ready. Efficient keeps the
+    // Balanced 90 ms unpark spacing and 300 ms park spacing plugged in,
+    // and parks sooner on battery (150 ms), where idle cores should
+    // stop costing charge sooner. Zero is never used: the documented
+    // minimum and real powercfg dumps disagree on it. Where parking is
+    // already off (Maximum plugged in keeps every core unparked) these
+    // rows are inert; drift treats absent rows as skipped with a reason.
+    let park_inc_time = if max { (1, 2) } else { (3, 3) };
+    let park_dec_time = if max { (20, 10) } else { (10, 5) };
+    // P-core count spacing on hybrid CPUs, in time-check intervals:
+    // the minimum spacing before another performance core may come
+    // into use, and before one may leave again. Windows ships the
+    // unpark spacing at 1 interval in every built-in plan, so the
+    // next performance core can return at the very next check, and
+    // the park spacing at 3 intervals plain (provisioned systems
+    // store 1 to 2), so performance cores can leave again almost at
+    // once after a burst. Maximum keeps the Windows 1-interval
+    // unpark spacing on both sources, so parallel work that needs
+    // another performance core never waits on a leftover delay, and
+    // holds performance cores about 300 ms after demand drops,
+    // matching the general parking hold above, so the next burst
+    // finds them ready instead of paying to wake them again.
+    // Efficient keeps 1 interval plugged in and waits 2 on battery
+    // (60 ms), so a brief spike does not wake another costly
+    // performance core, and holds them 300 ms plugged in and
+    // 150 ms on battery, where idle performance cores should stop
+    // costing charge sooner. Zero is never used: the documented
+    // range starts at 1. Inert where heterogeneous parking is not
+    // in effect; the class-1 marking skips non-hybrid CPUs with a
+    // reason, and drift treats absent rows as skipped.
+    let hetero_inc_time = if max { (1, 1) } else { (1, 2) };
+    let hetero_dec_time = if max { (20, 10) } else { (10, 5) };
+    // Core parking responsiveness, the trigger and step size beside the
+    // parking times above. The overutilization threshold is the busy
+    // percent a parked core must reach before Windows considers it
+    // overutilized and wants more cores unparked: Windows defaults are
+    // 60 High performance, 85 Balanced and 90 Power saver. Maximum uses
+    // 60 plugged in (inert there, parking is already off) and 75 on
+    // battery, so a busy burst calls cores back before it saturates.
+    // Efficient keeps the Balanced 85 on both sources, and the Power
+    // saver 90 is never used, so returning work is never left waiting
+    // on a nearly saturated core. The increase/decrease policies say
+    // how many cores move at once: 0 Ideal (as many as needed), 1
+    // Single, 2 All possible, 3 One eighth. Maximum unparks Ideal on
+    // both sources and parks Single, so cores return together for a
+    // burst but leave one at a time. Efficient unparks Ideal plugged
+    // in and One eighth on battery, so a brief spike wakes a share
+    // that scales with the machine instead of every core, and parks
+    // Ideal, so idle cores stop costing charge promptly. All possible
+    // is never used in either direction: waking or parking every core
+    // at once is heat one way and stutter the other. Drift treats
+    // absent rows as skipped with a reason.
+    let park_overutil = if max { (60, 75) } else { (85, 85) };
+    let park_inc_pol = if max { (0, 0) } else { (0, 3) };
+    let park_dec_pol = if max { (1, 1) } else { (0, 0) };
+    // Initial performance for a performance core woken from parking, in
+    // percent: the state it starts in before the normal ramp takes over.
+    // The plain Windows default is 50 in every built-in plan, so a woken
+    // performance core starts at half speed and a burst that needed it
+    // back waits through the ramp; provisioned hybrid systems and the
+    // maximum-performance overlay use 100. Maximum uses 100 on both
+    // sources, so a core called back for a burst answers at full speed
+    // at once. Efficient uses 100 plugged in, where short bursts prefer
+    // performance cores and a wake is exactly that burst, and keeps the
+    // Windows 50 on battery, where short bursts prefer efficient cores
+    // and a performance-core wake means real load that can ramp the
+    // short distance while saving the start-up heat. This is a starting
+    // state only: boost, preference and thresholds still govern how
+    // long it stays there. Marked class-1, so non-hybrid CPUs skip it.
+    let pcore_initial_perf = if max { (100, 100) } else { (100, 50) };
+    // Latency sensitivity hint performance, in percent: Windows raises
+    // processor performance system-wide to this level when an event
+    // before a latency-sensitive operation is detected, such as a
+    // mouse button release, a touch gesture starting or stopping, or
+    // Enter going down. Zero ignores those hints entirely, which is
+    // the Power Saver value for the base row and makes clicks and key
+    // presses wait on the normal ramp. Balanced and High performance
+    // use 99 for the base row; the performance-core copy ships at a
+    // plain 50 and is provisioned to 99 on hybrid systems. Maximum
+    // uses 99 on both sources for both core classes, so input is
+    // answered at once. Efficient uses 99 plugged in, and on battery
+    // 75 for efficient cores and the plain 50 for performance cores:
+    // short bursts prefer efficient cores there, so the hint still
+    // lifts the cores doing the work without spiking every core to
+    // full on each click. The raise is brief and ends with the hint;
+    // boost, preference and thresholds still govern sustained load.
+    // The class-2 copy Windows 11 exposes ships at the plain 50 in
+    // every built-in plan; it follows the performance-core values,
+    // so the third core class answers a hint the same way instead
+    // of staying at half speed while the other classes lift.
+    let latency_hint_e = if max { (99, 99) } else { (99, 75) };
+    let latency_hint_p = if max { (99, 99) } else { (99, 50) };
+    // Processor idle time check, in microseconds: the time that must
+    // elapse since the last idle-state promotion or demotion before
+    // idle states may be promoted or demoted again, so it spaces the
+    // decisions the promote/demote thresholds above ask for. Every
+    // built-in Windows plan ships 50000 (50 ms) on both sources, and
+    // the value may run to 200000, so a leftover tweak can leave a
+    // core stuck in a deep idle state for 200 ms after work returns,
+    // or stuck shallow long after it left. Maximum plugged in uses
+    // 30000, the value Microsoft's mobile battery guide recommended
+    // and one scheduling quantum, so a returning burst demotes the
+    // core to a lighter state sooner and the shallow-idle thresholds
+    // above act at their intended pace. On battery, and in Efficient
+    // on both sources, the Windows 50000 stands: the slower spacing
+    // avoids bouncing between idle states where each wake costs
+    // charge. Nothing below 30000 is used, so the check never churns
+    // faster than the scheduler quantum it follows.
+    let idle_time_check = if max { (30000, 50000) } else { (50000, 50000) };
+    // Idle threshold scaling: 0 disable, 1 enable. When enabled, the
+    // promote/demote thresholds above are scaled by the current
+    // performance state, so at lower speeds a core reaches deeper
+    // idle sooner. Balanced and High performance ship it disabled;
+    // Power Saver enables it on both sources. Maximum disables it
+    // on both sources, so the shallow-idle thresholds it sets apply
+    // exactly and are never rescaled under returning work.
+    // Efficient disables it plugged in, keeping thresholds exact
+    // and predictable at a desk, and enables it on battery, where
+    // speeds run lower and scaling lets idle cores sink deeper
+    // sooner, the one place the Power Saver behaviour pays.
+    let idle_scaling = if max { (0, 0) } else { (0, 1) };
+    // Latency hint energy performance preference, in percent: the EPP
+    // the processor leans to while a latency hint above is active, on
+    // autonomous systems. Zero favors performance, 100 favors energy
+    // savings. Every built-in Windows plan ships 100 on both sources
+    // for both core classes, so the hint raises the performance level
+    // while the preference still leans fully to saving and fights it.
+    // Maximum leans fully to performance for the brief hint on both
+    // sources and both classes. Efficient leans one step toward
+    // performance from its steady EPP (50 to 25 plugged in, 75 to 50
+    // on battery for efficient cores), so input still answers fast
+    // without a full spike on each click; performance cores on
+    // battery keep the steady 75, where short bursts prefer efficient
+    // cores and a hint should not spike the costly cores. The hint
+    // value never leans more to saving than the steady EPP, and 100
+    // is never used. The class-2 copy follows the performance-core
+    // values, so no core class keeps the full-saving lean that
+    // fights the hint. Absent on Windows 10 and on systems without
+    // autonomous performance states; drift treats an absent base row
+    // as skipped with a reason, never permanent drift.
+    let latency_hint_epp_e = if max { (0, 0) } else { (25, 50) };
+    let latency_hint_epp_p = if max { (0, 0) } else { (25, 75) };
+    // Latency hint minimum unparked cores, in percent: while a
+    // latency hint above is active, at least this share of cores
+    // (and of performance cores, through the class-1 copy) stays
+    // unparked, so the work the hint precedes finds cores already
+    // awake instead of waiting for the parking engine to call them
+    // back. The base row ships at 50 in every built-in Windows
+    // plan; the performance-core copy ships at a plain 0 and is
+    // provisioned to 50 on hybrid systems. Maximum plugged in
+    // keeps every core unparked for the brief hint, matching its
+    // parking minimum there. On battery, and in Efficient on both
+    // sources, the Windows 50 stands for both classes: half the
+    // cores awake answers input and parallel interface work at
+    // once, while the rest may stay parked where each wake costs
+    // charge. Zero is never used, so a leftover tweak can never
+    // leave a hint waking no performance cores at all. Drift
+    // treats an absent base row as skipped with a reason, never
+    // permanent drift; the class-1 copy is marked, so non-hybrid
+    // CPUs skip it with a reason.
+    let latency_hint_unpark = if max { (100, 50) } else { (50, 50) };
+    // Processor duty cycling: caps performance by forcing the
+    // processor idle for slices of time, a coarse throttle below the
+    // normal performance states. Every built-in Windows plan ships
+    // it disabled on both sources, Power Saver included, because
+    // proper performance and idle states already scale smoothly
+    // where duty cycling only stutters. Both modes keep it disabled
+    // on both sources as a guardrail, so a leftover tweak that
+    // enabled it can never cap a burst or chop input response;
+    // Efficient saves through the preference, parking and idle
+    // states above instead. Absent on systems without the
+    // capability; drift treats an absent row as skipped with a
+    // reason, never permanent drift.
+    let duty_cycling = (0, 0);
+    // Processor idle state maximum: the deepest idle state type
+    // that should be used, 0 to 20. Zero means the setting is
+    // ignored and there is no restriction on how deep idle goes;
+    // a small leftover value, such as 1 from a latency tweak,
+    // caps cores at a shallow idle state, so an idle machine
+    // keeps burning power and heat it never needed to. Both
+    // modes set zero on both sources as a guardrail, clearing
+    // any such cap: how deep an idle core actually sinks is
+    // still governed by the promote/demote thresholds, time
+    // check and scaling above, so Maximum plugged in still
+    // wakes fast and Efficient still saves. Absent on some
+    // systems; drift treats an absent row as skipped with a
+    // reason, never permanent drift.
+    let idle_state_max = (0, 0);
+    // Allow throttle states: 0 Off, 1 On, 2 Automatic (use ACPI
+    // throttle states, T-states, only when they are power efficient).
+    // Every built-in Windows plan ships Automatic on both sources.
+    // T-states throttle by inserting stop-clock cycles below the
+    // normal performance states, a coarse legacy mechanism modern
+    // processors largely supersede with performance and idle states.
+    // Maximum plugged in turns them Off, so clock-gating throttling
+    // can never cap or chop work while power is free; idle states
+    // above still let heat leave between bursts. On battery, and in
+    // Efficient on both sources, Automatic stands as Windows ships
+    // it, so the saving is taken only where Windows judges it power
+    // efficient. On is never used: forcing throttle states can lock
+    // the processor into a throttled state the performance settings
+    // did not ask for. Absent on systems without the capability;
+    // drift treats an absent row as skipped with a reason.
+    let throttle_states = if max { (0, 2) } else { (2, 2) };
+    // Core parking concurrency headroom threshold, in percent: an
+    // extra core unparks when even the least busy awake core is
+    // above this value, which is how Windows detects that work has
+    // become parallel and one more core would help. The plain
+    // Windows default is 20 in every built-in plan; hybrid systems
+    // are provisioned higher (50 plugged in, 60 on battery in
+    // Balanced, 80/70 in Power Saver). Maximum plugged in keeps
+    // the plain 20, so parallel work gets another core early
+    // instead of queueing behind a leftover threshold near 100,
+    // which would forbid unparking almost entirely. On battery
+    // Maximum uses 50, the provisioned High performance value, so
+    // a brief parallel blip does not wake a core for nothing.
+    // Efficient mirrors the provisioned Balanced pair (50, 60):
+    // the awake set must be genuinely busy before another core
+    // wakes and starts costing charge. The 80 Power Saver point
+    // is never used, so returning parallel work never waits on a
+    // nearly saturated set. Absent on systems without the
+    // capability; drift treats an absent row as skipped with a
+    // reason, never permanent drift.
+    let park_headroom = if max { (20, 50) } else { (50, 60) };
+    // Core parking concurrency threshold, in percent: the ideal
+    // unparked count is the smallest number of processors that
+    // would have handled more than this share of recent activity,
+    // so a higher threshold keeps more processors unparked and a
+    // lower one parks more aggressively. A real powercfg dump
+    // shows 50 on battery. Maximum uses 90 plugged in and 75 on
+    // battery, so bursts that regularly need many cores keep
+    // those cores in the awake set instead of paying to wake
+    // them again. Efficient uses 75 plugged in and keeps the
+    // observed Windows 50 on battery, so idle cores park where
+    // the saving pays. 100 is never used, so a truly idle
+    // machine can still park down, and a near-zero leftover
+    // that would park cores under regular parallel work is
+    // capped. Absent on systems without the capability; drift
+    // treats an absent row as skipped with a reason.
+    let park_concurrency = if max { (90, 75) } else { (75, 50) };
+    // Core parking distribution threshold, in percent: the
+    // utilization Windows assumes per core when it works out how
+    // many cores the current load would need if spread evenly,
+    // which selects how many processors utility is distributed
+    // to (never more than the unparked set) and affects
+    // performance selection. Lower values keep more cores
+    // unparked, because the same load spread at a lower assumed
+    // utilization needs more cores to carry it. Maximum uses 50
+    // plugged in and 75 on battery, so parallel work is spread
+    // over a wider awake set instead of concentrating on a few
+    // cores while the rest stay parked and returning threads
+    // wait to wake them. Efficient uses 75 plugged in and 90 on
+    // battery, so the same load is carried by fewer cores and
+    // the rest may park and stop costing charge. Zero and 100
+    // are never used: zero would spread even light load over
+    // every core, and 100 concentrates load as far as the
+    // setting allows. Microsoft documents the row as not
+    // applicable on autonomous systems, where the hardware path
+    // governs; drift treats an absent row as skipped with a
+    // reason, never permanent drift. No shipped default is
+    // claimed; the values follow the documented direction and
+    // stay bounded between 50 and 90.
+    let park_distribution = if max { (50, 75) } else { (75, 90) };
+    // Parked performance state: the target frequency a core
+    // holds while parked. 0 No Preference (Windows decides,
+    // the shipped default in every built-in plan), 1 Deepest
+    // (minimum target frequency, most saving), 2 Lightest
+    // (maximum target frequency, quickest to resume work).
+    // Maximum plugged in uses Lightest, so a core that does
+    // park is already at full target frequency when parallel
+    // work calls it back instead of ramping from the floor;
+    // on battery it keeps the Windows No Preference, so a
+    // parked core never holds a high target frequency where
+    // each wake costs charge. Efficient keeps No Preference
+    // plugged in and uses Deepest on battery, so parked
+    // cores sit at the minimum target frequency where the
+    // saving pays most. Lightest is never used on battery
+    // and Deepest is never used plugged in, so neither mode
+    // pays the wrong side of the trade. The class-1 copy is
+    // marked, so non-hybrid CPUs skip it with a reason;
+    // drift treats an absent base row as skipped with a
+    // reason, never permanent drift.
+    let parked_perf = if max { (2, 0) } else { (0, 1) };
+    // SMT unpark policy: which logical processors are unparked
+    // first when work returns. 0 Core (unpark all logical
+    // processors in a core as a group, the shipped default in
+    // every built-in plan), 1 Core per Thread (one core per
+    // each thread), 2 Round robin (among cores), 3 Sequential
+    // (one by one from a core). SMT sibling threads share one
+    // physical core's execution resources, so filling siblings
+    // first makes parallel threads queue on each other while
+    // whole cores stay parked. Maximum uses Core per Thread
+    // on both sources, so each returning thread gets its own
+    // physical core first and only then siblings. Efficient
+    // keeps the Windows Core group value on both sources, so
+    // fewer physical cores wake where each wake costs charge.
+    // Sequential is never used: it packs siblings first, the
+    // worst per-thread latency. Inert on CPUs without SMT;
+    // absent on Windows 10, so drift treats an absent row as
+    // skipped with a reason, never permanent drift.
+    let smt_unpark = if max { (1, 1) } else { (0, 0) };
+    // Cache-aware unpark policies: a module is the logical
+    // processors sharing one L2 cache, a complex those sharing
+    // one last-level cache. 0 no preference (the plain Windows
+    // default in every built-in plan), 1 round robin among
+    // modules/complexes, 2 sequential, one module/complex at a
+    // time. Provisioned hybrid systems store module round robin
+    // plugged in and sequential on battery in Balanced, and
+    // round robin on both sources in High performance. Maximum
+    // mirrors that High performance pair for both rows, so
+    // returning parallel threads spread over separate cache
+    // domains first, each with its own cache and bandwidth,
+    // instead of packing into one shared cache while other
+    // domains stay parked. Efficient mirrors the provisioned
+    // Balanced module pair and applies the same shape to the
+    // complex row: round robin plugged in, sequential on
+    // battery, so returning work fills one cache domain before
+    // waking the next and the rest may stay parked where each
+    // wake costs charge. Inert where cores share one cache
+    // domain; absent on Windows 10, so drift treats absent
+    // rows as skipped with a reason, never permanent drift.
+    let cache_unpark = if max { (1, 1) } else { (1, 2) };
+    // Interrupt steering: which processors device interrupts are
+    // routed to. 0 Default, 1 Any processor, 2 Any unparked
+    // processor with time delay, 3 Any unparked processor,
+    // 4 Lock interrupt routing, 5 Processor 0, 6 Processor 1.
+    // A leftover pin to one processor piles every device
+    // interrupt onto a single core while the rest sit idle, a
+    // classic source of stutter under storage, network and GPU
+    // load. Maximum plugged in routes to any processor, so
+    // interrupt work spreads over the whole machine where power
+    // is free; on battery it routes to any unparked processor,
+    // so an interrupt never wakes a parked core just to service
+    // it. Efficient routes to any unparked processor plugged
+    // in, and on battery adds the time delay, so a brief
+    // interrupt burst is absorbed by the awake cores before
+    // more are called back where each wake costs charge.
+    // Locking the routing and pinning to processor 0 or 1 are
+    // never used, and Default is never left in place. Applies
+    // on desktops too; drift treats an absent row as skipped
+    // with a reason, never permanent drift.
+    let interrupt_steering = if max { (1, 3) } else { (3, 2) };
+    // Utility distribution: whether the parking engine spreads
+    // movable load evenly across the unparked processors when it
+    // predicts how much work each one will carry and how many
+    // cores are needed. 0 Disabled, 1 Enabled. Microsoft
+    // documents it as a power-efficiency optimization that can
+    // lower requested frequencies for reasonably steady work,
+    // enabled by default in Balanced for some processors, and
+    // recommends disabling it for workloads with high activity
+    // bursts or work that quickly and randomly shifts across
+    // processors, where the even-spread prediction under-reads
+    // the burst. Maximum plugged in disables it, so bursty
+    // work is judged on its real per-core load; on battery it
+    // stays enabled, so steady work still lowers requested
+    // frequencies where each wake costs charge. Efficient
+    // enables it on both sources, where steady-state saving
+    // is the point. The parking distribution threshold above
+    // only applies while this is enabled, so Maximum plugged
+    // in deliberately leaves that row inert. Applies on
+    // desktops too; drift treats an absent row as skipped
+    // with a reason, never permanent drift.
+    let utility_distribution = if max { (0, 1) } else { (1, 1) };
+    // WPS minimum efficiency score: the minimum efficiency
+    // score for a core to be considered efficient/small for
+    // WPS, 0-255, and a value of 0 disables the policy.
+    // Windows ships 0 in every built-in plan on both sources,
+    // so which cores count as efficient is decided by the
+    // hardware classes and the scheduling policies above, not
+    // by a score threshold. A leftover nonzero threshold from
+    // a tweak pack reclassifies cores by that score instead,
+    // which can quietly fight the scheduling and parking
+    // policies this table sets. Both modes keep the Windows
+    // value, policy disabled, on both sources. New since
+    // Windows 10 21H2 and absent on Windows 10, so drift
+    // treats an absent row as skipped with a reason, never
+    // permanent drift. Applies on desktops too.
+    let wps_efficiency_score = (0, 0);
+    // E-core floor when P-cores wake: the performance-state
+    // floor for class-0 (efficient) cores while class-1
+    // (performance) cores are unparked, 0-100%. Windows ships
+    // a plain default of 100 in every built-in plan on both
+    // sources, so the moment a performance core wakes, every
+    // efficient core is also held at full performance state,
+    // even for light background work; provisioned systems
+    // store 0 instead, no floor at all. Maximum plugged in
+    // keeps the Windows 100, so background threads on
+    // efficient cores never lag behind the performance cores
+    // carrying the main work while power is free; on battery
+    // it halves to 50, still responsive without holding every
+    // efficient core at full state where each wake costs
+    // charge. Efficient uses 50 plugged in and 0 on battery,
+    // the provisioned no-floor value, so efficient cores
+    // follow their own load and the energy preference instead
+    // of being dragged to full state by a waking performance
+    // core. Inert on single-class CPUs; drift treats an
+    // absent row as skipped with a reason, never permanent
+    // drift. Applies on desktops too.
+    let ecore_floor_when_p_wakes = if max { (100, 50) } else { (50, 0) };
+    // Hetero containment policy: enables or disables the
+    // containment policy for heterogeneous processor parking,
+    // the Windows mechanism that keeps parking decisions for
+    // mixed core classes inside their containment zones
+    // instead of treating every core as interchangeable.
+    // Windows ships it enabled (1) in every built-in plan on
+    // both sources. A leftover disabled value from a tweak
+    // pack turns that containment off, so parking can call
+    // back or park the wrong class against the scheduling,
+    // unpark and floor policies this table sets. Both modes
+    // keep the Windows value, enabled, on both sources; the
+    // modes differ through those policies, not by switching
+    // containment off. New since Windows 10 21H2 and absent
+    // on Windows 10, so drift treats an absent row as
+    // skipped with a reason, never permanent drift. Inert on
+    // single-class CPUs. Applies on desktops too.
+    let hetero_containment = (1, 1);
+    // Containment escape thresholds: the important-utility
+    // percentage that, once met, lets workload move out of
+    // the efficiency containment zone to the hybrid zone,
+    // and out of the hybrid zone to no containment. Windows
+    // ships both at 0 in every built-in plan on both
+    // sources, so containment never holds workload back
+    // behind a utility bar of its own. A leftover raised
+    // threshold from a tweak pack can pin busy work inside
+    // the efficiency zone, away from the fast cores the
+    // scheduling policy chose, or pin it in the hybrid zone
+    // against the unpark policies. Both modes restore the
+    // Windows 0 on both sources; the modes differ through
+    // the scheduling, parking and preference policies, not
+    // by trapping workload in a zone. New since Windows 10
+    // 21H2 and absent on Windows 10, so drift treats absent
+    // rows as skipped with a reason, never permanent drift.
+    // Inert on single-class CPUs. Applies on desktops too.
+    let containment_escape = (0, 0);
+    // Containment busy thresholds: the busy percentage that
+    // must be met when Windows calculates the containment
+    // cross from the efficiency zone to the hybrid zone, and
+    // from the hybrid zone to no containment. Windows ships
+    // both at 0 in every built-in plan on both sources, so
+    // crossing out of a zone never waits on a busy bar of its
+    // own, on top of the utility escape bars above. A
+    // leftover raised threshold from a tweak pack can hold
+    // workload in the efficiency or hybrid zone until the
+    // cores are far busier than the scheduling policy needs,
+    // pinning busy work away from the fast cores it chose.
+    // Both modes restore the Windows 0 on both sources; the
+    // modes differ through the scheduling, parking and
+    // preference policies, not by gating a zone cross. New
+    // since Windows 10 21H2 and absent on Windows 10, so
+    // drift treats absent rows as skipped with a reason,
+    // never permanent drift. Inert on single-class CPUs.
+    // Applies on desktops too.
+    let containment_busy = (0, 0);
+    // Thread architecture class limits: the lower and upper
+    // processor architecture class a long-running or
+    // short-running thread may run on. Windows ships the
+    // full range in every built-in plan on both sources,
+    // lower 0 and upper 255, so no core class is excluded
+    // by a hard limit; the scheduling policies above only
+    // prefer a class, and every core stays available when
+    // real load arrives. A leftover narrowed range from a
+    // tweak pack can bar long work from the fast cores or
+    // short bursts from the efficient cores outright,
+    // against those preferences, in either mode. Both
+    // modes restore the full Windows range on both
+    // sources for both thread kinds. New since Windows 10
+    // 21H2 and absent on Windows 10, so drift treats
+    // absent rows as skipped with a reason, never
+    // permanent drift. Inert on single-class CPUs.
+    // Applies on desktops too.
+    let thread_arch_lower = (0, 0);
+    let thread_arch_upper = (255, 255);
+    // Processor restriction count: the restriction
+    // processor count for a thread QoS class. Windows
+    // ships 0 in every built-in plan on both sources, so
+    // no restriction count is in force; the scheduling
+    // and parking policies above decide which cores work
+    // runs on. A leftover nonzero count from a tweak
+    // pack can restrict that thread class against those
+    // policies in either mode. Both modes restore the
+    // Windows 0 on both sources. New since Windows 10
+    // 21H2 and absent on Windows 10, so drift treats an
+    // absent row as skipped with a reason, never
+    // permanent drift. Applies on desktops too.
+    let restriction_count = (0, 0);
+    // Processor resource priority, one copy per core class:
+    // Windows ships 100 percent in every built-in plan on
+    // both sources for all three copies, so no core class
+    // carries a lowered resource priority. A leftover
+    // lowered value from a tweak pack can deprioritise a
+    // whole core class against the scheduling, parking
+    // and preference policies above in either mode. Both
+    // modes restore the Windows 100 on both sources for
+    // every class. New since Windows 10 21H2 and absent
+    // on Windows 10, so drift treats absent rows as
+    // skipped with a reason, never permanent drift. The
+    // class-1 copy is marked, so non-hybrid CPUs skip it
+    // with a reason; the class-2 copy follows the other
+    // class-2 rows. Applies on desktops too.
+    let resource_priority = (100, 100);
+    // Device idle policy: chooses whether devices integrated with the
+    // kernel power manager's idle detection use their performance idle
+    // timeouts (0) or their conservation idle timeouts (1) while the
+    // system is running. It invents no timeout of its own and never
+    // disables device idle; it only picks which driver-provided set
+    // applies. Windows defaults: High performance 0/0, Balanced 0 AC /
+    // 1 DC, Power saver 1/1. Maximum mirrors High performance on both
+    // sources, so a device is never powered down early under work
+    // that is about to return to it. Efficient mirrors Balanced:
+    // performance timeouts plugged in, where the saving is worth
+    // nothing, and conservation timeouts on battery, where an idle
+    // device should stop costing charge sooner. The Power saver
+    // plugged-in value is never used. Drift treats an absent row as
+    // skipped with a reason, never permanent drift.
+    let device_idle = if max { (0, 0) } else { (0, 1) };
+    // Integrated graphics power plan, where the driver exposes
+    // one in the plan (Intel integrated graphics): 0 maximum
+    // battery life, 1 balanced, 2 maximum performance. It only
+    // governs the integrated GPU; per-app GPU preference still
+    // decides which GPU an app runs on, and a discrete GPU is
+    // untouched. Maximum plugged in uses maximum performance,
+    // so the desktop, video and light 3D on the integrated GPU
+    // never sit in a leftover battery-life state while power is
+    // free, and balanced on battery, where the integrated GPU
+    // is usually the display GPU and maximum battery life can
+    // stutter the interface. Efficient uses balanced plugged
+    // in, the value systems ship with, and maximum battery
+    // life on battery, where the integrated GPU is a steady
+    // drain and the saving pays. Machines without the row
+    // (other integrated graphics, discrete-only desktops)
+    // skip it: drift treats an absent row as skipped with a
+    // reason, never permanent drift. Applies on desktops too.
+    let igpu_plan = if max { (2, 1) } else { (1, 0) };
     let s = |name, subgroup, setting, v: (u32, u32), class1, why| PowerSetting {
         name,
         subgroup,
@@ -617,6 +1835,21 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
         ac: v.0,
         dc: v.1,
         class1,
+        class2: false,
+        portable_only: false,
+        why,
+    };
+    // Class-2 copy of a processor row: same value as the other core
+    // classes, marked so a system without the row (Windows 10) skips
+    // it with a reason instead of failing or drifting forever.
+    let c2 = |name, subgroup, setting, v: (u32, u32), why| PowerSetting {
+        name,
+        subgroup,
+        setting,
+        ac: v.0,
+        dc: v.1,
+        class1: false,
+        class2: true,
         portable_only: false,
         why,
     };
@@ -627,40 +1860,171 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
         ac: v.0,
         dc: v.1,
         class1,
+        class2: false,
         portable_only: true,
         why,
     };
     vec![
         s("CPU min E-cores %", SUB_PROCESSOR, "893dee8e-2bef-41e0-89c6-b55d0929964c", (5, 5), false, "Why: idle floor stays low in both modes; a high floor is heat, not speed"),
         s("CPU min P-cores %", SUB_PROCESSOR, "893dee8e-2bef-41e0-89c6-b55d0929964d", (5, 5), true, "Why: idle floor stays low in both modes; a high floor is heat, not speed"),
+        c2("CPU min class-2 cores %", SUB_PROCESSOR, "893dee8e-2bef-41e0-89c6-b55d0929964e", (5, 5), "Why: Windows 11 exposes a third processor efficiency class, and its idle floor stays low in both modes like the other classes; a high floor is heat, not speed, and no core class is left on a leftover floor"),
         s("CPU max E-cores %", SUB_PROCESSOR, "bc5038f7-23e0-4960-96da-33abaf5935ec", cpu_max, false, "Why: ceiling stays 100; boost mode is the single heat lever, not a stacked cap"),
         s("CPU max P-cores %", SUB_PROCESSOR, "bc5038f7-23e0-4960-96da-33abaf5935ed", cpu_max, true, "Why: ceiling stays 100; boost mode is the single heat lever, not a stacked cap"),
+        c2("CPU max class-2 cores %", SUB_PROCESSOR, "bc5038f7-23e0-4960-96da-33abaf5935ee", cpu_max, "Why: the third efficiency class ceiling stays 100 like the other classes; boost mode is the single heat lever, not a stacked cap, and no core class is left capped by a leftover value"),
         s("Boost mode", SUB_PROCESSOR, "be337238-0d82-4146-a960-4f3749d470c7", boost, false, "Why: Maximum aggressive plugged in, enabled on battery; Efficient enabled on AC, off on battery where boost heat costs most"),
         s("EPP E-cores", SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", epp, false, "Why: performance bias only where power is free; never pinned to 100, responsiveness kept"),
         s("EPP P-cores", SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6864", epp, true, "Why: performance bias only where power is free; never pinned to 100, responsiveness kept"),
+        c2("EPP class-2 cores", SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6865", epp, "Why: the third efficiency class follows the same energy preference as the other classes, performance bias only where power is free and never pinned to 100, so no core class keeps a leftover preference that fights the mode"),
         s("Parking min E-cores %", SUB_PROCESSOR, "0cc5b647-c1df-4637-891a-dec35c318583", park_e, false, "Why: no parking plugged in for latency; idle cores may park on battery or in Efficient"),
         s("Parking min P-cores %", SUB_PROCESSOR, "0cc5b647-c1df-4637-891a-dec35c318584", park_p, true, "Why: P-cores awake plugged in; park first when saving, they cost the most power"),
         s("Hetero parking policy", SUB_PROCESSOR, "7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5", hetero, false, "Why: hybrid CPUs only matter here; Efficient parks by core class, Maximum does not"),
-        s("Scheduling policy", SUB_PROCESSOR, "93b8b6dc-0698-4d1c-9ee4-0644e900c85d", sched, false, "Why: work goes to fast cores for Maximum, efficient cores for Efficient"),
+        s("Soft park latency us", SUB_PROCESSOR, "97cfac41-2217-47eb-992d-618b1977c907", soft_park_latency, false, "Why: Maximum disables soft parking on both sources, as Windows ships it in every plan, so a parked core is never handed work until it is properly unparked and a leftover large latency value can never put latency-sensitive work on a parked core; Efficient allows a soft-parked core to be used for work that can tolerate 1000 microseconds, the provisioned Windows value, so latency-tolerant work does not pay to unpark another core where each wake costs charge, and a value above that provisioned point is never used"),
+        s("Scheduling policy", SUB_PROCESSOR, "93b8b6dc-0698-4d1c-9ee4-0644e900c85d", sched, false, "Why: long-running work goes to fast cores for Maximum, efficient cores for Efficient"),
+        s("Short thread scheduling", SUB_PROCESSOR, "bae08b81-2d5e-4688-ad6a-13243356654b", short_sched, false, "Why: short latency-sensitive bursts prefer fast cores in Maximum and plugged-in Efficient, so input and UI stay snappy while long work saves; Efficient on battery prefers efficient cores, so a brief burst does not wake a parked performance core, and no core class is ever excluded"),
         s("Cooling policy", SUB_PROCESSOR, "94d3a615-a899-4ac5-ae2b-e4d8f634367f", cool, false, "Why: Maximum cools actively before slowing; Efficient slows first, fans stay quiet, curve always automatic"),
         s("Boost policy %", SUB_PROCESSOR, "45bcc044-d885-43e2-8605-ee0ec6e96b59", boost_pol, false, "Why: boost bias matches the power source, full only plugged in"),
         s("Idle disable", SUB_PROCESSOR, "5d76a2ca-e8c0-402f-a133-2158492d58ad", (0, 0), false, "Why: guardrail, CPU idle states always allowed so heat can leave"),
+        s("Idle state maximum", SUB_PROCESSOR, "9943e905-9a30-4ec1-9b99-44dd3b76f7a2", idle_state_max, false, "Why: guardrail, zero means no cap on how deep an idle core may sink in either mode on either source, so a leftover latency tweak that capped cores at a shallow idle state can never leave an idle machine burning power and heat; the idle thresholds above still decide how deep a core actually goes, so Maximum plugged in still wakes fast"),
+        s("Idle promote threshold %", SUB_PROCESSOR, "7b224883-b3cc-4d79-819f-8374152cbe7c", idle_promote, false, "Why: Maximum plugged in keeps the shallow-idle threshold, so a briefly idle core does not sink into a deep idle state and pay wake latency on the next burst; battery and Efficient let idle cores sink deeper where the saving pays, and the deepest-saving threshold is never used"),
+        s("Idle demote threshold %", SUB_PROCESSOR, "4b92d758-5a24-4851-a470-815d78aee119", idle_demote, false, "Why: Maximum plugged in returns a core to a lighter idle state early, so returning work wakes fast; battery and Efficient stay deeper longer where the saving pays, and the gap below the promote threshold stops a core bouncing between idle states"),
+        s("Idle time check us", SUB_PROCESSOR, "c4581c31-89ab-4597-8e2b-9c9cab440e6b", idle_time_check, false, "Why: Maximum plugged in re-checks idle states after 30 ms instead of the Windows 50 ms, so a returning burst demotes a core to a lighter idle state sooner and never waits on a leftover 200 ms spacing; battery and Efficient keep the Windows spacing, so cores do not bounce between idle states where each wake costs charge"),
+        s("Idle threshold scaling", SUB_PROCESSOR, "6c2993b0-8f48-481f-bcc6-00dd2742aa06", idle_scaling, false, "Why: Maximum and plugged-in Efficient keep idle thresholds exact as set, never rescaled by the current speed, so returning work wakes from the intended shallow idle; Efficient on battery enables scaling, as Windows Power Saver does, so at lower speeds idle cores sink deeper sooner where the saving pays"),
+        s("CPU autonomous mode", SUB_PROCESSOR, "8baa4a8a-14c6-4451-8e8b-14bdbd197537", autonomous_mode, false, "Why: guardrail, the processor picks its own performance state through the fast hardware path in both modes on both sources, so the energy performance preference values above actually take effect instead of being silently ignored after a previous tweak"),
+        s("Autonomous window us", SUB_PROCESSOR, "cfeda3d0-7697-4566-a922-a9086cd49dfa", autonomous_window, false, "Why: Maximum plugged in averages load over a short 10 ms window, so a real burst is answered at once and a leftover window of seconds can never leave the processor reacting late; battery and Efficient use 30 ms, and Efficient on battery 60 ms, so brief spikes do not buy heat where the saving pays, and zero is never used"),
+        s("Perf increase E-cores %", SUB_PROCESSOR, "06cadf0e-64ed-448a-8927-ce7bf90eb35d", perf_inc, false, "Why: where the OS picks the performance state instead of the hardware, Maximum plugged in ramps up at 30% busy so real load is answered early, while battery and Efficient wait for heavier load before buying heat; on autonomous systems this row is inert and the hardware path governs"),
+        s("Perf increase P-cores %", SUB_PROCESSOR, "06cadf0e-64ed-448a-8927-ce7bf90eb35e", perf_inc, true, "Why: where the OS picks the performance state instead of the hardware, Maximum plugged in ramps up at 30% busy so real load is answered early, while battery and Efficient wait for heavier load before buying heat; on autonomous systems this row is inert and the hardware path governs"),
+        s("Perf decrease E-cores %", SUB_PROCESSOR, "12a0ab44-fe28-4fa9-b3bd-4b64f44960a6", perf_dec, false, "Why: Maximum plugged in holds its performance state until the core is nearly idle at 10% busy, while battery and Efficient step down sooner where the saving pays; the gap below the increase threshold is hysteresis, so the state never oscillates around one load level"),
+        s("Perf decrease P-cores %", SUB_PROCESSOR, "12a0ab44-fe28-4fa9-b3bd-4b64f44960a7", perf_dec, true, "Why: Maximum plugged in holds its performance state until the core is nearly idle at 10% busy, while battery and Efficient step down sooner where the saving pays; the gap below the increase threshold is hysteresis, so the state never oscillates around one load level"),
+        s("Perf increase policy E-cores", SUB_PROCESSOR, "465e1f50-b610-473a-ab58-00d1077dc418", perf_inc_pol, false, "Why: where the OS picks the performance state, Maximum plugged in ramps to the ideal state biased toward responsiveness, so bursts are answered fast without pinning the highest state on every ramp; Efficient on battery steps up one state at a time, so a brief burst does not buy a jump in heat"),
+        s("Perf increase policy P-cores", SUB_PROCESSOR, "465e1f50-b610-473a-ab58-00d1077dc419", perf_inc_pol, true, "Why: where the OS picks the performance state, Maximum plugged in ramps to the ideal state biased toward responsiveness, so bursts are answered fast without pinning the highest state on every ramp; Efficient on battery steps up one state at a time, so a brief burst does not buy a jump in heat"),
+        s("Perf decrease policy E-cores", SUB_PROCESSOR, "40fbefc7-2e9d-4d25-a185-0cfd8574bac6", perf_dec_pol, false, "Why: Maximum plugged in steps down one state at a time, so clocks do not drop away under work that is about to return; everywhere else the state returns straight to ideal, and the lowest-state Rocket drop is never used, so a returning burst never starts from the floor"),
+        s("Perf decrease policy P-cores", SUB_PROCESSOR, "40fbefc7-2e9d-4d25-a185-0cfd8574bac7", perf_dec_pol, true, "Why: Maximum plugged in steps down one state at a time, so clocks do not drop away under work that is about to return; everywhere else the state returns straight to ideal, and the lowest-state Rocket drop is never used, so a returning burst never starts from the floor"),
+        s("Perf check interval ms", SUB_PROCESSOR, "4d2b0152-7d5c-498b-88e2-34345392a2c5", perf_check, false, "Why: guardrail, Windows re-checks the processor speed and core parking every 15 ms for Maximum plugged in and 30 ms otherwise, so a leftover latency tweak cannot leave ramping and unparking waiting seconds between decisions; the check itself is cheap, and slower is sluggish, not saving"),
+        s("Perf increase time E-cores", SUB_PROCESSOR, "984cf492-3bed-4488-a8f9-4286c97bf5aa", perf_inc_time, false, "Why: where the OS picks the performance state, increases are spaced one check interval apart in Maximum and two for Efficient on battery, so a real burst ramps within 60 ms instead of the 600 ms Power Saver spacing, while brief spikes on battery buy less heat"),
+        s("Perf increase time P-cores", SUB_PROCESSOR, "984cf492-3bed-4488-a8f9-4286c97bf5ab", perf_inc_time, true, "Why: where the OS picks the performance state, increases are spaced one check interval apart in Maximum and two for Efficient on battery, so a real burst ramps within 60 ms instead of the 600 ms Power Saver spacing, while brief spikes on battery buy less heat"),
+        s("Perf decrease time E-cores", SUB_PROCESSOR, "d8edeb9b-95cf-4f95-a73c-b061973693c8", perf_dec_time, false, "Why: Maximum plugged in waits two check intervals between step-downs, so a brief dip does not drop clocks under work that is about to return; everywhere else one interval, so idle periods still step down promptly where the saving pays"),
+        s("Perf decrease time P-cores", SUB_PROCESSOR, "d8edeb9b-95cf-4f95-a73c-b061973693c9", perf_dec_time, true, "Why: Maximum plugged in waits two check intervals between step-downs, so a brief dip does not drop clocks under work that is about to return; everywhere else one interval, so idle periods still step down promptly where the saving pays"),
+        s("Perf history E-cores", SUB_PROCESSOR, "7d24baa7-0b84-480f-840c-1b0743c00f5f", perf_history, false, "Why: utility is averaged over this many check intervals before Windows decides to ramp, so Maximum uses the latest interval only on both sources and a burst is seen at the next check instead of being averaged away by a leftover count of seconds; Efficient plugged in does the same, and on battery averages three intervals, 90 ms, so a shorter spike does not buy heat while real load still crosses at once"),
+        s("Perf history P-cores", SUB_PROCESSOR, "7d24baa7-0b84-480f-840c-1b0743c00f60", perf_history, true, "Why: on hybrid CPUs performance-core utility is averaged over this many check intervals, so Maximum uses the latest interval only and a burst on the fast cores is seen at the next check; Efficient on battery averages three intervals, 90 ms, so a brief spike does not spike the costly cores, and a leftover count that averages seconds of history is never left in place"),
         s("Freq cap E-cores MHz", SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e100", (0, 0), false, "Why: guardrail, clears any leftover frequency cap from other tools"),
         s("Freq cap P-cores MHz", SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e101", (0, 0), true, "Why: guardrail, clears any leftover frequency cap from other tools"),
+        c2("Freq cap class-2 cores MHz", SUB_PROCESSOR, "75b0ae3f-bce0-45a7-8c89-c9611c25e102", (0, 0), "Why: guardrail, clears any leftover frequency cap on the third core class Windows 11 exposes, as Windows ships it at zero in every plan, so no core class stays capped in MHz while the others run free and boost mode stays the single heat lever"),
         s("Parking max E-cores %", SUB_PROCESSOR, "ea062031-0e34-4ff1-9b6d-eb1059334028", (100, 100), false, "Why: guardrail, every core can wake when real load arrives"),
         s("Parking max P-cores %", SUB_PROCESSOR, "ea062031-0e34-4ff1-9b6d-eb1059334029", (100, 100), true, "Why: guardrail, every core can wake when real load arrives"),
-        s("Standby timeout s", SUB_SLEEP, "29f6c1db-86da-48c5-9fdb-f2b67b1f44da", standby, false, "Why: never-sleep only plugged in; on battery even Maximum sleeps, Efficient sooner"),
-        s("Monitor timeout s", SUB_VIDEO, "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", monitor, false, "Why: screen stays only plugged in; the panel is the biggest battery cost"),
+        s("Parking increase time", SUB_PROCESSOR, "2ddd5a84-5a71-437e-912a-db0b8c788732", park_inc_time, false, "Why: Maximum unparks more cores after one check interval plugged in and two on battery, so a burst that needs cores back never waits on a leftover parking delay; Efficient keeps the Windows 90 ms spacing, so brief spikes do not wake cores for nothing"),
+        s("Parking decrease time", SUB_PROCESSOR, "dfd10d17-d5eb-45dd-877a-9a34ddd15c82", park_dec_time, false, "Why: cores stay awake about 300 ms after a burst in Maximum and plugged-in Efficient, so the next burst finds them ready instead of paying to wake them again; Efficient on battery parks sooner, where idle cores should stop costing charge"),
+        s("P-core unpark spacing", SUB_PROCESSOR, "4009efa7-e72d-4cba-9edf-91084ea8cbc3", hetero_inc_time, true, "Why: on hybrid CPUs another performance core may come into use after one check interval in Maximum and plugged-in Efficient, as Windows ships it, so parallel work that needs fast cores never waits on a leftover delay; Efficient on battery waits two intervals, so a brief spike does not wake another costly performance core"),
+        s("P-core park spacing", SUB_PROCESSOR, "7f2492b6-60b1-45e5-ae55-773f8cd5caec", hetero_dec_time, true, "Why: on hybrid CPUs performance cores stay in use about 300 ms after demand drops in Maximum and plugged-in Efficient, matching the general parking hold, so the next burst finds them ready instead of paying to wake them again; Efficient on battery lets them leave after about 150 ms, where idle performance cores should stop costing charge sooner"),
+        s("Parking overutilization %", SUB_PROCESSOR, "943c8cb6-6f93-4227-ad87-e9a3feec08d1", park_overutil, false, "Why: Maximum calls parked cores back once a core is 60% busy plugged in and 75% on battery, so a burst gets help before it saturates; Efficient keeps the Windows 85% point on both sources, and the 90% Power Saver point is never used, so returning work never waits on a nearly saturated core"),
+        s("Parking increase policy", SUB_PROCESSOR, "c7be0679-2817-4d69-9d02-519a537ed0c6", park_inc_pol, false, "Why: Maximum unparks as many cores as the burst needs on both sources, so returning work never drips back one core at a time; Efficient does the same plugged in and wakes one eighth of the cores at a time on battery, so a brief spike wakes a share that scales with the machine instead of every core"),
+        s("Parking decrease policy", SUB_PROCESSOR, "71021b41-c749-4d21-be74-a00f335d582b", park_dec_pol, false, "Why: Maximum parks one core at a time, so cores do not all leave at once under work that is about to return; Efficient parks as many as are no longer needed, so idle cores stop costing charge promptly, and parking every core at once is never used"),
+        s("Parking headroom %", SUB_PROCESSOR, "f735a673-2066-4f80-a0c5-ddee0cf1bf5d", park_headroom, false, "Why: an extra core unparks when even the least busy awake core passes this point, so Maximum plugged in keeps the Windows 20% point and parallel work gets another core early instead of queueing behind a leftover near-100 threshold; on battery and in Efficient the awake set must be genuinely busy first, and the 80% Power Saver point is never used"),
+        s("Parking concurrency %", SUB_PROCESSOR, "2430ab6f-a520-44a2-9601-f7f23b5134b1", park_concurrency, false, "Why: the awake core count covers this share of recent activity, so Maximum keeps regularly needed cores unparked at 90% plugged in and 75% on battery instead of waking them again for every burst; Efficient uses 75% plugged in and the Windows 50% on battery, so idle cores park where the saving pays, and 100%, which would resist parking even when idle, is never used"),
+        s("Parking distribution %", SUB_PROCESSOR, "4bdaf4e9-d103-46d7-a5f0-6280121616ef", park_distribution, false, "Why: load is spread as if each core carried this share, so Maximum at 50% plugged in and 75% on battery keeps a wider set of cores unparked for parallel work instead of concentrating on a few while returning threads wait to wake the rest; Efficient at 75% plugged in and 90% on battery carries the same load on fewer cores so the rest may park and save, and zero and 100, the spread-everywhere and concentrate-fully extremes, are never used"),
+        s("Utility distribution", SUB_PROCESSOR, "e0007330-f589-42ed-a401-5ddb10e785d3", utility_distribution, false, "Why: Maximum plugged in disables utility distribution, so bursty work that shifts quickly across processors is judged on its real per-core load instead of an even-spread prediction that under-reads the burst and lowers requested frequencies; on battery and in Efficient it stays enabled, so steady work spreads across the unparked cores and requested frequencies can drop where the saving pays"),
+        s("WPS efficiency score", SUB_PROCESSOR, "5ba7419a-295c-4b02-841b-66799388d6da", wps_efficiency_score, false, "Why: guardrail, the score threshold that decides which cores count as efficient or small stays disabled as Windows ships it in every plan, so a leftover threshold can never reclassify cores by score and fight the scheduling and parking policies above; the hardware core classes decide instead, in both modes on both sources"),
+        s("E-core floor when P-cores wake %", SUB_PROCESSOR, "fddc842b-8364-4edc-94cf-c17f60de1c80", ecore_floor_when_p_wakes, false, "Why: when a performance core wakes, Maximum plugged in holds efficient cores at the Windows full performance floor so background work never lags behind, halved on battery; Efficient halves it plugged in and removes the floor on battery, so efficient cores follow their own load instead of being dragged to full state where each wake costs charge"),
+        s("Hetero containment", SUB_PROCESSOR, "60fbe21b-efd9-49f2-b066-8674d8e9f423", hetero_containment, false, "Why: guardrail, hetero containment for mixed core classes stays enabled in both modes on both sources as Windows ships it in every plan, so parking decisions stay inside their containment zones and a leftover disabled value can never make parking call back or park the wrong class against the scheduling and unpark policies above"),
+        s("Efficiency containment escape %", SUB_PROCESSOR, "6ece9e1f-b6dd-42bf-b1b7-5a512b10c092", containment_escape, false, "Why: guardrail, the utility bar for workload to leave the efficiency containment zone stays at the Windows zero in both modes on both sources, so busy work is never pinned away from the fast cores the scheduling policy chose by a leftover raised threshold"),
+        s("Hybrid containment escape %", SUB_PROCESSOR, "12fd031f-53d2-4bf4-ac6d-c699fc9538c7", containment_escape, false, "Why: guardrail, the utility bar for workload to leave the hybrid containment zone stays at the Windows zero in both modes on both sources, so work is never trapped in a containment zone against the scheduling and unpark policies by a leftover raised threshold"),
+        s("Efficiency containment busy %", SUB_PROCESSOR, "69439b22-221b-4830-bd34-f7bcece24583", containment_busy, false, "Why: guardrail, the busy threshold for calculating the containment cross from the efficiency zone to the hybrid zone stays at the Windows zero in both modes on both sources, so workload crossing toward the fast cores never waits on a leftover busy bar the scheduling policy never asked for"),
+        s("Hybrid containment busy %", SUB_PROCESSOR, "6788488b-1b90-4d11-8fa7-973e470dff47", containment_busy, false, "Why: guardrail, the busy threshold for calculating the containment cross from the hybrid zone to no containment stays at the Windows zero in both modes on both sources, so work leaving containment is never held back by a leftover busy bar against the scheduling and unpark policies"),
+        s("Long thread arch lower", SUB_PROCESSOR, "43f278bc-0f8a-46d0-8b31-9a23e615d713", thread_arch_lower, false, "Why: guardrail, the lowest processor architecture class long-running threads may use stays at the Windows zero in both modes on both sources, so a leftover raised lower limit can never bar long work from a whole core class against the scheduling preference"),
+        s("Long thread arch upper", SUB_PROCESSOR, "bf903d33-9d24-49d3-a468-e65e0325046a", thread_arch_upper, false, "Why: guardrail, the highest processor architecture class long-running threads may use stays at the Windows 255 in both modes on both sources, so a leftover lowered upper limit can never bar long work from the fast cores the scheduling policy chose"),
+        s("Short thread arch lower", SUB_PROCESSOR, "53824d46-87bd-4739-aa1b-aa793fac36d6", thread_arch_lower, false, "Why: guardrail, the lowest processor architecture class short-running threads may use stays at the Windows zero in both modes on both sources, so a leftover raised lower limit can never force every brief burst onto the costly cores against the short-thread preference"),
+        s("Short thread arch upper", SUB_PROCESSOR, "828423eb-8662-4344-90f7-52bf15870f5a", thread_arch_upper, false, "Why: guardrail, the highest processor architecture class short-running threads may use stays at the Windows 255 in both modes on both sources, so a leftover lowered upper limit can never bar input and other latency bursts from the fast cores"),
+        s("Processor restriction count", SUB_PROCESSOR, "1a98ad09-af22-42ca-8e61-f0a5802c270a", restriction_count, false, "Why: guardrail, the processor restriction count for thread QoS stays at the Windows zero in both modes on both sources, as Windows ships it in every plan, so a leftover count can never restrict that thread class against the scheduling and parking policies above"),
+        s("Resource priority E-cores %", SUB_PROCESSOR, "603fe9ce-8d01-4b48-a968-1d706c28fd5c", resource_priority, false, "Why: guardrail, processor resource priority stays at the Windows 100% in both modes on both sources, as Windows ships it in every plan, so a leftover lowered value can never deprioritise a whole core class against the scheduling and parking policies above"),
+        s("Resource priority P-cores %", SUB_PROCESSOR, "603fe9ce-8d01-4b48-a968-1d706c28fd5d", resource_priority, true, "Why: guardrail, on hybrid CPUs the performance-core resource priority stays at the Windows 100% in both modes on both sources, as Windows ships it in every plan, so the fast cores the scheduling policy chose are never deprioritised by a leftover lowered value"),
+        c2("Resource priority class-2 cores %", SUB_PROCESSOR, "603fe9ce-8d01-4b48-a968-1d706c28fd5e", resource_priority, "Why: guardrail, the third core class Windows 11 exposes keeps the Windows 100% resource priority in both modes on both sources, as Windows ships it in every plan, so no core class is left deprioritised by a leftover lowered value while the others run at full priority"),
+        s("Parked perf state E-cores", SUB_PROCESSOR, "447235c7-6a8d-4cc0-8e24-9eaf70b96e2b", parked_perf, false, "Why: Maximum plugged in holds a parked core at the lightest performance state, the maximum target frequency, so when parallel work calls it back it resumes at once instead of ramping from the floor; on battery and in Efficient plugged in the Windows no-preference value stands, and Efficient on battery uses the deepest state, the minimum target frequency, so parked cores cost the least charge"),
+        s("Parked perf state P-cores", SUB_PROCESSOR, "447235c7-6a8d-4cc0-8e24-9eaf70b96e2c", parked_perf, true, "Why: on hybrid CPUs Maximum plugged in holds a parked performance core at the lightest performance state, so it resumes at full target frequency when called back; Efficient on battery uses the deepest state, so parked performance cores, the costly ones, sit at the minimum target frequency where the saving pays"),
+        s("SMT unpark policy", SUB_PROCESSOR, "b28a6829-c5f7-444e-8f61-10e24e85c532", smt_unpark, false, "Why: Maximum unparks one physical core per returning thread first, so parallel work spreads over whole cores instead of queueing on SMT sibling threads that share one core while other cores stay parked; Efficient keeps the Windows core-group value, so fewer physical cores wake where each wake costs charge, and sequential sibling-first unparking is never used"),
+        s("Module unpark policy", SUB_PROCESSOR, "b0deaf6b-59c0-4523-8a45-ca7f40244114", cache_unpark, false, "Why: Maximum unparks round robin among L2 cache modules on both sources, as provisioned High performance systems do, so returning parallel threads spread over separate cache domains first, each with its own cache and bandwidth, instead of packing into one shared L2 while other modules stay parked; Efficient does the same plugged in and unparks sequentially on battery, as provisioned Balanced systems do, so returning work fills one module before waking the next and the rest may stay parked where each wake costs charge"),
+        s("Complex unpark policy", SUB_PROCESSOR, "b669a5e9-7b1d-4132-baaa-49190abcfeb6", cache_unpark, false, "Why: Maximum unparks round robin among last-level cache complexes on both sources, so returning parallel threads spread over separate cache domains first instead of packing into one shared cache while other complexes stay parked; Efficient does the same plugged in and unparks sequentially on battery, so returning work fills one complex before waking the next and the rest may stay parked where each wake costs charge"),
+        s("Interrupt steering", SUB_INTSTEER, "2bfc24f9-5ea2-4801-8213-3dbae01aa39d", interrupt_steering, false, "Why: Maximum plugged in routes device interrupts to any processor, so storage, network and graphics interrupt work spreads over the whole machine instead of piling onto one pinned core while the rest sit idle; on battery and in Efficient plugged in interrupts go to any unparked processor, so one never wakes a parked core just to service it, and Efficient on battery adds a time delay, so a brief interrupt burst is absorbed by the awake cores before more are called back where each wake costs charge; locking the routing or pinning interrupts to processor 0 or 1 is never used"),
+        s("P-core initial perf %", SUB_PROCESSOR, "1facfc65-a930-4bc5-9f38-504ec097bbc0", pcore_initial_perf, true, "Why: a performance core woken from parking starts at full speed in Maximum and plugged-in Efficient, so the burst that called it back is answered at once instead of waiting through a ramp from the Windows half-speed start; Efficient on battery keeps the half-speed start, where a wake means real load that can ramp while saving the start-up heat"),
+        s("Latency hint E-cores %", SUB_PROCESSOR, "619b7505-003b-4e82-b7a6-4dd29c300971", latency_hint_e, false, "Why: a mouse release, touch gesture or Enter press hints that latency-sensitive work is coming, so Maximum and plugged-in Efficient raise performance to 99% at once and input never waits on the normal ramp; Efficient on battery raises to 75%, still snappy without spiking every core to full on each click, and zero, which ignores the hints entirely, is never used"),
+        s("Latency hint P-cores %", SUB_PROCESSOR, "619b7505-003b-4e82-b7a6-4dd29c300972", latency_hint_p, true, "Why: on hybrid CPUs a latency hint raises performance cores to 99% in Maximum and plugged-in Efficient, matching provisioned hybrid systems instead of the plain half-speed value; Efficient on battery keeps 50%, where short bursts prefer efficient cores and a hint should not spike the costly cores, and zero is never used"),
+        c2("Latency hint class-2 cores %", SUB_PROCESSOR, "619b7505-003b-4e82-b7a6-4dd29c300973", latency_hint_p, "Why: the third core class Windows 11 exposes answers a latency hint like the performance cores, 99% in Maximum and plugged-in Efficient instead of the plain Windows half-speed value, while Efficient on battery keeps 50% so a click never spikes every core class to full where each wake costs charge, and zero is never used"),
+        s("Latency hint EPP E-cores %", SUB_PROCESSOR, "4b70f900-cdd9-4e66-aa26-ae8417f98173", latency_hint_epp_e, false, "Why: while a latency hint is active the energy preference leans to performance instead of the Windows full-saving value that fights the hint, fully in Maximum and one step from the steady preference in Efficient, so a click or Enter press is answered by the hardware path at once and the lean ends with the hint"),
+        s("Latency hint EPP P-cores %", SUB_PROCESSOR, "4b70f900-cdd9-4e66-aa26-ae8417f98174", latency_hint_epp_p, true, "Why: on hybrid CPUs a latency hint leans performance cores fully to performance in Maximum and one step in plugged-in Efficient; Efficient on battery keeps the steady saving lean, where short bursts prefer efficient cores and a hint should not spike the costly cores, and the Windows full-saving value is never used"),
+        c2("Latency hint EPP class-2 cores %", SUB_PROCESSOR, "4b70f900-cdd9-4e66-aa26-ae8417f98175", latency_hint_epp_p, "Why: while a latency hint is active the third core class leans to performance like the performance cores, fully in Maximum and one step in plugged-in Efficient, instead of the Windows full-saving value that fights the hint; Efficient on battery keeps the steady saving lean, and the full-saving value is never used"),
+        s("Latency hint unpark E-cores %", SUB_PROCESSOR, "616cdaa5-695e-4545-97ad-97dc2d1bdd88", latency_hint_unpark, false, "Why: while a mouse, touch or Enter latency hint is active, Maximum plugged in keeps every core unparked so the work the hint precedes never waits for parked cores to be called back; on battery and in Efficient the Windows half stays unparked, enough to answer input and parallel interface work at once while the rest may stay parked where each wake costs charge, and zero is never used"),
+        s("Latency hint unpark P-cores %", SUB_PROCESSOR, "616cdaa5-695e-4545-97ad-97dc2d1bdd89", latency_hint_unpark, true, "Why: on hybrid CPUs a latency hint keeps every performance core unparked in Maximum plugged in and half of them otherwise, matching provisioned hybrid systems instead of the plain zero value, so a click or Enter press never waits on parked performance cores and a leftover tweak can never leave a hint waking none of them"),
+        s("Duty cycling", SUB_PROCESSOR, "4e4450b3-6179-4e91-b8f1-5bb9938f81a1", duty_cycling, false, "Why: guardrail, duty cycling caps performance by forcing the processor idle for slices of time, so it stays disabled in both modes on both sources as Windows ships it in every plan; performance and idle states scale smoothly where duty cycling only stutters, and Efficient saves through the preference, parking and idle states instead"),
+        s("Allow throttle states", SUB_PROCESSOR, "3b04d4fd-1cc7-4f23-ab1c-d1337819c4bb", throttle_states, false, "Why: Maximum plugged in turns legacy throttle states off, so stop-clock throttling below the normal performance states can never cap or chop work while power is free, while idle states still let heat leave; on battery and in Efficient they stay Automatic as Windows ships them, used only when power efficient, and forced On is never used"),
+        s("Standby timeout s", SUB_SLEEP, "29f6c1db-86da-48c5-9fdb-f2b67b1f44da", standby, false, "Why: Maximum plugged in follows your sleep timer, never by default; on battery it follows your battery sleep timer inside the 30 minute guardrail, so even Maximum always sleeps on battery; Efficient follows your plugged-in and battery sleep timers, never on neither source"),
+        s("Monitor timeout s", SUB_VIDEO, "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", monitor, false, "Why: Maximum plugged in follows your screen-off timer, never by default, independent of sleep; on battery it follows your battery screen timer inside the 10 minute guardrail, because the panel is the biggest battery cost; Efficient follows your plugged-in and battery screen timers"),
+        s("Adaptive display timeout", SUB_VIDEO, "90959d22-d6a1-49b9-af93-bce885ad335b", adaptive_display, false, "Why: input shortly after the screen turns off proves the user is still there, so Maximum and plugged-in Efficient let Windows extend the display timeout instead of repeatedly blanking on a present user; Efficient on battery keeps the timeout exact, because the panel is the biggest battery cost"),
+        s("Allow display requests", SUB_VIDEO, "a9ceb8da-cd46-44fb-a98b-02af69de4623", app_keep_awake, false, "Why: guardrail, a video player or presentation can keep the screen from dimming or turning off mid-playback in both modes on both sources, so work the user explicitly started is never blanked by a leftover tweak; the display timeout still governs every idle minute nobody asked to keep"),
+        s("Lock screen timeout s", SUB_VIDEO, "8ec4b3a5-6868-48c2-be75-4f3044be88a7", lock_display, false, "Why: a locked machine has nobody using it, so the lock screen turns off in 5 minutes plugged in for Maximum and 60 seconds otherwise, never staying lit forever wasting power and showing notifications to anyone walking past"),
         s("Disk timeout s", SUB_DISK, "6738e2c4-e8a5-4a42-b16a-e040e769756e", disk, false, "Why: minutes, not seconds; spin-down pays slowly and wake latency is real"),
+        s("Disk maximum power %", SUB_DISK, "51dea550-bb38-4bc4-991b-eacf37be5ec8", disk_max_power, false, "Why: guardrail, the disk maximum power level stays at 100% in both modes on both sources, as Windows ships it, so a leftover lowered ceiling can never cap storage speed under real work; Efficient saves when the disk is idle through its timeout and link settings, not by slowing it while it works and stretching the job out"),
+        s("Disk burst ignore s", SUB_DISK, "80e3c60e-bb94-4ad8-bbe0-0d3195efc663", disk_burst_ignore, false, "Why: Maximum never spins the disk down, so no disk activity is ignored on either source and a leftover large value can never change how activity counts; Efficient mirrors the Windows Balanced pair, nothing ignored plugged in and the shipped 30 second allowance on battery, never more, so aggressive spin-down on battery stays bounded"),
+        s("AHCI link power", SUB_DISK, "0b2d69d7-a2a1-449c-9680-f91c70521c60", ahci_link, false, "Why: Maximum plugged in keeps SATA links Active so storage never pays a wake-up delay; idle-link saving steps up only on battery or in Efficient, and the deepest DEVSLP state is never used, so wake stalls stay out"),
+        s("AHCI adaptive idle ms", SUB_DISK, "dab60367-53fe-4fbc-825e-521d069d2456", ahci_adaptive, false, "Why: Maximum plugged in keeps the SATA link to the shallow partial state only, and on battery waits 1 second of true idle before the deeper slumber state, so bursty storage work never pays the slow slumber wake between short pauses; Efficient waits 100 ms on both sources, so the saving arrives promptly without slumbering on every brief gap between I/O"),
+        s("Primary NVMe idle ms", SUB_DISK, "d639518a-e56d-4345-8af2-b9f32fb26109", nvme_primary, false, "Why: Maximum waits 1 second plugged in and 200 ms on battery before the NVMe drive starts sleeping, so bursty work does not pay wake latency after every short pause; Efficient keeps the Windows 200/100 ms defaults where the saving pays, and zero is never used"),
+        s("Secondary NVMe idle ms", SUB_DISK, "d3d55efd-c1ff-424e-9dc3-441be7833010", nvme_secondary, false, "Why: Maximum waits 5 seconds plugged in and 2 seconds on battery before deeper NVMe idle, so a second drive or a longer pause stays responsive; Efficient keeps the Windows 2000/1000 ms defaults, and a truly idle drive still sleeps within seconds in both modes"),
+        s("Primary NVMe latency ms", SUB_DISK, "fc95af4d-40e7-4b6d-835a-56d131dbc80e", nvme_primary_latency, false, "Why: Maximum caps the NVMe wake budget at 15 ms on both sources, so an idle drive only picks a shallow sleep state and the first work after a pause never waits on a deep wake; Efficient keeps the Windows 15/50 ms defaults where the saving pays, and zero is never used, so idle saving is bounded, not blocked"),
+        s("Secondary NVMe latency ms", SUB_DISK, "dbc9e238-6de9-49e3-92cd-8c2b4946b472", nvme_secondary_latency, false, "Why: Maximum caps the deeper NVMe wake budget at 50 ms, so a longer idle still cannot pick a state whose wake stalls returning work; Efficient keeps the Windows 100 ms default on both sources, and the 200 ms Power Saver depth is never used"),
+        s("NVMe idle background work", SUB_DISK, "fc7372b6-ab2d-43ee-8797-15e9841f2cca", nvme_noppme, false, "Why: plugged in, an idle NVMe drive may briefly exceed its idle power cap to finish its own background work such as trim, as Windows ships it in every plan, so maintenance never competes with returning work or waits on a leftover Off; on battery the idle cap is never exceeded, so a sleeping drive cannot spend charge above its idle budget"),
         s("Hibernate timeout s", SUB_SLEEP, "9d7815a6-7ee4-497e-8888-515a05f02364", hibernate, false, "Why: hibernate after standby so a sleeping machine stops draining"),
         s("Wake timers", SUB_SLEEP, "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d", wake, false, "Why: important wakes only on AC for updates; nothing wakes it on battery"),
+        s("Unattended sleep timeout s", SUB_SLEEP, "7bc4a2f9-d8fc-4469-b07b-33eb785aaca0", unattended, false, "Why: after a wake nobody is sitting at, Maximum on AC never re-sleeps mid-update; on battery both modes sleep again in 5 minutes so a wake in a bag cannot drain or heat"),
+        s("Hybrid sleep", SUB_SLEEP, "94ac6d29-73ce-41a6-809f-6363ba21b47e", hybrid_sleep, false, "Why: plugged in, sleep also saves the session to disk so a power cut cannot lose it; on battery off, so a closed lid sleeps at once with no long disk write"),
+        s("Allow Away Mode", SUB_SLEEP, "25dfa149-5dd1-4736-b5ab-e8a37b5b8187", away_mode, false, "Why: guardrail, Away Mode is a legacy half-awake state with the screen off but the machine still running; disabled in both modes on both sources, so sleep always means sleep and no program can keep a bagged machine draining and heating"),
+        s("Remote files sleep", SUB_SLEEP, "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d", remote_open_sleep, false, "Why: Maximum blocks automatic sleep while any remote network file is open on either source, and Efficient does the same plugged in, so a shared-folder session is never cut by the idle timer; Efficient on battery lets the machine sleep when open remote files are unchanged since opening, so a forgotten share cannot drain charge, while a changed remote file blocks automatic sleep in every mode on every source"),
+        s("Password on wake", SUB_NONE, "0e796bdb-100d-47d6-a2d5-f7d2daa51f51", password_on_wake, false, "Why: guardrail, waking from sleep asks for sign-in in both modes on both sources, so an opened lid never hands an open session to whoever picked the machine up; it is the Windows default a previous tweak may have left off"),
+        s("Allow standby states", SUB_SLEEP, "abfc2519-3608-4c2a-94ea-171b0ed546ab", allow_standby, false, "Why: guardrail, real sleep states stay available in both modes on both sources, so lid close, timers and the power button enter fast sleep instead of falling back to slow hibernate-only behaviour a previous tweak may have forced"),
+        s("Allow system requests", SUB_SLEEP, "a4b195f5-8225-47d8-8012-9d41369786e2", app_keep_awake, false, "Why: guardrail, a download, render, backup or stream can ask idle sleep to wait until the work finishes, in both modes on both sources, so a leftover tweak never cuts work the user explicitly started; the sleep timer still governs every idle minute nobody asked to keep"),
+        s("Execution request timeout s", SUB_IDLE_RESILIENCY, "3166bc41-7e98-4e03-b34e-ec0f5f2b218e", exec_request, false, "Why: in Modern Standby, an app holding an execution-required request keeps the machine out of the deepest standby state while its background work finishes; Maximum waits indefinitely plugged in and the Windows 300 seconds on battery, as Windows ships it, so started work is never cut by a leftover zero that disables such requests, while Efficient bounds the wait to 600 seconds plugged in and 120 on battery, so a stuck request can never hold a bagged machine out of deep standby draining and heating"),
+        s("Disconnected standby mode", SUB_NONE, "68afb2d9-ee95-47a8-8f50-4115088073b1", disconnected_standby, false, "Why: guardrail, disconnected standby stays Normal in both modes on both sources, as Windows ships it, so a leftover Aggressive value can never make standby behave more aggressively than either mode asked for; Efficient saves through its bounded sleep, hibernate and wake timers instead"),
+        s("Power plan type", SUB_NONE, "245d8541-3943-4422-b025-13a784f679b7", plan_type, false, "Why: guardrail, the plan keeps the Balanced personality in both modes on both sources, as the Balanced scheme both modes are built from ships it, so a leftover High performance or Power saver label can never make Windows, drivers and apps apply derived defaults that fight the mode, and Modern Standby machines, which only allow Balanced or Balanced-derived plans, keep working; the explicit settings in this table, not the label, do the performance and the saving"),
+        s("IO coalescing timeout ms", SUB_IDLE_RESILIENCY, "c36f0eb4-2988-4a70-8eee-0884fc2c2433", io_coalescing, false, "Why: pending IO in standby may be stored up and completed together for this long instead of waking the machine for each piece; plugged in nothing is ever deferred in either mode, as Windows ships it, Efficient keeps the shipped 60 seconds on battery so standby stays in deep idle longer where each wake costs charge, and Maximum bounds the battery wait to 10 seconds so background sync still completes promptly, with a leftover value above the shipped minute never used"),
         p("Lid action", SUB_BUTTONS, "5ca83367-6e45-459f-a27b-476b1d01c936", lid, false, "Why: lid do-nothing only plugged in and docked; on battery closed always sleeps, no heat in a bag"),
-        p("Energy Saver threshold %", SUB_ENERGYSAVER, "e69653ca-cf7f-4f05-aa73-cb833fa90ad4", es, false, "Why: never on AC; Maximum guard at low battery, Efficient from half charge"),
+        p("Lid open action", SUB_BUTTONS, "99ff10e7-23b1-4c07-a9d1-5c3206d741b4", lid_open, false, "Why: guardrail, opening the lid turns the display on in both modes on both sources, as Windows ships it, so returning to the machine never meets a black screen that looks dead; a closed lid in a bag cannot trigger it, and sign-in on wake still guards the session"),
+        s("Power button action", SUB_BUTTONS, "7648efa3-dd9c-4e3e-b566-50f929386280", button_sleep, false, "Why: a short press sleeps, so an accidental press can never shut the machine down or cut the session; shutdown stays a deliberate Start menu click"),
+        s("Sleep button action", SUB_BUTTONS, "96996bc0-ad50-47ec-923b-6f41874dd9eb", button_sleep, false, "Why: the sleep button only ever sleeps, never hibernates or shuts down by surprise"),
+        s("Forced shutdown", SUB_BUTTONS, "833a6b62-dfa4-46d1-82f8-e09e34d029d6", forced_shutdown, false, "Why: guardrail, forced shutdown stays off in both modes on both sources, so if a button or lid action is ever set to shut down, it is a normal shutdown that lets open documents save or prompt instead of a forced one that discards unsaved work a previous tweak may have armed"),
+        s("Start menu power button", SUB_BUTTONS, "a7066653-8d6c-40a8-910e-a1f54b84c7e5", start_button, false, "Why: guardrail, the Start menu power button shuts down in both modes on both sources, because the physical buttons only sleep and this deliberate click is the one real shutdown path; a leftover Sleep or Hibernate value would leave a machine believed off merely sleeping, draining and heating in a bag, and with forced shutdown off it stays a normal shutdown that lets open documents save or prompt"),
+        p("Energy Saver threshold %", SUB_ENERGYSAVER, "e69653ca-cf7f-4f05-aa73-cb833fa90ad4", es, false, "Why: never on AC; Maximum guard at the level chosen in Settings, 20% battery by default, Efficient at its chosen level, half charge by default"),
         p("Energy Saver brightness %", SUB_ENERGYSAVER, "13d09884-f74e-474a-a852-b6bde8ad03a8", (100, 100), false, "Why: no double-dim on top of the plan brightness already chosen"),
         p("Plan brightness %", SUB_VIDEO, "aded5e82-b909-4619-9949-f5d71dac0bcb", bright, false, "Why: bright plugged in, bounded on battery where the panel drains most"),
+        p("Dim display after s", SUB_VIDEO, "17aaa29b-8b43-4b94-aafe-35f64daaf1ee", dim_after, false, "Why: dims halfway to screen-off so an idle panel stops draining at full brightness, and warns before it turns off; never dims where the screen never turns off"),
+        p("Dimmed brightness %", SUB_VIDEO, "f1fbfde2-a960-4165-9f88-50667911ce96", dim_level, false, "Why: Efficient on battery dims to the level chosen in Settings, 40% by default and bounded to 20-60% so it is never near-black and never so high the dim saves nothing, and every dim value is capped below the normal brightness for that source so an idle screen can never brighten instead of dimming"),
+        p("Adaptive brightness", SUB_VIDEO, "fbd9aa66-9553-4097-ba44-ed6e9d65eab8", adaptive_brightness, false, "Why: Maximum keeps brightness exact with no sensor fighting the plan; Efficient follows room light on battery only, so a dark room dims the panel and saves charge"),
+        s("Advanced Color quality bias", SUB_VIDEO, "684c3e69-a4f7-4014-8754-d45179a56167", advanced_color_bias, false, "Why: Maximum biases an Advanced Color display to visual quality on both sources, so HDR and wide-gamut work never sit in a leftover battery-life bias; Efficient keeps visual quality plugged in and biases to battery life only on battery, where the panel pipeline is a steady drain"),
+        s("Presence dim after s", SUB_PRESENCE, "cf8c6097-12b8-4279-bbdd-44601ee5209d", presence_dim, false, "Why: where a presence sensor dims the screen when you look away, Maximum waits 30 seconds plugged in and 15 on battery so a brief look at notes or a second screen never dims work, while Efficient waits 15 seconds plugged in and keeps the Windows 5 seconds on battery where the panel drains charge; zero is never used, so adaptive dimming the user turned on is never defeated"),
+                s("Presence display off after s", SUB_PRESENCE, "ee16691e-6ab3-4619-bb48-1c77c9357e5a", presence_display, false, "Why: where a presence sensor turns the display off when you look away, it waits well past the dim timeout first, 120 seconds plugged in and 60 on battery in Maximum and 60 plugged in and 30 on battery in Efficient, so the screen dims as a warning long before it goes dark and a long look at notes or a second screen never blanks work, while a lit panel nobody is watching still stops draining charge; zero is never used, so the feature you turned on is never defeated or made instant"),
+        s("Presence away dim after s", SUB_PRESENCE, "a79c8e0e-f271-482d-8f8a-5db9a18312de", presence_away_dim, false, "Why: where a presence sensor reports you have left, the screen dims sooner than for a mere look away, 15 seconds plugged in and 10 on battery in Maximum and 10 plugged in and 5 on battery in Efficient, because nobody is there to read it, while still waiting long enough that a sensor misreading a still user never dims work instantly; zero is never used, so the feature you turned on is never defeated"),
+        s("Presence away display off after s", SUB_PRESENCE, "0a7d6ab6-ac83-4ad1-8282-eca5b58308f3", presence_away_display, false, "Why: where a presence sensor reports you have left, the display turns fully off well past the away dim first, 60 seconds plugged in and 30 on battery in Maximum and 30 plugged in and 15 on battery in Efficient, sooner than the look-away timeout because nobody is watching, so a lit panel in an empty room stops draining charge while the dim still warns a misread still user long before it goes dark; zero is never used, so the feature you turned on is never defeated or made instant"),
         s("USB selective suspend", SUB_USB, "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", usb, false, "Why: off plugged in so peripherals never drop; on when saving, idle ports cost power"),
+        s("USB 3 link power", SUB_USB, "d4e98f31-5ffe-4ce1-be31-1b38b384c009", usb3_link, false, "Why: Maximum plugged in keeps USB 3 links awake so storage, audio and input never drop or stutter; saving steps up only on battery or in Efficient, and never to maximum, whose aggressive timeouts cause disconnects"),
+        s("USB hub suspend timeout ms", SUB_USB, "0853a681-27c8-4100-a2fd-82013e970683", usb_hub_timeout, false, "Why: Maximum waits 5 seconds of true idle plugged in and 1 second on battery before a USB hub may suspend, so bursty audio, input and storage behind a hub or dock never pay a hub wake or drop between short pauses; Efficient waits 1 second plugged in and 100 ms on battery, so the saving arrives promptly without suspending on every brief gap, and zero is never used"),
         s("PCIe link state", SUB_PCIE, "ee12f906-d277-404b-b6da-e5fa1a576df5", pcie, false, "Why: off plugged in for GPU/NVMe latency; moderate saving otherwise, never maximum"),
         s("Wi-Fi power saving", SUB_WIFI, "12bbebe6-58d6-4636-95bb-3217ef867c1a", wifi, false, "Why: full speed plugged in; medium on battery, maximum saving risks ping and drops"),
+        s("Device idle policy", SUB_NONE, "4faab71a-92e5-4726-b531-224559672d19", device_idle, false, "Why: Maximum uses the performance device idle timeouts on both sources, so a device is never powered down early under work that is about to return to it; Efficient does the same plugged in and uses the conservation timeouts on battery, where an idle device should stop costing charge sooner, and device idle itself is never disabled"),
+        s("Integrated graphics plan", SUB_IGPU, "3619c3f2-afb2-4afc-b0e9-e7fef372de36", igpu_plan, false, "Why: Maximum plugged in sets the integrated graphics power plan to maximum performance where the driver exposes one, so the desktop, video and light 3D on the integrated GPU never sit in a leftover maximum-battery-life state while power is free, and balanced on battery, where it is usually the display GPU; Efficient uses balanced plugged in and maximum battery life on battery, where the integrated GPU is a steady drain; per-app GPU preference still decides which GPU an app runs on and a discrete GPU is untouched"),
+        s("Video playback quality bias", SUB_MULTIMEDIA, "10778347-1370-4ee0-8bbd-33bdacaade49", video_bias, false, "Why: performance bias wherever quality is the point; power-saving bias only for Efficient on battery, where long video playback drains the charge"),
+        s("When playing video", SUB_MULTIMEDIA, "34c7b99f-9a6d-4b3c-8dc7-b6693b78cef4", video_playing, false, "Why: Maximum plugged in optimizes video quality, balanced on battery; Efficient balances plugged in and optimizes power savings only on battery"),
+        s("When sharing media", SUB_MULTIMEDIA, "03680956-93bc-4294-bba6-4e0f09bb717f", media_sharing, false, "Why: Maximum plugged in prevents idle sleep so streaming or sharing is never cut mid-session; on battery and in Efficient the machine may sleep, so sharing never keeps a bagged laptop awake draining, and legacy Away Mode is never used"),
+        s("Background slideshow", SUB_DESKTOP, "309dce9b-bef4-4119-9921-a851fb12f0f4", slideshow, false, "Why: never turns a slideshow on; Maximum lets a chosen slideshow rotate on both sources, Efficient pauses it on battery only, where wallpaper churn saves nothing and costs charge"),
+        // Battery guardrails, same in both modes: warn early, never yank the
+        // session at low charge, warn once more at the reserve level, and
+        // at critical charge hibernate so work survives with near-zero
+        // drain. The ladder stays ordered, chosen low level (10-30%) above
+        // reserve 7% above critical 5%, so each warning lands before the
+        // next step instead of all at once. The critical level never goes
+        // below 5%: a worn battery gauge reads high, and a lower floor
+        // risks an abrupt power cut with unsaved work.
+        p("Low battery level %", SUB_BATTERY, "8183ba9a-e910-48da-8769-14ae6dc1170a", low_battery, false, "Why: guardrail, warning at the level chosen in Settings, 10% by default and never later than 10%, leaves time to plug in or save work; a fast-draining or worn battery can ask for the warning earlier, up to 30%"),
+        p("Low battery warning", SUB_BATTERY, "bcded951-187b-4d05-bccc-f7e51960c258", (1, 1), false, "Why: guardrail, the low-battery warning is always shown"),
+        p("Low battery action", SUB_BATTERY, "d8742dcb-3e6a-4b3c-b3fe-374623cdcf06", (0, 0), false, "Why: guardrail, low charge warns only; the session is never cut at the warning level"),
+        p("Reserve battery level %", SUB_BATTERY, "f3c5027d-cd16-4930-aa6b-90db844a8f00", (7, 7), false, "Why: guardrail, a final reserve warning at 7% between the low warning and the 5% critical hibernate, so the last chance to plug in or save is never silently skipped"),
+        p("Critical battery level %", SUB_BATTERY, "9a66d8d7-4ff7-4ef9-b5a2-5a326ca2a469", (5, 5), false, "Why: guardrail, never below 5%; a worn gauge reads high and a lower floor risks abrupt power loss"),
+        p("Critical battery warning", SUB_BATTERY, "5dbb7c9f-38e9-40d2-9749-4f8a0e9f640f", (1, 1), false, "Why: guardrail, the critical-battery warning is always shown, so the 5% hibernate never arrives without a visible last warning a previous tweak may have silenced"),
+        p("Critical battery action", SUB_BATTERY, "637ea02f-bbcb-4015-8e2c-a1c7b9c0b546", (2, 2), false, "Why: guardrail, critical charge hibernates so work survives and drain stops, instead of sleep drain or shutdown loss"),
     ]
 }
 
@@ -958,6 +2322,64 @@ pub struct RegWrite {
     pub label: String,
 }
 
+/// MMCSS settings key, as Microsoft documents it. One shared constant
+/// for the write plan and the rollback allowlist, so the two can never
+/// drift apart and make the app reject its own backup.
+pub const MMCSS_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+
+/// Processor scheduling key holding Win32PrioritySeparation. Shared
+/// the same way as MMCSS_KEY: the write plan and the rollback
+/// allowlist must never drift apart.
+pub const PRIORITY_CONTROL_KEY: &str = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
+
+/// Per-app GPU preference key. Shared the same way: the platform layer
+/// writes it, the rollback allowlist must accept it.
+pub const GPU_PREF_KEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+
+/// Global DirectX graphics switches value in the same key: one
+/// semicolon list holding several independent flags (windowed-games
+/// flip model, Auto HDR, variable refresh rate), so it must always
+/// be merged, never overwritten whole.
+pub const DIRECTX_GLOBAL_VALUE: &str = "DirectXUserGlobalSettings";
+
+/// Merge the windowed-games flip-model flag into the current
+/// DirectXUserGlobalSettings string. Microsoft documents the
+/// Optimizations for windowed games switch as moving DirectX 10/11
+/// windowed and borderless games from the legacy blt presentation
+/// model to the flip model, reducing frame latency and enabling
+/// Auto HDR and variable refresh rate on supported displays; the
+/// switch is stored as SwapEffectUpgradeEnable=1 in this string,
+/// and a per-app opt-out in Settings still overrides it. Every
+/// other flag already in the string (Auto HDR, variable refresh
+/// rate, anything a newer Windows adds) is kept exactly, in order;
+/// only this one flag is set, and a duplicated flag collapses to
+/// the single set value.
+pub fn merge_directx_global_settings(current: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut set = false;
+    for token in current.unwrap_or("").split(';') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let key = token.split('=').next().unwrap_or("").trim();
+        if key.eq_ignore_ascii_case("SwapEffectUpgradeEnable") {
+            if !set {
+                out.push_str("SwapEffectUpgradeEnable=1;");
+                set = true;
+            }
+        } else {
+            out.push_str(token);
+            out.push(';');
+        }
+    }
+    if !set {
+        out.push_str("SwapEffectUpgradeEnable=1;");
+    }
+    out
+}
+
 /// Which Edge policy generation applies, from the detected major version.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EdgeGen {
@@ -1026,6 +2448,86 @@ pub fn registry_plan(
             value: "AppCaptureEnabled".into(),
             val: d(0),
             label: "App capture off".into(),
+        },
+        // Windowed-games flip model on in both modes: the flip
+        // model presents frames without the legacy blt copy, so it
+        // lowers latency in Maximum and does less copy work in
+        // Efficient, and it is what lets variable refresh rate
+        // work in borderless games. The planned string is only the
+        // one flag; the platform layer merges it into the current
+        // DirectXUserGlobalSettings before writing, so Auto HDR
+        // and variable-refresh choices in the same string are
+        // never clobbered, rollback restores the whole previous
+        // string, and the per-app opt-out in Settings still wins
+        // for any game it breaks. Restart the game to take effect,
+        // as Microsoft documents.
+        RegWrite {
+            hive: "HKCU",
+            key: GPU_PREF_KEY.into(),
+            value: DIRECTX_GLOBAL_VALUE.into(),
+            val: Some(RegVal::Str("SwapEffectUpgradeEnable=1;".into())),
+            label: "Windowed games flip model on (restart game)".into(),
+        },
+        // Multimedia Class Scheduler (MMCSS) guardrails. Microsoft
+        // documents SystemResponsiveness as the CPU percentage guaranteed
+        // to low-priority tasks while multimedia threads are boosted:
+        // values below 10 clamp to 20 and 100 disables MMCSS entirely, so
+        // the common tweak values 0 and 100 never do what their guides
+        // claim. Maximum uses the documented minimum 10, Efficient the
+        // Windows 20. NetworkThrottlingIndex caps non-multimedia network
+        // traffic while MMCSS is active (default 10 packets/ms, documented
+        // range 1-70, FFFFFFFF disables the protection): Maximum raises
+        // it to the documented maximum 70 instead of disabling it, so
+        // audio keeps its protection, and Efficient restores 10. The
+        // network value takes effect after a restart, as Microsoft
+        // documents; the write and read-back still verify at once.
+        RegWrite {
+            hive: "HKLM",
+            key: MMCSS_KEY.into(),
+            value: "SystemResponsiveness".into(),
+            val: d(if max { 10 } else { 20 }),
+            label: if max {
+                "Multimedia CPU reserve 10%".into()
+            } else {
+                "Multimedia CPU reserve 20%".into()
+            },
+        },
+        RegWrite {
+            hive: "HKLM",
+            key: MMCSS_KEY.into(),
+            value: "NetworkThrottlingIndex".into(),
+            val: d(if max { 70 } else { 10 }),
+            label: if max {
+                "Network throttle cap raised (restart)".into()
+            } else {
+                "Network throttle cap default (restart)".into()
+            },
+        },
+        // Foreground scheduling guardrail. Microsoft documents
+        // Win32PrioritySeparation as a 6-bit mask (range 0x0-0x3F,
+        // default 0x2): on a workstation the default means short,
+        // variable processor intervals with foreground threads
+        // getting three times the processor time of background
+        // threads, the same behaviour the Programs choice in
+        // Performance Options sets explicitly as 0x26. The
+        // Background services choice sets 0x18 (long, fixed,
+        // equal), and the common tweak mistake of typing decimal
+        // 26 for hex 0x26 lands on 0x1A, which behaves the same
+        // long-and-fixed way, so a leftover value can quietly take
+        // the foreground share away from the window in use. Both
+        // modes are interactive modes, so both restore the
+        // documented default 2; no other value is ever written,
+        // because no other value is proven better and Efficient
+        // saves through preference and parking, not by starving
+        // the foreground. The value is read at startup, so the
+        // label names the restart; write and read-back verify at
+        // once, and rollback restores the previous value.
+        RegWrite {
+            hive: "HKLM",
+            key: PRIORITY_CONTROL_KEY.into(),
+            value: "Win32PrioritySeparation".into(),
+            val: d(2),
+            label: "Foreground scheduling default (restart)".into(),
         },
     ];
     if cfg.apply_browser_policies {
@@ -1195,10 +2697,11 @@ pub fn startup_writes(
                     val: if enable { None } else { Some(off.clone()) },
                     label: format!("Startup {}: {app}", if enable { "ON" } else { "OFF" }),
                 };
-                match w
-                    .iter_mut()
-                    .find(|x| x.hive == write.hive && x.key == write.key && x.value == write.value)
-                {
+                match w.iter_mut().find(|x| {
+                    x.hive == write.hive
+                        && x.key == write.key
+                        && x.value.eq_ignore_ascii_case(&write.value)
+                }) {
                     Some(existing) => *existing = write,
                     None => w.push(write),
                 }
@@ -1241,6 +2744,115 @@ pub fn registry_drift(
     out
 }
 
+/// Largest overlay snapshot this app can legitimately write: every
+/// processor row mirrored into both Windows 11 overlays. Derived
+/// from the table itself, so growing the table can never make the
+/// snapshot validator reject the app's own backup.
+pub fn overlay_snapshot_cap() -> usize {
+    2 * power_settings(Mode::Maximum, &Config::default())
+        .iter()
+        .filter(|s| s.subgroup == SUB_PROCESSOR)
+        .count()
+}
+
+/// Rows that may legitimately be absent on a given machine: core-class
+/// copies, optional hardware subgroups, and settings only some systems
+/// expose. One shared answer for drift, current-mode detection, apply
+/// write/verify and the overlay mirror, so an absent optional row is
+/// skipped everywhere and never reported as drift, Mixed, or an apply
+/// error that re-applying cannot fix.
+pub fn optional_absent(s: &PowerSetting) -> bool {
+    s.class1
+        || s.class2
+        || matches!(
+            s.subgroup,
+            SUB_WIFI | SUB_USB | SUB_PCIE | SUB_ENERGYSAVER | SUB_MULTIMEDIA | SUB_DESKTOP
+        )
+        || s.setting == "94ac6d29-73ce-41a6-809f-6363ba21b47e"
+        || s.setting == "96996bc0-ad50-47ec-923b-6f41874dd9eb"
+        || s.setting == "99ff10e7-23b1-4c07-a9d1-5c3206d741b4"
+        || s.setting == "fbd9aa66-9553-4097-ba44-ed6e9d65eab8"
+        || s.setting == "8ec4b3a5-6868-48c2-be75-4f3044be88a7"
+        || s.setting == "0b2d69d7-a2a1-449c-9680-f91c70521c60"
+        || s.setting == "25dfa149-5dd1-4736-b5ab-e8a37b5b8187"
+        || s.setting == "0e796bdb-100d-47d6-a2d5-f7d2daa51f51"
+        || s.setting == "abfc2519-3608-4c2a-94ea-171b0ed546ab"
+        || s.setting == "90959d22-d6a1-49b9-af93-bce885ad335b"
+        || s.setting == "a9ceb8da-cd46-44fb-a98b-02af69de4623"
+        || s.setting == "a4b195f5-8225-47d8-8012-9d41369786e2"
+        || s.setting == "d639518a-e56d-4345-8af2-b9f32fb26109"
+        || s.setting == "d3d55efd-c1ff-424e-9dc3-441be7833010"
+        || s.setting == "fc95af4d-40e7-4b6d-835a-56d131dbc80e"
+        || s.setting == "dbc9e238-6de9-49e3-92cd-8c2b4946b472"
+        || s.setting == "fc7372b6-ab2d-43ee-8797-15e9841f2cca"
+        || s.setting == "97cfac41-2217-47eb-992d-618b1977c907"
+        || s.setting == "8baa4a8a-14c6-4451-8e8b-14bdbd197537"
+        || s.setting == "06cadf0e-64ed-448a-8927-ce7bf90eb35d"
+        || s.setting == "12a0ab44-fe28-4fa9-b3bd-4b64f44960a6"
+        || s.setting == "465e1f50-b610-473a-ab58-00d1077dc418"
+        || s.setting == "40fbefc7-2e9d-4d25-a185-0cfd8574bac6"
+        || s.setting == "4d2b0152-7d5c-498b-88e2-34345392a2c5"
+        || s.setting == "984cf492-3bed-4488-a8f9-4286c97bf5aa"
+        || s.setting == "d8edeb9b-95cf-4f95-a73c-b061973693c8"
+        || s.setting == "7b224883-b3cc-4d79-819f-8374152cbe7c"
+        || s.setting == "4b92d758-5a24-4851-a470-815d78aee119"
+        || s.setting == "2ddd5a84-5a71-437e-912a-db0b8c788732"
+        || s.setting == "dfd10d17-d5eb-45dd-877a-9a34ddd15c82"
+        || s.setting == "943c8cb6-6f93-4227-ad87-e9a3feec08d1"
+        || s.setting == "c7be0679-2817-4d69-9d02-519a537ed0c6"
+        || s.setting == "71021b41-c749-4d21-be74-a00f335d582b"
+        || s.setting == "bae08b81-2d5e-4688-ad6a-13243356654b"
+        || s.setting == "619b7505-003b-4e82-b7a6-4dd29c300971"
+        || s.setting == "c4581c31-89ab-4597-8e2b-9c9cab440e6b"
+        || s.setting == "4b70f900-cdd9-4e66-aa26-ae8417f98173"
+        || s.setting == "4e4450b3-6179-4e91-b8f1-5bb9938f81a1"
+        || s.setting == "4faab71a-92e5-4726-b531-224559672d19"
+        || s.setting == "dab60367-53fe-4fbc-825e-521d069d2456"
+        || s.setting == "cfeda3d0-7697-4566-a922-a9086cd49dfa"
+        || s.setting == "6c2993b0-8f48-481f-bcc6-00dd2742aa06"
+        || s.setting == "3b04d4fd-1cc7-4f23-ab1c-d1337819c4bb"
+        || s.setting == "f735a673-2066-4f80-a0c5-ddee0cf1bf5d"
+        || s.setting == "2430ab6f-a520-44a2-9601-f7f23b5134b1"
+        || s.setting == "4bdaf4e9-d103-46d7-a5f0-6280121616ef"
+        || s.setting == "616cdaa5-695e-4545-97ad-97dc2d1bdd88"
+        || s.setting == "9943e905-9a30-4ec1-9b99-44dd3b76f7a2"
+        || s.setting == "447235c7-6a8d-4cc0-8e24-9eaf70b96e2b"
+        || s.setting == "b28a6829-c5f7-444e-8f61-10e24e85c532"
+        || s.setting == "7d24baa7-0b84-480f-840c-1b0743c00f5f"
+        || s.setting == "b0deaf6b-59c0-4523-8a45-ca7f40244114"
+        || s.setting == "b669a5e9-7b1d-4132-baaa-49190abcfeb6"
+        || s.setting == "2bfc24f9-5ea2-4801-8213-3dbae01aa39d"
+        || s.setting == "e0007330-f589-42ed-a401-5ddb10e785d3"
+        || s.setting == "5ba7419a-295c-4b02-841b-66799388d6da"
+        || s.setting == "fddc842b-8364-4edc-94cf-c17f60de1c80"
+        || s.setting == "60fbe21b-efd9-49f2-b066-8674d8e9f423"
+        || s.setting == "6ece9e1f-b6dd-42bf-b1b7-5a512b10c092"
+        || s.setting == "12fd031f-53d2-4bf4-ac6d-c699fc9538c7"
+        || s.setting == "69439b22-221b-4830-bd34-f7bcece24583"
+        || s.setting == "6788488b-1b90-4d11-8fa7-973e470dff47"
+        || s.setting == "43f278bc-0f8a-46d0-8b31-9a23e615d713"
+        || s.setting == "bf903d33-9d24-49d3-a468-e65e0325046a"
+        || s.setting == "53824d46-87bd-4739-aa1b-aa793fac36d6"
+        || s.setting == "828423eb-8662-4344-90f7-52bf15870f5a"
+        || s.setting == "1a98ad09-af22-42ca-8e61-f0a5802c270a"
+        || s.setting == "603fe9ce-8d01-4b48-a968-1d706c28fd5c"
+        || s.setting == "3619c3f2-afb2-4afc-b0e9-e7fef372de36"
+        || s.setting == "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d"
+        || s.setting == "833a6b62-dfa4-46d1-82f8-e09e34d029d6"
+        || s.setting == "a7066653-8d6c-40a8-910e-a1f54b84c7e5"
+        || s.setting == "80e3c60e-bb94-4ad8-bbe0-0d3195efc663"
+        || s.setting == "684c3e69-a4f7-4014-8754-d45179a56167"
+        || s.setting == "cf8c6097-12b8-4279-bbdd-44601ee5209d"
+        || s.setting == "ee16691e-6ab3-4619-bb48-1c77c9357e5a"
+        || s.setting == "a79c8e0e-f271-482d-8f8a-5db9a18312de"
+        || s.setting == "0a7d6ab6-ac83-4ad1-8282-eca5b58308f3"
+        || s.setting == "3166bc41-7e98-4e03-b34e-ec0f5f2b218e"
+        || s.setting == "51dea550-bb38-4bc4-991b-eacf37be5ec8"
+        || s.setting == "68afb2d9-ee95-47a8-8f50-4115088073b1"
+        || s.setting == "245d8541-3943-4422-b025-13a784f679b7"
+        || s.setting == "c36f0eb4-2988-4a70-8eee-0884fc2c2433"
+}
+
 /// Compare intended power values against what the plan actually holds.
 /// `read` returns (AC, DC) or None when the setting is unreadable.
 /// Class-1 (P-core) copies that are absent are skipped, never drift.
@@ -1266,9 +2878,9 @@ pub fn power_drift(
             None => {
                 if s.class1 {
                     // Absent P-core copy: never drift.
-                } else if matches!(s.subgroup, SUB_WIFI | SUB_USB | SUB_PCIE | SUB_ENERGYSAVER) {
-                    // Optional hardware subgroup this machine may not
-                    // have: skipped, not permanent drift Apply can't fix.
+                } else if optional_absent(&s) {
+                    // Optional row this machine may not have: skipped
+                    // with a reason, never permanent drift.
                     out.push(format!("Skipped: {} is not present on this system", s.name));
                 } else {
                     out.push(format!(
@@ -1287,13 +2899,66 @@ pub fn power_drift(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Maximum brightness plugged in.
     pub maximum_brightness: u32,
+    /// Maximum brightness on battery. Default 80: bounded where the
+    /// panel drains most, until the user chooses otherwise.
+    pub maximum_brightness_battery: u32,
+    /// Efficient brightness plugged in. Default 60: readable at a desk
+    /// without paying full brightness for it.
+    pub efficient_brightness_plugged: u32,
+    /// Efficient brightness on battery.
     pub efficient_brightness: u32,
     /// 0 = use detected panel maximum.
     pub maximum_refresh_hz: u32,
     pub efficient_refresh_hz: u32,
+    /// Efficient sleep timer on battery.
     pub efficient_standby_minutes: u32,
+    /// Efficient screen-off timer on battery.
     pub efficient_monitor_minutes: u32,
+    /// Efficient sleep timer plugged in. Default 30: the old derived
+    /// plugged-in value at the default battery timer, now chosen
+    /// directly. Never is not offered: Efficient always sleeps.
+    pub efficient_standby_plugged_minutes: u32,
+    /// Efficient screen-off timer plugged in. Default 10, likewise.
+    pub efficient_monitor_plugged_minutes: u32,
+    /// Maximum plugged-in timers. 0 = never, the default, so Maximum
+    /// keeps the screen on and never sleeps unless the user opts in.
+    /// Battery guardrails are fixed and never follow these values.
+    pub maximum_standby_minutes: u32,
+    pub maximum_monitor_minutes: u32,
+    /// Maximum timers on battery, inside the old fixed guardrail:
+    /// sleep 5-30 minutes, screen 1-10, defaults the old 30 and 10.
+    /// They can only end idle time sooner, never later, and never
+    /// is not offered, so even Maximum always sleeps on battery.
+    pub maximum_standby_battery_minutes: u32,
+    pub maximum_monitor_battery_minutes: u32,
+    /// Battery level where Efficient turns Energy Saver on, on battery
+    /// only. Default 50 (half charge). Clamped to the 10-50% preset
+    /// range Windows itself offers, between Never and Always: Efficient
+    /// never gives up the low-battery saving, and never runs the saver
+    /// from a full charge. The Maximum 20% guard is fixed, not a setting.
+    pub efficient_energy_saver_percent: u32,
+    /// Battery level where Maximum turns Energy Saver on, on battery
+    /// only. Default 20, the old fixed guard. Clamped to 10-30%, the
+    /// late end of the preset range Windows itself offers: Never is
+    /// not offered, so Maximum always keeps a last-charge saving, and
+    /// 30% caps it so Maximum never starts saving with plenty of
+    /// charge left. A worn battery earns the earlier end.
+    pub maximum_energy_saver_percent: u32,
+    /// Battery level where the low-battery warning appears, same in
+    /// both modes. Default 10, the old fixed level. Clamped to
+    /// 10-30%: it can only warn earlier than before, never later, and
+    /// the reserve 7% / critical 5% hibernate ladder below it is
+    /// fixed. A worn or fast-draining battery earns the earlier end.
+    pub low_battery_warning_percent: u32,
+    /// Idle dim brightness in Efficient on battery, an absolute
+    /// percentage as Windows stores it. Default 40, the old fixed
+    /// level. Clamped to 20-60%: never near-black, where alerts hide
+    /// and little more is saved, and never so high the dim saves
+    /// nothing. The table also caps it below the chosen Efficient
+    /// battery brightness, so it can never brighten an idle screen.
+    pub efficient_dimmed_brightness_percent: u32,
     pub apply_browser_policies: bool,
     pub apply_startup_apps: bool,
     pub apply_gpu_preferences: bool,
@@ -1321,11 +2986,23 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             maximum_brightness: 100,
+            maximum_brightness_battery: 80,
+            efficient_brightness_plugged: 60,
             efficient_brightness: 45,
             maximum_refresh_hz: 0,
             efficient_refresh_hz: 60,
             efficient_standby_minutes: 15,
             efficient_monitor_minutes: 5,
+            efficient_standby_plugged_minutes: 30,
+            efficient_monitor_plugged_minutes: 10,
+            maximum_standby_minutes: 0,
+            maximum_monitor_minutes: 0,
+            maximum_standby_battery_minutes: 30,
+            maximum_monitor_battery_minutes: 10,
+            efficient_energy_saver_percent: 50,
+            maximum_energy_saver_percent: 20,
+            low_battery_warning_percent: 10,
+            efficient_dimmed_brightness_percent: 40,
             apply_browser_policies: true,
             apply_startup_apps: true,
             apply_gpu_preferences: true,
@@ -1338,6 +3015,153 @@ impl Default for Config {
             high_performance_gpu_apps: Vec::new(),
             extra: toml::Table::new(),
         }
+    }
+}
+
+/// One-click starting points for the numeric Settings values.
+///
+/// A preset is only a stored set of the brightness, refresh, timer,
+/// Energy Saver levels, low-battery warning and idle dim values. It never touches the app lists, the policy
+/// switches, the update switch or vendor guidance, and it does not apply
+/// a mode or save by itself: the values land in Settings, where they can
+/// be reviewed, tweaked, saved or reverted like any other edit. Tweaking
+/// a value afterwards makes the set Custom, so the name never claims
+/// values the sliders no longer show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPreset {
+    Everyday,
+    Desk,
+    Travel,
+    Quiet,
+    Present,
+}
+
+impl SettingsPreset {
+    pub const ALL: [SettingsPreset; 5] = [
+        SettingsPreset::Everyday,
+        SettingsPreset::Desk,
+        SettingsPreset::Travel,
+        SettingsPreset::Quiet,
+        SettingsPreset::Present,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsPreset::Everyday => "Everyday",
+            SettingsPreset::Desk => "Desk",
+            SettingsPreset::Travel => "Travel",
+            SettingsPreset::Quiet => "Quiet",
+            SettingsPreset::Present => "Present",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            SettingsPreset::Everyday => "The safe defaults.",
+            SettingsPreset::Desk => "Brighter Efficient, longer plugged-in timers.",
+            SettingsPreset::Travel => "Dimmer on battery, short timers, early warnings.",
+            SettingsPreset::Quiet => "Low brightness and short timers for night use.",
+            SettingsPreset::Present => "Bright, screen stays on plugged in, battery still guarded.",
+        }
+    }
+
+    /// (brightness Maximum AC/DC, Efficient AC/DC, refresh Maximum /
+    /// Efficient, timers Maximum plugged-in sleep/screen, Maximum
+    /// battery sleep/screen, Efficient plugged-in sleep/screen,
+    /// Efficient battery sleep/screen, Efficient and Maximum Energy
+    /// Saver levels, low-battery warning level, Efficient idle dim
+    /// level on battery). Every value
+    /// stays inside the ranges
+    /// `Config::validate` allows, battery brightness never exceeds
+    /// plugged-in, and screen-off never exceeds its sleep timer.
+    fn values(self) -> ([u32; 4], [u32; 2], [u32; 8], u32, u32, u32, u32) {
+        match self {
+            SettingsPreset::Everyday => (
+                [100, 80, 60, 45],
+                [0, 60],
+                [0, 0, 30, 10, 30, 10, 15, 5],
+                50,
+                20,
+                10,
+                40,
+            ),
+            SettingsPreset::Desk => (
+                [100, 80, 70, 50],
+                [0, 60],
+                [60, 15, 30, 10, 30, 10, 30, 10],
+                30,
+                20,
+                10,
+                40,
+            ),
+            SettingsPreset::Travel => (
+                [90, 60, 50, 35],
+                [0, 60],
+                [30, 10, 15, 5, 30, 10, 10, 3],
+                50,
+                30,
+                20,
+                25,
+            ),
+            SettingsPreset::Quiet => (
+                [80, 50, 40, 30],
+                [0, 60],
+                [20, 5, 20, 5, 30, 10, 10, 3],
+                40,
+                20,
+                15,
+                20,
+            ),
+            // Presenting: bright and the screen stays on while plugged
+            // in (Maximum never, Efficient a long bounded pair), but
+            // battery keeps every guardrail — Maximum battery timers
+            // stay at the 30/10 ceiling, Efficient battery timers only
+            // stretch to 30/15, Energy Saver still starts, and the
+            // low-battery warning moves earlier so there is time to
+            // plug in mid-talk. Never indefinite on battery.
+            SettingsPreset::Present => (
+                [100, 90, 80, 70],
+                [0, 60],
+                [0, 0, 30, 10, 120, 60, 30, 15],
+                30,
+                20,
+                15,
+                50,
+            ),
+        }
+    }
+
+    pub fn apply_to(self, cfg: &mut Config) {
+        let (bright, refresh, timers, energy_saver, maximum_energy_saver, low_battery, dimmed) =
+            self.values();
+        cfg.maximum_brightness = bright[0];
+        cfg.maximum_brightness_battery = bright[1];
+        cfg.efficient_brightness_plugged = bright[2];
+        cfg.efficient_brightness = bright[3];
+        cfg.maximum_refresh_hz = refresh[0];
+        cfg.efficient_refresh_hz = refresh[1];
+        cfg.maximum_standby_minutes = timers[0];
+        cfg.maximum_monitor_minutes = timers[1];
+        cfg.maximum_standby_battery_minutes = timers[2];
+        cfg.maximum_monitor_battery_minutes = timers[3];
+        cfg.efficient_standby_plugged_minutes = timers[4];
+        cfg.efficient_monitor_plugged_minutes = timers[5];
+        cfg.efficient_standby_minutes = timers[6];
+        cfg.efficient_monitor_minutes = timers[7];
+        cfg.efficient_energy_saver_percent = energy_saver;
+        cfg.maximum_energy_saver_percent = maximum_energy_saver;
+        cfg.low_battery_warning_percent = low_battery;
+        cfg.efficient_dimmed_brightness_percent = dimmed;
+    }
+
+    /// The preset the current values match exactly, if any. Anything
+    /// else is Custom: the name follows the sliders, never the reverse.
+    pub fn matching(cfg: &Config) -> Option<SettingsPreset> {
+        SettingsPreset::ALL.into_iter().find(|preset| {
+            let mut probe = cfg.clone();
+            preset.apply_to(&mut probe);
+            &probe == cfg
+        })
     }
 }
 
@@ -1366,6 +3190,20 @@ impl Config {
         clamp(
             "efficient_brightness",
             &mut self.efficient_brightness,
+            10,
+            100,
+            &mut fixed,
+        );
+        clamp(
+            "maximum_brightness_battery",
+            &mut self.maximum_brightness_battery,
+            10,
+            100,
+            &mut fixed,
+        );
+        clamp(
+            "efficient_brightness_plugged",
+            &mut self.efficient_brightness_plugged,
             10,
             100,
             &mut fixed,
@@ -1404,6 +3242,89 @@ impl Config {
             &mut self.efficient_monitor_minutes,
             1,
             120,
+            &mut fixed,
+        );
+        // Plugged-in Efficient timers share the battery caps and the
+        // no-never floor: Efficient always ends idle time in sleep.
+        clamp(
+            "efficient_standby_plugged_minutes",
+            &mut self.efficient_standby_plugged_minutes,
+            1,
+            240,
+            &mut fixed,
+        );
+        clamp(
+            "efficient_monitor_plugged_minutes",
+            &mut self.efficient_monitor_plugged_minutes,
+            1,
+            120,
+            &mut fixed,
+        );
+        // 0 means never; the caps match the Efficient timer caps.
+        clamp(
+            "maximum_standby_minutes",
+            &mut self.maximum_standby_minutes,
+            0,
+            240,
+            &mut fixed,
+        );
+        clamp(
+            "maximum_monitor_minutes",
+            &mut self.maximum_monitor_minutes,
+            0,
+            120,
+            &mut fixed,
+        );
+        // Battery Maximum timers live inside the old guardrail:
+        // sooner is allowed, later or never is clamped back.
+        clamp(
+            "maximum_standby_battery_minutes",
+            &mut self.maximum_standby_battery_minutes,
+            5,
+            30,
+            &mut fixed,
+        );
+        clamp(
+            "maximum_monitor_battery_minutes",
+            &mut self.maximum_monitor_battery_minutes,
+            1,
+            10,
+            &mut fixed,
+        );
+        // The Windows preset range: never Never (0) in Efficient, never
+        // Always (100) either.
+        clamp(
+            "efficient_energy_saver_percent",
+            &mut self.efficient_energy_saver_percent,
+            10,
+            50,
+            &mut fixed,
+        );
+        // Earlier than 10% is never allowed: the warning can only move
+        // earlier than the old fixed level, and 30% caps the nuisance
+        // end so it never fires with a third of the charge left.
+        // The late end of the Windows preset range: never Never (0)
+        // in Maximum, never early enough to save with plenty left.
+        clamp(
+            "maximum_energy_saver_percent",
+            &mut self.maximum_energy_saver_percent,
+            10,
+            30,
+            &mut fixed,
+        );
+        clamp(
+            "low_battery_warning_percent",
+            &mut self.low_battery_warning_percent,
+            10,
+            30,
+            &mut fixed,
+        );
+        // Never near-black, never so high the dim saves nothing.
+        clamp(
+            "efficient_dimmed_brightness_percent",
+            &mut self.efficient_dimmed_brightness_percent,
+            20,
+            60,
             &mut fixed,
         );
         for (name, list) in [
@@ -1463,6 +3384,18 @@ impl Config {
                 self.efficient_brightness, self.maximum_brightness
             ));
         }
+        if self.maximum_brightness_battery > self.maximum_brightness {
+            w.push(format!(
+                "Maximum brightness on battery ({}%) is higher than plugged in ({}%).",
+                self.maximum_brightness_battery, self.maximum_brightness
+            ));
+        }
+        if self.efficient_brightness_plugged < self.efficient_brightness {
+            w.push(format!(
+                "Efficient brightness plugged in ({}%) is lower than on battery ({}%).",
+                self.efficient_brightness_plugged, self.efficient_brightness
+            ));
+        }
         if self.maximum_refresh_hz > 0 && self.efficient_refresh_hz > self.maximum_refresh_hz {
             w.push(format!(
                 "Efficient refresh ({} Hz) is higher than Maximum refresh ({} Hz).",
@@ -1481,7 +3414,42 @@ impl Config {
             }
         }
         if self.efficient_monitor_minutes > self.efficient_standby_minutes {
-            w.push("Efficient screen-off timer is longer than the standby timer, so standby will happen first.".into());
+            w.push("Efficient screen-off timer on battery is longer than the sleep timer, so sleep will happen first.".into());
+        }
+        if self.efficient_monitor_plugged_minutes > self.efficient_standby_plugged_minutes {
+            w.push("Efficient screen-off timer plugged in is longer than the sleep timer, so sleep will happen first.".into());
+        }
+        if self.efficient_standby_plugged_minutes < self.efficient_standby_minutes {
+            w.push(format!(
+                "Efficient sleep timer plugged in ({} min) is shorter than on battery ({} min).",
+                self.efficient_standby_plugged_minutes, self.efficient_standby_minutes
+            ));
+        }
+        if self.efficient_monitor_plugged_minutes < self.efficient_monitor_minutes {
+            w.push(format!(
+                "Efficient screen-off timer plugged in ({} min) is shorter than on battery ({} min).",
+                self.efficient_monitor_plugged_minutes, self.efficient_monitor_minutes
+            ));
+        }
+        if self.maximum_energy_saver_percent > self.efficient_energy_saver_percent {
+            w.push(format!(
+                "Maximum Energy Saver starts at {}% battery, earlier than Efficient at {}%.",
+                self.maximum_energy_saver_percent, self.efficient_energy_saver_percent
+            ));
+        }
+        if self.maximum_standby_minutes > 0
+            && self.maximum_monitor_minutes > self.maximum_standby_minutes
+        {
+            w.push("Maximum screen-off timer plugged in is longer than the Maximum sleep timer plugged in, so sleep will happen first.".into());
+        }
+        if self.efficient_dimmed_brightness_percent >= self.efficient_brightness {
+            w.push(format!(
+                "Efficient idle dim ({}%) is not below Efficient brightness on battery ({}%), so the dim is capped below it and saves little.",
+                self.efficient_dimmed_brightness_percent, self.efficient_brightness
+            ));
+        }
+        if self.maximum_monitor_battery_minutes > self.maximum_standby_battery_minutes {
+            w.push("Maximum screen-off timer on battery is longer than the Maximum sleep timer on battery, so sleep will happen first.".into());
         }
         w
     }
@@ -1524,11 +3492,72 @@ impl Config {
             };
         }
         field!("maximum_brightness", cfg.maximum_brightness);
+        field!("maximum_brightness_battery", cfg.maximum_brightness_battery);
+        field!(
+            "efficient_brightness_plugged",
+            cfg.efficient_brightness_plugged
+        );
         field!("efficient_brightness", cfg.efficient_brightness);
+        // Configs from before per-source brightness: derive the new
+        // values exactly as the old table computed them, so an old
+        // file changes nothing until the user moves a slider.
+        if table.get("maximum_brightness_battery").is_none() {
+            cfg.maximum_brightness_battery = cfg.maximum_brightness.clamp(10, 100).min(80);
+        }
+        if table.get("efficient_brightness_plugged").is_none() {
+            cfg.efficient_brightness_plugged = cfg.efficient_brightness.clamp(10, 100).max(60);
+        }
         field!("maximum_refresh_hz", cfg.maximum_refresh_hz);
         field!("efficient_refresh_hz", cfg.efficient_refresh_hz);
         field!("efficient_standby_minutes", cfg.efficient_standby_minutes);
         field!("efficient_monitor_minutes", cfg.efficient_monitor_minutes);
+        field!(
+            "efficient_standby_plugged_minutes",
+            cfg.efficient_standby_plugged_minutes
+        );
+        field!(
+            "efficient_monitor_plugged_minutes",
+            cfg.efficient_monitor_plugged_minutes
+        );
+        // Configs from before per-source Efficient timers: derive the
+        // plugged-in values exactly as the old table computed them
+        // (battery timer, floored at 30 sleep / 10 screen), with the
+        // battery value clamped first so no extra correction notes
+        // appear, so an old file changes nothing until a slider moves.
+        if table.get("efficient_standby_plugged_minutes").is_none() {
+            cfg.efficient_standby_plugged_minutes =
+                cfg.efficient_standby_minutes.clamp(1, 240).max(30);
+        }
+        if table.get("efficient_monitor_plugged_minutes").is_none() {
+            cfg.efficient_monitor_plugged_minutes =
+                cfg.efficient_monitor_minutes.clamp(1, 120).max(10);
+        }
+        field!("maximum_standby_minutes", cfg.maximum_standby_minutes);
+        field!("maximum_monitor_minutes", cfg.maximum_monitor_minutes);
+        field!(
+            "maximum_standby_battery_minutes",
+            cfg.maximum_standby_battery_minutes
+        );
+        field!(
+            "maximum_monitor_battery_minutes",
+            cfg.maximum_monitor_battery_minutes
+        );
+        field!(
+            "efficient_energy_saver_percent",
+            cfg.efficient_energy_saver_percent
+        );
+        field!(
+            "maximum_energy_saver_percent",
+            cfg.maximum_energy_saver_percent
+        );
+        field!(
+            "low_battery_warning_percent",
+            cfg.low_battery_warning_percent
+        );
+        field!(
+            "efficient_dimmed_brightness_percent",
+            cfg.efficient_dimmed_brightness_percent
+        );
         field!("apply_browser_policies", cfg.apply_browser_policies);
         field!("apply_startup_apps", cfg.apply_startup_apps);
         field!("apply_gpu_preferences", cfg.apply_gpu_preferences);
@@ -1543,11 +3572,23 @@ impl Config {
         field!("high_performance_gpu_apps", cfg.high_performance_gpu_apps);
         const KNOWN: &[&str] = &[
             "maximum_brightness",
+            "maximum_brightness_battery",
+            "efficient_brightness_plugged",
             "efficient_brightness",
             "maximum_refresh_hz",
             "efficient_refresh_hz",
             "efficient_standby_minutes",
             "efficient_monitor_minutes",
+            "efficient_standby_plugged_minutes",
+            "efficient_monitor_plugged_minutes",
+            "maximum_standby_minutes",
+            "maximum_monitor_minutes",
+            "maximum_standby_battery_minutes",
+            "maximum_monitor_battery_minutes",
+            "efficient_energy_saver_percent",
+            "maximum_energy_saver_percent",
+            "low_battery_warning_percent",
+            "efficient_dimmed_brightness_percent",
             "apply_browser_policies",
             "apply_startup_apps",
             "apply_gpu_preferences",
@@ -1581,25 +3622,178 @@ impl Config {
 /// One registry value captured in a rollback snapshot.
 pub type SnapshotEntry = (String, String, String, Option<RegVal>);
 
-/// Registry keys a snapshot may ever restore. A snapshot file is data on
-/// disk, not a trusted instruction: rollback must never write outside the
-/// exact set of keys this app itself writes.
-const SNAPSHOT_KEY_ALLOWLIST: &[&str] = &[
-    r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
-    r"Software\Microsoft\Windows\CurrentVersion\Search",
-    r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
-    r"Software\Microsoft\GameBar",
-    r"System\GameConfigStore",
-    r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR",
-    r"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
-    r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
-    r"Control Panel\Desktop",
-    r"SOFTWARE\Policies\Google\Chrome",
-    r"SOFTWARE\Policies\BraveSoftware\Brave",
-    r"SOFTWARE\Policies\Microsoft\Edge",
-    r"Software\Microsoft\DirectX\UserGpuPreferences",
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+/// Exact (hive, key, value, kind) tuples a snapshot may ever restore:
+/// every value this app writes today, plus the legacy values older
+/// versions wrote, so an old backup still rolls back. A snapshot file
+/// is data on disk, not a trusted instruction: rollback must never
+/// write a value name this app never wrote, in a hive it never wrote
+/// it in. Kind is the value type class the app writes ("dword",
+/// "string", "binary"); the captured old value must match that class.
+const SNAPSHOT_VALUE_ALLOWLIST: &[(&str, &str, &str, &str)] = &[
+    // Legacy values (older versions wrote these; kept restorable).
+    (
+        "HKCU",
+        r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+        "GlobalUserDisabled",
+        "dword",
+    ),
+    (
+        "HKCU",
+        r"Software\Microsoft\Windows\CurrentVersion\Search",
+        "BackgroundAppGlobalToggle",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+        "PowerThrottlingOff",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
+        "AllowGameDVR",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+        "HwSchMode",
+        "dword",
+    ),
+    ("HKCU", r"Control Panel\Desktop", "MenuShowDelay", "string"),
+    // Current write plan.
+    (
+        "HKCU",
+        r"Software\Microsoft\GameBar",
+        "AutoGameModeEnabled",
+        "dword",
+    ),
+    (
+        "HKCU",
+        r"Software\Microsoft\GameBar",
+        "AllowAutoGameMode",
+        "dword",
+    ),
+    (
+        "HKCU",
+        r"System\GameConfigStore",
+        "GameDVR_Enabled",
+        "dword",
+    ),
+    (
+        "HKCU",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR",
+        "AppCaptureEnabled",
+        "dword",
+    ),
+    ("HKLM", MMCSS_KEY, "SystemResponsiveness", "dword"),
+    ("HKLM", MMCSS_KEY, "NetworkThrottlingIndex", "dword"),
+    (
+        "HKLM",
+        PRIORITY_CONTROL_KEY,
+        "Win32PrioritySeparation",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Google\Chrome",
+        "HighEfficiencyModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Google\Chrome",
+        "MemorySaverModeSavings",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Google\Chrome",
+        "BatterySaverModeAvailability",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Google\Chrome",
+        "BackgroundModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\BraveSoftware\Brave",
+        "HighEfficiencyModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\BraveSoftware\Brave",
+        "MemorySaverModeSavings",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\BraveSoftware\Brave",
+        "BatterySaverModeAvailability",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\BraveSoftware\Brave",
+        "BackgroundModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "SleepingTabsEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "SleepingTabsTimeout",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "StartupBoostEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "BackgroundModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "EfficiencyModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "EfficiencyMode",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "BatterySaverModeAvailability",
+        "dword",
+    ),
+];
+
+/// Built-in Windows plans a snapshot must never name as created:
+/// Balanced, High performance, Power saver, Ultimate Performance.
+const BUILTIN_PLAN_GUIDS: &[&str] = &[
+    BALANCED_GUID,
+    "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+    "a1841308-3541-4fab-bc81-f71556f20b4a",
+    "e9a42b02-d5df-448d-aa00-03f14749eb61",
 ];
 
 /// Validate a rollback snapshot before anything is restored. The mode label
@@ -1611,6 +3805,7 @@ pub fn validate_snapshot(
     mode_label: &str,
     prev_active_guid: &str,
     created_plan_guid: &str,
+    created_plan_guids: &[String],
     registry: &[SnapshotEntry],
     display_hz: u32,
 ) -> Result<Option<Mode>, String> {
@@ -1625,8 +3820,14 @@ pub fn validate_snapshot(
     if prev == (0, 0, 0, [0; 8]) {
         return Err("snapshot previous-plan GUID is the zero GUID".into());
     }
-    if !created_plan_guid.is_empty() {
-        let created = parse_guid_parts(created_plan_guid)
+    // Every created-plan GUID, singular and list alike: rollback
+    // deletes these plans, so each must parse, be non-zero, differ
+    // from the previous plan, and never name a built-in Windows plan.
+    for guid_text in std::iter::once(&created_plan_guid.to_string())
+        .chain(created_plan_guids.iter())
+        .filter(|g| !g.is_empty())
+    {
+        let created = parse_guid_parts(guid_text)
             .ok_or_else(|| "snapshot created-plan GUID does not parse".to_string())?;
         if created == (0, 0, 0, [0; 8]) {
             return Err("snapshot created-plan GUID is the zero GUID".into());
@@ -1634,8 +3835,11 @@ pub fn validate_snapshot(
         if created == prev {
             return Err("snapshot created plan is also the previous plan".into());
         }
-        if created_plan_guid.eq_ignore_ascii_case(BALANCED_GUID) {
-            return Err("snapshot created plan is the Balanced plan".into());
+        if BUILTIN_PLAN_GUIDS
+            .iter()
+            .any(|builtin| guid_text.eq_ignore_ascii_case(builtin))
+        {
+            return Err("snapshot created plan is a built-in Windows plan".into());
         }
     }
     if display_hz != 0 && !(24..=480).contains(&display_hz) {
@@ -1643,26 +3847,66 @@ pub fn validate_snapshot(
             "snapshot display rate {display_hz} Hz is not a real rate"
         ));
     }
-    if registry.len() > 512 {
+    // Cap derived from the most this app can legitimately capture:
+    // startup flips (128 listed apps x 4 approval targets) + GPU pins
+    // (64 names x 8 paths) + the fixed write plan. Never write a
+    // backup the loader would reject.
+    if registry.len() > 1200 {
         return Err("snapshot holds too many registry values".into());
     }
+    let mut seen: Vec<(String, String, String)> = Vec::new();
     for (hive, key, value, old) in registry {
-        if hive != "HKCU" && hive != "HKLM" {
-            return Err(format!("snapshot hive '{hive}' is not allowed"));
-        }
-        if !SNAPSHOT_KEY_ALLOWLIST
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(key))
-        {
-            return Err(format!("snapshot key '{key}' is not on the allowlist"));
-        }
         if value.is_empty() || value.len() > 512 || value.contains('\0') {
             return Err("snapshot value name is not sane".into());
         }
-        let gpu_pref_key =
-            key.eq_ignore_ascii_case(r"Software\Microsoft\DirectX\UserGpuPreferences");
-        if gpu_pref_key && !value.to_ascii_lowercase().ends_with(".exe") {
-            return Err("snapshot GPU-preference value is not an exe path".into());
+        // No duplicate targets: a second entry for the same value
+        // could resurrect what the first entry deletes on rollback.
+        let target = (
+            hive.to_ascii_uppercase(),
+            key.to_ascii_lowercase(),
+            value.to_ascii_lowercase(),
+        );
+        if seen.contains(&target) {
+            return Err("snapshot holds a duplicate registry target".into());
+        }
+        seen.push(target);
+        let kind_ok = |kind: &str| {
+            matches!(
+                (kind, old),
+                (_, None)
+                    | ("dword", Some(RegVal::Dword(_)) | Some(RegVal::Qword(_)))
+                    | ("string", Some(RegVal::Str(_)) | Some(RegVal::ExpandStr(_)))
+                    | ("binary", Some(RegVal::Binary(_)))
+            )
+        };
+        let exact = SNAPSHOT_VALUE_ALLOWLIST.iter().any(|(h, k, v, kind)| {
+            hive.eq_ignore_ascii_case(h)
+                && key.eq_ignore_ascii_case(k)
+                && value.eq_ignore_ascii_case(v)
+                && kind_ok(kind)
+        });
+        // GPU pins: HKCU only, value is an exe path or the shared
+        // DirectX global settings string, string values only.
+        let gpu_pin = hive.eq_ignore_ascii_case("HKCU")
+            && key.eq_ignore_ascii_case(GPU_PREF_KEY)
+            && (value.to_ascii_lowercase().ends_with(".exe")
+                || value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE))
+            && kind_ok("string");
+        // Startup approval: either hive, Run/Run32 approval keys,
+        // app-name values, binary approval blobs only.
+        let startup = (hive.eq_ignore_ascii_case("HKCU") || hive.eq_ignore_ascii_case("HKLM"))
+            && (key.eq_ignore_ascii_case(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            ) || key.eq_ignore_ascii_case(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+            ))
+            && value.len() <= 128
+            && !value.contains('\\')
+            && kind_ok("binary");
+        if !exact && !gpu_pin && !startup {
+            return Err(format!(
+                "snapshot registry target '{hive} {key}\\{value}' is not one this app writes"
+            ));
         }
         match old {
             None => {}
@@ -2028,6 +4272,12 @@ pub struct Hardware {
     /// Read from the battery driver only; never touches the discrete GPU.
     #[serde(default)]
     pub discharge_watts: Option<f32>,
+    /// Battery charge power in watts while plugged in and charging,
+    /// when readable. Same battery-driver read as discharge; some
+    /// batteries report only discharging rates, then this stays None
+    /// and no charge estimate is shown instead of an invented one.
+    #[serde(default)]
+    pub charge_watts: Option<f32>,
     // ---- deeper scan fields. Every one is read from a real source or
     // left empty/None and shown as Unknown; none is guessed. ----
     /// Physical CPU cores, when the topology query answers.
@@ -2069,6 +4319,12 @@ pub struct Hardware {
     pub storage_capacity_gb: Option<u64>,
     #[serde(default)]
     pub storage_bus: String,
+    /// Free bytes available to the caller on the system volume, from
+    /// GetDiskFreeSpaceExW (quota-aware). None when unreadable, shown
+    /// as unknown and never diagnosed as a problem. Read-only: the
+    /// app never deletes files or changes cleanup settings.
+    #[serde(default)]
+    pub storage_free_bytes: Option<u64>,
     /// Battery design / full-charge capacity in mWh and cycle count.
     #[serde(default)]
     pub battery_design_mwh: Option<u32>,
@@ -2076,6 +4332,12 @@ pub struct Hardware {
     pub battery_full_mwh: Option<u32>,
     #[serde(default)]
     pub battery_cycles: Option<u32>,
+    /// Battery pack temperature in tenths of a degree Celsius, when the
+    /// battery driver reports it. Optional in the Windows battery API:
+    /// many packs never answer, then this stays None and no temperature
+    /// is invented from CPU or case sensors.
+    #[serde(default)]
+    pub battery_temperature_tenths_c: Option<i32>,
     /// Windows edition (for example "Windows 11 Pro"), empty when unknown.
     #[serde(default)]
     pub os_edition: String,
@@ -2087,7 +4349,358 @@ pub struct Hardware {
     /// Name of the power plan active at scan time, empty when unreadable.
     #[serde(default)]
     pub active_plan: String,
+    /// Hibernate state from the explicit HibernateEnabled registry
+    /// value: Some(false) only when Windows reports 0, which disables
+    /// hibernate outright; None when the value is absent or unreadable,
+    /// shown as unknown and never diagnosed as a problem.
+    #[serde(default)]
+    pub hibernate_enabled: Option<bool>,
+    /// Hibernation file type from the explicit HiberFileType registry
+    /// value: Some(true) only for the reduced type (1), which supports
+    /// Fast Startup only, never hibernate or hybrid sleep, unless a
+    /// custom HiberFileSizePercent of 40 or more makes it a full file;
+    /// Some(false) for the full type (2) or that custom size; None when
+    /// absent, unreadable or another value, shown as unknown and never
+    /// diagnosed as a problem.
+    #[serde(default)]
+    pub hiberfile_reduced: Option<bool>,
+    /// Fast Startup state from the explicit HiberbootEnabled registry
+    /// value: Some(true) when Shut Down hibernates the kernel session
+    /// instead of powering off cleanly, Some(false) for a full
+    /// power-off; None when absent or unreadable, shown as unknown.
+    /// Neither state is a problem, so it is never diagnosed; the app
+    /// never changes it.
+    #[serde(default)]
+    pub fast_startup_enabled: Option<bool>,
+    /// Sleep model from GetPwrCapabilities: Some(true) when Windows
+    /// reports the S0 low power idle model (Modern Standby), Some(false)
+    /// when it reports that model unsupported; None when the query
+    /// fails, shown as unknown. Neither model is a problem, so it is
+    /// never diagnosed; the app never changes it, and no registry
+    /// override is ever suggested.
+    #[serde(default)]
+    pub modern_standby: Option<bool>,
+    /// S3 sleep support from the same GetPwrCapabilities query:
+    /// Some(true) when the OS supports sleep state S3, Some(false)
+    /// when it does not; None when the query fails.
+    #[serde(default)]
+    pub s3_sleep: Option<bool>,
+    /// Power Throttling off switch from the explicit
+    /// PowerThrottlingOff registry value: Some(true) only for 1,
+    /// which turns Windows Power Throttling off system-wide so
+    /// background work is no longer held to the most
+    /// energy-efficient modes; Some(false) only for an explicit 0;
+    /// None when absent, unreadable or another value, shown as
+    /// unknown and never diagnosed as a problem. Read-only: the
+    /// app never writes this value in either mode.
+    #[serde(default)]
+    pub power_throttling_off: Option<bool>,
+    /// Hardware-accelerated GPU scheduling from the explicit
+    /// HwSchMode registry value: Some(true) only for 2, where a
+    /// supported GPU schedules its own work instead of the CPU;
+    /// Some(false) only for 1; None when absent, unreadable or
+    /// another value, where Windows and the driver use their
+    /// default, shown as unknown. Read-only: results vary by
+    /// GPU and driver and a change needs a restart, so neither
+    /// state is diagnosed and the app never writes this value.
+    #[serde(default)]
+    pub gpu_scheduling: Option<bool>,
+    /// Memory integrity from the explicit Enabled registry value
+    /// under DeviceGuard Scenarios: Some(true) only for 1, where
+    /// kernel mode code integrity runs in the hypervisor-protected
+    /// environment; Some(false) only for 0; None when absent,
+    /// unreadable or another value, where Windows may still enable
+    /// it by default on eligible machines, shown as unknown.
+    /// Read-only: it is a security protection with a performance
+    /// cost that is bigger on older processors, so neither state
+    /// is diagnosed, turning it off is never suggested, and the
+    /// app never writes this value.
+    #[serde(default)]
+    pub memory_integrity: Option<bool>,
+    /// Secure Boot state from the explicit UEFISecureBootEnabled
+    /// registry value: Some(true) only for 1, where Windows
+    /// reports Secure Boot enabled; Some(false) only for 0, where
+    /// Windows reports it off; None when absent, unreadable or
+    /// another value (legacy boot, unsupported firmware or an
+    /// older scan), shown as unknown and never diagnosed.
+    /// Read-only: the value reports firmware state and editing it
+    /// enables nothing, so the app never writes it and never
+    /// changes firmware or security settings.
+    #[serde(default)]
+    pub secure_boot: Option<bool>,
+    /// User Account Control framework state from the explicit
+    /// EnableLUA registry value under
+    /// SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System,
+    /// the value behind "Run all administrators in Admin Approval
+    /// Mode": Some(true) only for 1, the default, where
+    /// administrators run with a standard token until an
+    /// elevation prompt approves full rights; Some(false) only
+    /// for 0, where UAC is off entirely and administrators run
+    /// with full rights with no prompt; None when absent,
+    /// unreadable or another value, shown as unknown and never
+    /// diagnosed. Read-only: changing it needs a restart and it
+    /// is a security choice, so the app never writes it.
+    #[serde(default)]
+    pub uac_enabled: Option<bool>,
+    /// Administrator elevation prompt behaviour from the explicit
+    /// ConsentPromptBehaviorAdmin registry value in the same key:
+    /// Some(true) only for 0, "elevate without prompting", the
+    /// Never notify slider level where UAC stays on but approves
+    /// administrator elevation silently; Some(false) only for
+    /// 1-5, the prompting behaviours; None when absent,
+    /// unreadable or another value. Only meaningful while
+    /// uac_enabled is Some(true). Read-only: the app never
+    /// writes it.
+    #[serde(default)]
+    pub uac_never_notify: Option<bool>,
+    /// Delete notifications (TRIM/UNMAP) policy switch from the
+    /// explicit DisableDeleteNotification value under
+    /// SYSTEM\CurrentControlSet\Policies: Some(true) only for 1,
+    /// which Microsoft documents as disabling delete
+    /// notifications for all volumes; Some(false) only for 0,
+    /// the documented default that enables them; None when
+    /// absent, unreadable or another value. Read-only: a policy
+    /// set by an administrator is theirs to remove, and this app
+    /// never writes the value.
+    #[serde(default)]
+    pub delete_notify_policy_disabled: Option<bool>,
+    /// NTFS delete notifications switch from the explicit
+    /// NtfsDisableDeleteNotify value under
+    /// SYSTEM\CurrentControlSet\Control\FileSystem, the value
+    /// behind fsutil behavior DisableDeleteNotify for NTFS:
+    /// Some(true) only for 1 (notifications off, so an SSD is
+    /// never told which blocks a delete freed), Some(false) only
+    /// for 0 (notifications on); None when absent, unreadable or
+    /// another value, shown as unknown rather than claiming the
+    /// Windows default. Either switch at 1 means Windows is set
+    /// not to send them; an explicit 0 only proves Windows sends
+    /// them, not that the drive or controller passes them on.
+    /// Read-only: this app never writes the value or runs fsutil.
+    #[serde(default)]
+    pub ntfs_delete_notify_disabled: Option<bool>,
+    /// Windows firewall profiles explicitly off, as stable codes:
+    /// "domain", "private" and "public", from the explicit
+    /// EnableFirewall value under each profile node of
+    /// SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\
+    /// FirewallPolicy (DomainProfile, StandardProfile for private,
+    /// PublicProfile): 0 is off, 1 is on. Some(empty) means every
+    /// profile was read and none was off; None means at least one
+    /// profile could not be read and none was found off, shown as
+    /// unknown and never diagnosed, because an absent value is not
+    /// proof of either state here. Read-only: the firewall is a
+    /// security choice, another provider may manage it, and this
+    /// app never writes these values or changes firewall settings.
+    #[serde(default)]
+    pub firewall_off_profiles: Option<Vec<String>>,
+    /// Automatic Windows updates disabled by policy, from the
+    /// explicit NoAutoUpdate value under
+    /// SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU:
+    /// Some(true) only for 1, which Microsoft documents as
+    /// disabling Automatic Updates so available updates must be
+    /// downloaded and installed manually; Some(false) only for
+    /// 0, the documented enabling value; None when absent,
+    /// unreadable or another value, shown as unknown and never
+    /// diagnosed, because no policy value does not prove what
+    /// the Settings pause state or another servicing route is
+    /// doing. Read-only: updates are a security choice and may
+    /// be managed another way, so this app never writes the
+    /// value or changes update settings.
+    #[serde(default)]
+    pub automatic_updates_disabled: Option<bool>,
+    /// Pending-restart markers found by the scan, as stable codes:
+    /// "windows-update", "component-servicing" and
+    /// "pending-file-rename". Some(empty) means every marker was
+    /// read and none was present; None means at least one marker
+    /// could not be read and none was found, shown as unknown and
+    /// never diagnosed. Read-only: the app never restarts Windows
+    /// and never deletes or clears a marker.
+    #[serde(default)]
+    pub restart_pending_reasons: Option<Vec<String>>,
+    /// Seconds since Windows started, from GetTickCount64 at scan
+    /// time. The elapsed time includes sleep and hibernation, so
+    /// it is not awake time, and with Fast Startup a Shut Down
+    /// hibernates the kernel instead of restarting it, so a long
+    /// value can span many shutdowns; only Restart is the full
+    /// cycle. None when unreadable (non-Windows stub, older scan),
+    /// shown as unknown. A long uptime alone is never diagnosed:
+    /// always-on machines are a choice, not a fault.
+    #[serde(default)]
+    pub uptime_seconds: Option<u64>,
+    /// Battery/Energy Saver state right now, from the
+    /// SystemStatusFlag of GetSystemPowerStatus at scan time:
+    /// Some(true) only for 1 (saver on), Some(false) only for 0
+    /// (saver off); None when the query fails or reports another
+    /// value, shown as unknown. This is the live state, not the
+    /// threshold a mode sets: saver can be on by hand or by the
+    /// level Windows already had, and it explains a dimmer screen
+    /// and held-back background work that neither mode asked for.
+    /// Neither state is a problem, so it is never diagnosed, and
+    /// the app never turns saver on or off directly; modes only
+    /// set the threshold row.
+    #[serde(default)]
+    pub energy_saver_on: Option<bool>,
+    /// Visible display monitors on the desktop at scan time, from
+    /// GetSystemMetrics(SM_CMONITORS): Microsoft documents that it
+    /// counts only visible display monitors, not the invisible
+    /// pseudo-monitors of mirroring drivers. None when the query
+    /// returns zero or less, on the non-Windows stub, or in an
+    /// older scan, shown as unknown. An extra display can keep a
+    /// graphics processor awake depending on how its port is
+    /// wired, which is a real battery cost on some laptops and no
+    /// cost at all on others, so the count is named as context
+    /// and never diagnosed as a problem. Read-only: the app never
+    /// changes the display setup.
+    #[serde(default)]
+    pub display_count: Option<u32>,
+    /// Incoming Remote Desktop connections allowed, resolved
+    /// from the explicit fDenyTSConnections values: the local
+    /// switch under SYSTEM\\CurrentControlSet\\Control\\
+    /// Terminal Server (0 allows, 1 denies) and the policy
+    /// value under SOFTWARE\\Policies\\Microsoft\\Windows NT\\
+    /// Terminal Services, where 1 blocks connections whatever
+    /// the local switch says. Some(true) only for local 0 with
+    /// no blocking policy read; Some(false) for local 1 or a
+    /// blocking policy; None when the local value is absent,
+    /// unreadable or another value, or the policy could not be
+    /// read beside a local 0, shown as unknown and never
+    /// diagnosed. Read-only: Remote Desktop is a security
+    /// choice, so this app never writes either value.
+    #[serde(default)]
+    pub remote_desktop_allowed: Option<bool>,
+    /// Memory commit at scan time, in bytes, from
+    /// GetPerformanceInfo (CommitTotal, CommitLimit and
+    /// CommitPeak pages times PageSize): currently committed
+    /// memory, the most that can be committed without
+    /// extending the paging file(s) and the peak committed
+    /// since Windows started. The limit is backed by RAM plus
+    /// paging files and is a soft limit when the paging file
+    /// can grow, so a high share is context, never diagnosed
+    /// as a problem on one snapshot. None when the query
+    /// fails or in an older scan, shown as unknown.
+    /// Read-only: the app never changes paging-file settings.
+    #[serde(default)]
+    pub commit_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub commit_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub commit_peak_bytes: Option<u64>,
     pub notes: Vec<String>,
+}
+
+/// Plain label for one Windows firewall profile code. Unknown
+/// codes (a newer scan read by an older build) stay named as
+/// unknown instead of being dropped or guessed at.
+pub fn firewall_profile_label(code: &str) -> &str {
+    match code {
+        "domain" => "domain",
+        "private" => "private",
+        "public" => "public",
+        _ => "an unknown profile",
+    }
+}
+
+/// Registry node name for one firewall profile code, for evidence
+/// lines. Unknown codes name no node.
+fn firewall_profile_node(code: &str) -> &str {
+    match code {
+        "domain" => "DomainProfile",
+        "private" => "StandardProfile",
+        "public" => "PublicProfile",
+        _ => "an unknown profile node",
+    }
+}
+
+/// Plain label for one pending-restart marker code. Unknown codes
+/// (a newer scan read by an older build) stay named as unknown
+/// instead of being dropped or guessed at.
+pub fn restart_pending_label(code: &str) -> &str {
+    match code {
+        "windows-update" => "Windows Update",
+        "component-servicing" => "Windows component servicing",
+        "pending-file-rename" => "pending file rename operations",
+        _ => "an unknown restart marker",
+    }
+}
+
+/// Plain label for a Windows uptime in seconds: minutes under an
+/// hour, hours and minutes under a day, days, hours and minutes
+/// beyond. Seconds are dropped; the scan is a snapshot, not a
+/// stopwatch, and the value includes sleep and hibernation.
+pub fn uptime_label(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes < 1 {
+        return "under 1 min".to_string();
+    }
+    if minutes < 60 {
+        return format!("{minutes} min");
+    }
+    let (hours, mins) = (minutes / 60, minutes % 60);
+    if hours < 24 {
+        return format!("{hours} h {mins} min");
+    }
+    format!("{} d {} h {} min", hours / 24, hours % 24, mins)
+}
+
+/// Plain label for the visible display count. Zero is not a real
+/// desktop, so it reads unknown like an unread value instead of
+/// claiming no display. The battery clause only appears with a
+/// battery and more than one display, and says can, not does:
+/// whether an extra display keeps a graphics processor awake
+/// depends on how the port is wired.
+pub fn display_count_label(count: Option<u32>, has_battery: bool) -> String {
+    match count {
+        Some(1) => "1 visible display".to_string(),
+        Some(n) if n > 1 && has_battery => format!(
+            "{n} visible displays (an extra display can keep a graphics processor awake, depending on how its port is wired, so battery use can stay higher even for light work)"
+        ),
+        Some(n) if n > 1 => format!("{n} visible displays"),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Plain label for memory commit at scan time. Unknown unless
+/// both the committed amount and a nonzero limit were read;
+/// the peak clause only appears when the peak was read too.
+/// Percentages are shown as measured, never capped: a peak
+/// above today's limit is real when the limit has shrunk.
+pub fn memory_commit_label(used: Option<u64>, limit: Option<u64>, peak: Option<u64>) -> String {
+    let (Some(used), Some(limit)) = (used, limit) else {
+        return "unknown".to_string();
+    };
+    if limit == 0 {
+        return "unknown".to_string();
+    }
+    let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+    let percent = (used as f64 / limit as f64 * 100.0).round() as u64;
+    format!(
+        "{:.1} GB of {:.1} GB limit now ({percent}%){}, backed by RAM plus paging files; the limit can grow when Windows manages the paging file, and programs can fail to get memory as commit nears it even while RAM looks free",
+        gb(used),
+        gb(limit),
+        match peak {
+            Some(peak) => format!(", peak {:.1} GB since Windows started", gb(peak)),
+            None => String::new(),
+        }
+    )
+}
+
+/// Resolve incoming Remote Desktop from the two explicit
+/// fDenyTSConnections values (0 allows, 1 denies). A blocking
+/// policy (1) denies whatever the local switch says; a local
+/// deny (1) denies; a local allow (0) only counts when the
+/// policy side was actually read and did not block, because an
+/// unread policy could be the one holding it closed. Anything
+/// else stays unknown.
+pub fn resolve_remote_desktop(
+    local: Option<u32>,
+    policy: Option<u32>,
+    policy_readable: bool,
+) -> Option<bool> {
+    match (local, policy) {
+        (_, Some(1)) => Some(false),
+        (Some(1), _) => Some(false),
+        (Some(0), _) if policy_readable => Some(true),
+        _ => None,
+    }
 }
 
 impl Hardware {
@@ -2235,7 +4848,7 @@ impl Hardware {
                 }
             ),
             format!(
-                "Storage (system drive): {}{}{}",
+                "Storage (system drive): {}{}{}{}",
                 if self.storage_model.is_empty() {
                     "model unknown".to_string()
                 } else {
@@ -2249,6 +4862,10 @@ impl Hardware {
                 match self.storage_capacity_gb {
                     Some(gb) => format!(", {gb} GB system volume"),
                     None => ", capacity unknown".to_string(),
+                },
+                match self.storage_free_bytes {
+                    Some(bytes) => format!(", {} free", storage_free_label(bytes)),
+                    None => ", free space unknown".to_string(),
                 }
             ),
             format!(
@@ -2273,10 +4890,13 @@ impl Hardware {
                         .join(", ")
                 }
             ),
-            if self.has_battery || self.battery_percent.is_some() || self.discharge_watts.is_some()
+            if self.has_battery
+                || self.battery_percent.is_some()
+                || self.discharge_watts.is_some()
+                || self.charge_watts.is_some()
             {
                 format!(
-                    "Battery: {} / {}{}",
+                    "Battery: {} / {}{}{}",
                     self.battery_percent
                         .map(|p| format!("{p}%"))
                         .unwrap_or_else(|| "unknown".into()),
@@ -2287,7 +4907,27 @@ impl Hardware {
                     },
                     match self.discharge_watts {
                         Some(w) if self.on_ac == Some(false) => {
-                            format!(", discharging about {w:.1} W")
+                            let estimate = battery_runtime_minutes(
+                                self.battery_percent,
+                                self.battery_full_mwh,
+                                self.discharge_watts,
+                            )
+                            .map(|m| format!(", {}", battery_runtime_label(m)))
+                            .unwrap_or_default();
+                            format!(", discharging about {w:.1} W{estimate}")
+                        }
+                        _ => String::new(),
+                    },
+                    match self.charge_watts {
+                        Some(w) if self.on_ac == Some(true) => {
+                            let estimate = battery_charge_minutes(
+                                self.battery_percent,
+                                self.battery_full_mwh,
+                                self.charge_watts,
+                            )
+                            .map(|m| format!(", {}", battery_charge_label(m)))
+                            .unwrap_or_default();
+                            format!(", charging about {w:.1} W{estimate}")
                         }
                         _ => String::new(),
                     }
@@ -2331,14 +4971,23 @@ impl Hardware {
                     self.battery_cycles
                 ) {
                     (Some(d), Some(f), cycles) => format!(
-                        "design {:.1} Wh, full {:.1} Wh{}",
+                        "design {:.1} Wh, full {:.1} Wh{}{}",
                         d as f64 / 1000.0,
                         f as f64 / 1000.0,
                         cycles
                             .map(|c| format!(", {c} cycles"))
-                            .unwrap_or_else(|| ", cycles unknown".to_string())
+                            .unwrap_or_else(|| ", cycles unknown".to_string()),
+                        self.battery_temperature_tenths_c
+                            .map(|t| format!(", {}", battery_temperature_label(t)))
+                            .unwrap_or_else(|| ", temperature unknown".to_string())
                     ),
-                    _ if self.has_battery => "capacity and cycles unknown".to_string(),
+                    _ if self.has_battery => match self.battery_temperature_tenths_c {
+                        Some(t) => format!(
+                            "capacity and cycles unknown, {}",
+                            battery_temperature_label(t)
+                        ),
+                        None => "capacity, cycles and temperature unknown".to_string(),
+                    },
                     _ => "no battery".to_string(),
                 }
             ),
@@ -2367,6 +5016,196 @@ impl Hardware {
                 } else {
                     &self.active_plan
                 }
+            ),
+            format!(
+                "Hibernate: {}",
+                match (self.hibernate_enabled, self.hiberfile_reduced) {
+                    (Some(false), _) => "disabled in Windows",
+                    (_, Some(true)) => "reduced file (Fast Startup only)",
+                    (Some(true), Some(false)) => "enabled (full file)",
+                    (Some(true), None) => "enabled",
+                    (None, _) => "unknown",
+                }
+            ),
+            format!(
+                "Fast Startup: {}",
+                match (self.hibernate_enabled, self.fast_startup_enabled) {
+                    (Some(false), _) => "unavailable (hibernate disabled)",
+                    (_, Some(true)) =>
+                        "on (Shut Down hibernates the kernel; Restart is the full cycle)",
+                    (_, Some(false)) => "off (Shut Down is a full power-off)",
+                    (_, None) => "unknown",
+                }
+            ),
+            format!(
+                "Sleep model: {}",
+                match (self.modern_standby, self.s3_sleep) {
+                    (Some(true), _) =>
+                        "Modern Standby (S0 low power idle; instant wake, background activity in standby)",
+                    (Some(false), Some(true)) =>
+                        "S3 sleep (traditional sleep to RAM, no background activity)",
+                    (Some(false), Some(false)) =>
+                        "no Modern Standby or S3 reported (hibernate is the deep state)",
+                    _ => "unknown",
+                }
+            ),
+            format!(
+                "Power throttling: {}",
+                match self.power_throttling_off {
+                    Some(true) =>
+                        "disabled system-wide (background work is not held to efficient modes)",
+                    Some(false) => "not forced off",
+                    None => "unknown",
+                }
+            ),
+            format!(
+                "GPU scheduling: {}",
+                match self.gpu_scheduling {
+                    Some(true) =>
+                        "on (supported GPU schedules its own work; a change needs a restart)",
+                    Some(false) => "off (CPU schedules GPU work)",
+                    None => "unknown (no explicit setting; Windows/driver default)",
+                }
+            ),
+            format!(
+                "Memory integrity: {}",
+                match self.memory_integrity {
+                    Some(true) =>
+                        "configured on (kernel code checks run in the hypervisor; a change needs a restart)",
+                    Some(false) =>
+                        "configured off (kernel code checks run in the normal kernel)",
+                    None =>
+                        "unknown (no explicit setting; Windows may still enable it by default)",
+                }
+            ),
+            format!(
+                "Secure Boot: {}",
+                match self.secure_boot {
+                    Some(true) =>
+                        "on as Windows reports it (startup software is checked against trusted signatures)",
+                    Some(false) =>
+                        "off as Windows reports it (startup software is not checked against trusted signatures)",
+                    None => "unknown",
+                }
+            ),
+            format!(
+                "User Account Control: {}",
+                match (self.uac_enabled, self.uac_never_notify) {
+                    (Some(false), _) =>
+                        "off (administrators run with full rights and apps are not asked before system changes; turning it back on needs a restart)",
+                    (Some(true), Some(true)) =>
+                        "on but set to Never notify (administrator elevation is approved without a prompt)",
+                    (Some(true), _) =>
+                        "on (administrator approval mode is enabled, so apps must ask before administrator changes)",
+                    (None, _) => "unknown",
+                }
+            ),
+            format!(
+                "SSD TRIM (delete notifications): {}",
+                match (
+                    self.delete_notify_policy_disabled,
+                    self.ntfs_delete_notify_disabled
+                ) {
+                    (Some(true), _) =>
+                        "off by Windows policy for all volumes (an SSD is not told which blocks deletes freed)",
+                    (_, Some(true)) =>
+                        "off for NTFS in Windows (an SSD is not told which blocks deletes freed)",
+                    (Some(false), _) | (_, Some(false)) =>
+                        "on in Windows (Windows sends them; whether the drive and controller pass them on is not proven by this)",
+                    (None, None) => "unknown (no explicit Windows setting read)",
+                }
+            ),
+            format!(
+                "Windows firewall: {}",
+                match &self.firewall_off_profiles {
+                    Some(profiles) if profiles.is_empty() =>
+                        "on for the domain, private and public profiles".to_string(),
+                    Some(profiles) => format!(
+                        "off for the {} profile{} (unsolicited network connections on that kind of network are not filtered by Windows)",
+                        profiles
+                            .iter()
+                            .map(|c| firewall_profile_label(c))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        if profiles.len() == 1 { "" } else { "s" }
+                    ),
+                    None => "unknown".to_string(),
+                }
+            ),
+            format!(
+                "Automatic Windows updates: {}",
+                match self.automatic_updates_disabled {
+                    Some(true) =>
+                        "disabled by policy (available updates must be downloaded and installed manually, so security fixes wait until someone checks)",
+                    Some(false) =>
+                        "enabled by policy (download and install timing can still be set by other policy)",
+                    None => "unknown (no explicit policy value read)",
+                }
+            ),
+            format!(
+                "Restart pending: {}",
+                match &self.restart_pending_reasons {
+                    Some(reasons) if reasons.is_empty() =>
+                        "no restart markers found".to_string(),
+                    Some(reasons) => format!(
+                        "yes ({})",
+                        reasons
+                            .iter()
+                            .map(|r| restart_pending_label(r))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    None => "unknown".to_string(),
+                }
+            ),
+            format!(
+                "Windows uptime: {}",
+                match self.uptime_seconds {
+                    Some(s) => format!(
+                        "{} since Windows started (includes sleep and hibernation, not awake time{})",
+                        uptime_label(s),
+                        if self.fast_startup_enabled == Some(true)
+                            && self.hibernate_enabled != Some(false)
+                        {
+                            "; with Fast Startup on, Shut Down does not reset it, Restart does"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => "unknown".to_string(),
+                }
+            ),
+            format!(
+                "Battery/Energy Saver now: {}",
+                match (self.has_battery, self.energy_saver_on) {
+                    (false, _) if self.machine_kind() == ChassisKind::Desktop =>
+                        "not applicable (no battery)",
+                    (_, Some(true)) =>
+                        "on (Windows is saving energy now: expect a dimmer screen and held-back background work until it turns off)",
+                    (_, Some(false)) => "off",
+                    (_, None) => "unknown",
+                }
+            ),
+            format!(
+                "Displays in use: {}",
+                display_count_label(self.display_count, self.has_battery)
+            ),
+            format!(
+                "Remote Desktop incoming: {}",
+                match self.remote_desktop_allowed {
+                    Some(true) =>
+                        "allowed (another device on a network that can reach this PC can try to sign in to it)",
+                    Some(false) => "not allowed",
+                    None => "unknown",
+                }
+            ),
+            format!(
+                "Memory commit: {}",
+                memory_commit_label(
+                    self.commit_used_bytes,
+                    self.commit_limit_bytes,
+                    self.commit_peak_bytes
+                )
             ),
             format!(
                 "Vendor software: {}",
@@ -2992,17 +5831,243 @@ pub enum LogLevel {
     Error,
 }
 
+/// Which part of the session a log line belongs to. The Live log
+/// groups consecutive lines of one kind into a collapsible section,
+/// so a 152-line verify readback is one summary row until opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogGroup {
+    Session,
+    Scan,
+    Apply,
+    Verify,
+    Why,
+    Manual,
+}
+
+impl LogGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogGroup::Session => "Session",
+            LogGroup::Scan => "Scan",
+            LogGroup::Apply => "Apply steps",
+            LogGroup::Verify => "Verify readback",
+            LogGroup::Why => "Why each setting",
+            LogGroup::Manual => "Manual steps",
+        }
+    }
+    /// Long reference sections start collapsed; anything that reports
+    /// what just happened starts open.
+    pub fn starts_collapsed(self) -> bool {
+        matches!(self, LogGroup::Verify | LogGroup::Why)
+    }
+}
+
 /// One session-log line with its true severity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
     pub text: String,
     pub level: LogLevel,
+    pub group: LogGroup,
+    /// Seconds since the app started when the line was written.
+    pub at_secs: u64,
+    /// Monotonic identity, assigned by the app; survives the log cap
+    /// draining old lines, unlike a Vec index.
+    pub seq: u64,
 }
 
 impl LogLine {
+    #[cfg(test)]
     pub fn new(text: String, level: LogLevel) -> LogLine {
-        LogLine { text, level }
+        LogLine {
+            text,
+            level,
+            group: LogGroup::Session,
+            at_secs: 0,
+            seq: 0,
+        }
     }
+    pub fn grouped(text: String, level: LogLevel, group: LogGroup) -> LogLine {
+        LogLine {
+            text,
+            level,
+            group,
+            at_secs: 0,
+            seq: 0,
+        }
+    }
+}
+
+/// Elapsed-time column for the Live log: `0:07`, `12:34`, `1:02:03`.
+pub fn elapsed_label(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// Identity of a progress step for log coalescing: the trailing
+/// counter (`Writing power values (57/152)`) is progress, not a new
+/// step, so it must not mint a log line per value written.
+pub fn progress_log_key(label: &str) -> &str {
+    let trimmed = label.trim_end();
+    if let Some(open) = trimmed.rfind(" (") {
+        let tail = &trimmed[open + 2..];
+        if tail.ends_with(')')
+            && tail[..tail.len() - 1]
+                .split_once('/')
+                .map(|(a, b)| {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && a.bytes().all(|c| c.is_ascii_digit())
+                        && b.bytes().all(|c| c.is_ascii_digit())
+                })
+                .unwrap_or(false)
+        {
+            return &trimmed[..open];
+        }
+    }
+    trimmed
+}
+
+/// One collapsible run of same-group log lines, in session order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogSection {
+    pub group: LogGroup,
+    /// Index of the first line in the log.
+    pub start: usize,
+    pub len: usize,
+    pub warnings: usize,
+    pub errors: usize,
+    /// One-line summary shown on the collapsed header.
+    pub summary: String,
+}
+
+/// Group the log into consecutive same-group sections with honest
+/// summaries. A verify section counts its own readback lines: all
+/// ending in ` OK` reads `152/152 read back correct`; anything else
+/// names how many differ, never a bare line count.
+pub fn log_sections(log: &[LogLine]) -> Vec<LogSection> {
+    let mut out: Vec<LogSection> = Vec::new();
+    let mut i = 0;
+    while i < log.len() {
+        let group = log[i].group;
+        let start = i;
+        while i < log.len() && log[i].group == group {
+            i += 1;
+        }
+        let lines = &log[start..i];
+        let warnings = lines.iter().filter(|l| l.level == LogLevel::Warn).count();
+        let errors = lines.iter().filter(|l| l.level == LogLevel::Error).count();
+        let summary = match group {
+            LogGroup::Verify => {
+                let ok = lines.iter().filter(|l| l.text.ends_with(" OK")).count();
+                if ok == lines.len() {
+                    format!("{ok}/{} read back correct", lines.len())
+                } else {
+                    format!(
+                        "{ok}/{} read back correct, {} differ",
+                        lines.len(),
+                        lines.len() - ok
+                    )
+                }
+            }
+            LogGroup::Why => format!("{} settings explained", lines.len()),
+            _ => {
+                let mut s = format!("{} lines", lines.len());
+                if errors > 0 {
+                    s.push_str(&format!(" · {errors} errors"));
+                }
+                if warnings > 0 {
+                    s.push_str(&format!(" · {warnings} warnings"));
+                }
+                s
+            }
+        };
+        out.push(LogSection {
+            group,
+            start,
+            len: lines.len(),
+            warnings,
+            errors,
+            summary,
+        });
+    }
+    out
+}
+
+/// Split a report's manual lines into real manual actions and the
+/// per-setting Why explanations. The Dashboard shows actions only;
+/// Why lines live collapsed in the Live log until asked for.
+pub fn split_manual(manual: &[String]) -> (Vec<&str>, usize) {
+    let mut actions = Vec::new();
+    let mut why = 0;
+    for line in manual {
+        if line.contains(": Why: ") {
+            why += 1;
+        } else {
+            actions.push(line.as_str());
+        }
+    }
+    (actions, why)
+}
+
+/// (errors, warnings, info) counts for the Diagnostics header.
+pub fn problem_counts(problems: &[Problem]) -> (usize, usize, usize) {
+    let mut counts = (0, 0, 0);
+    for p in problems {
+        match p.severity {
+            Severity::Error => counts.0 += 1,
+            Severity::Warn => counts.1 += 1,
+            Severity::Info => counts.2 += 1,
+        }
+    }
+    counts
+}
+
+/// Checks that positively reported healthy, for the collapsed
+/// "no problem" summary. Only explicit good readings are listed;
+/// an unknown state is never dressed up as a pass.
+pub fn healthy_checks(hw: &Hardware) -> Vec<String> {
+    let mut out = Vec::new();
+    if hw.elevated {
+        out.push("Running as administrator".into());
+    }
+    if hw.secure_boot == Some(true) {
+        out.push("Secure Boot on".into());
+    }
+    if hw.uac_enabled == Some(true) && hw.uac_never_notify != Some(true) {
+        out.push("User Account Control on".into());
+    }
+    if hw.firewall_off_profiles.as_deref() == Some(&[][..]) {
+        out.push("Windows firewall on for every profile".into());
+    }
+    if hw.automatic_updates_disabled == Some(false) {
+        out.push("Automatic Windows updates enabled".into());
+    }
+    if hw.remote_desktop_allowed == Some(false) {
+        out.push("Remote Desktop incoming not allowed".into());
+    }
+    if hw.hibernate_enabled == Some(true) {
+        out.push("Hibernate available".into());
+    }
+    if hw.restart_pending_reasons.as_deref() == Some(&[][..]) {
+        out.push("No restart pending".into());
+    }
+    if let Some(free) = hw.storage_free_bytes {
+        if free >= 11 * 1024 * 1024 * 1024 {
+            out.push(format!(
+                "System drive free space healthy ({})",
+                storage_free_label(free)
+            ));
+        }
+    }
+    if let Some(health) = hw.battery_health {
+        if health >= 80 {
+            out.push(format!("Battery health {health}%"));
+        }
+    }
+    out
 }
 
 /// One proven problem (or honest limitation) found by self-diagnosis:
@@ -3115,6 +6180,404 @@ pub fn diagnose(
             "Re-scan. Modes still apply; battery gauges stay Unknown until Windows reports a level.",
         );
     }
+    // Worn-battery guardrail: health is full-charge capacity as a
+    // share of design capacity, read from the battery driver. Below
+    // 80% is noticeable wear (the summary already says so); below
+    // 60% runtime is short enough to plan around, and below 40%
+    // manufacturer guidance calls the battery significantly
+    // degraded and due for replacement. Capacity alone cannot show
+    // swelling, so the fix names the physical check instead of
+    // claiming the number proves the battery safe or unsafe.
+    // Portable machines only: a desktop battery reading is a UPS,
+    // and an unread health value is never flagged.
+    if kind.is_portable() && hw.has_battery {
+        if let Some(h) = hw.battery_health.filter(|h| *h < 80) {
+            let capacity = match (hw.battery_design_mwh, hw.battery_full_mwh) {
+                (Some(d), Some(f)) => format!(" Full charge {f} mWh of {d} mWh design."),
+                _ => String::new(),
+            };
+            let cycles = hw
+                .battery_cycles
+                .map(|c| format!(" {c} cycles."))
+                .unwrap_or_default();
+            let (severity, finding, fix) = if h < 40 {
+                (
+                    Severity::Warn,
+                    format!(
+                        "Battery health is {h}% of design capacity: significantly degraded, so unplugged time is a fraction of new and the low-battery warnings leave little real reserve."
+                    ),
+                    "Plan a manufacturer battery replacement and keep the machine plugged in for important work until then. Check the case, keyboard and trackpad: if anything bulges or lifts, stop using and charging it, do not press on it, and have the battery replaced professionally. This app cannot detect swelling from capacity numbers.",
+                )
+            } else if h < 60 {
+                (
+                    Severity::Warn,
+                    format!(
+                        "Battery health is {h}% of design capacity: worn, so unplugged time is well under half of new and a sudden drop can reach the critical hibernate with little warning."
+                    ),
+                    "Save work early on battery and price a manufacturer replacement if you rely on unplugged time. Check the case, keyboard and trackpad: if anything bulges or lifts, stop using and charging it, do not press on it, and have the battery replaced professionally. This app cannot detect swelling from capacity numbers.",
+                )
+            } else {
+                (
+                    Severity::Info,
+                    format!(
+                        "Battery health is {h}% of design capacity: noticeable wear, so expect shorter unplugged time than when new."
+                    ),
+                    "No action needed while the runtime still fits your use. If the case, keyboard or trackpad ever bulges or lifts, stop using and charging it and have the battery replaced professionally; capacity numbers cannot detect swelling.",
+                )
+            };
+            push(
+                severity,
+                "Battery health",
+                finding,
+                format!("Battery driver full-charge capacity is {h}% of design capacity.{capacity}{cycles}"),
+                fix,
+            );
+        }
+    }
+    // Charge-care guidance: lithium-ion cells kept at a high state
+    // of charge lose capacity faster, and manufacturer smart
+    // charging limits charge to about 80% when a machine stays
+    // plugged in for prolonged periods. A single scan cannot prove
+    // prolonged plugging, so this only names the current high
+    // charge on AC and conditions the advice on living plugged
+    // in. Read-only: there is no Windows charge-limit switch, the
+    // control belongs to the maker app or firmware, and this app
+    // never sets it. Portable only; a desktop battery is a UPS.
+    if kind.is_portable() && hw.has_battery && hw.on_ac == Some(true) {
+        if let Some(pct) = hw.battery_percent.filter(|p| (95..=100).contains(p)) {
+            push(
+                Severity::Info,
+                "Battery care",
+                format!(
+                    "Battery is at {pct}% plugged in. If this machine lives plugged in, staying near full charge ages the battery faster than a lower charge limit."
+                ),
+                format!("Windows reports {pct}% charge on AC power in this scan; one scan cannot show how long it has sat there."),
+                "If the maker app or firmware offers a charge limit or smart charging (often about 80%), turn it on for desk use and charge to 100% before travel; without one, let the battery drain below 50% regularly instead of topping up from near full. This app never sets a charge limit: Windows has no such switch, so the choice stays in the maker app or firmware.",
+            );
+        }
+    }
+    // Battery temperature: heat is the quiet wear factor, charging or
+    // running hot ages lithium-ion cells permanently, and maker
+    // charging ranges commonly end near 45 C with over-temperature
+    // protection near 50 C on some models. Limits are model-specific,
+    // so the tiers name attention, never a universal safe line, and
+    // one scan cannot show sustained heat. Cold below freezing can
+    // slow or block charging until the pack warms. Portable only,
+    // unread stays unflagged, read-only: this app never changes
+    // charging or cooling to chase a number.
+    if kind.is_portable() && hw.has_battery {
+        if let Some(t) = hw.battery_temperature_tenths_c {
+            let label = battery_temperature_label(t);
+            if t >= 500 {
+                push(
+                    Severity::Warn,
+                    "Battery temperature",
+                    format!(
+                        "Battery is {label} in this scan, hot enough that some makers pause charging to protect it and sustained heat at this level ages the cells permanently."
+                    ),
+                    format!(
+                        "Battery driver reports {label} at scan time; exact limits are model-specific and one scan cannot show how long it has been hot."
+                    ),
+                    "Stop heavy work, put the machine on a hard ventilated surface, check the vents are clear and let it cool, then re-scan. If it stays this hot in light use, charging keeps pausing, or the case, keyboard or trackpad bulges, stop charging and follow the maker service guidance. This app never changes charging or cooling.",
+                );
+            } else if t >= 450 {
+                push(
+                    Severity::Info,
+                    "Battery temperature",
+                    format!(
+                        "Battery is {label} in this scan, near the top of many maker charging ranges; brief warmth under load is normal, staying here ages the battery faster."
+                    ),
+                    format!(
+                        "Battery driver reports {label} at scan time; exact limits are model-specific and one scan cannot show sustained heat."
+                    ),
+                    "No action for a brief rise. If re-scans in light use stay this warm, clear the vents, use a hard ventilated surface and keep it out of sun or a hot car. This app never changes charging or cooling.",
+                );
+            } else if t < 0 {
+                push(
+                    Severity::Info,
+                    "Battery temperature",
+                    format!(
+                        "Battery is {label} in this scan, below freezing; cold packs deliver less and charging can slow or wait until they warm."
+                    ),
+                    format!(
+                        "Battery driver reports {label} at scan time; exact charging limits are model-specific."
+                    ),
+                    "Let the machine warm gradually to room temperature before heavy use or charging, never with a heater or hair dryer, and let condensation clear first if it came in from the cold. This app never changes charging.",
+                );
+            }
+        }
+    }
+    if hw.hibernate_enabled == Some(false) {
+        push(
+            Severity::Warn,
+            "Hibernate",
+            "Hibernate is disabled in Windows, so hybrid sleep, the hibernate timer and the critical-battery hibernate cannot work.".into(),
+            "HibernateEnabled is 0 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power, which disables hibernate outright.".into(),
+            "If you want those protections, run powercfg /hibernate on as administrator, then re-scan. This app does not switch it on for you: enabling hibernate creates the hibernation file and uses disk space, so that choice stays yours.",
+        );
+    }
+    if hw.hiberfile_reduced == Some(true) && hw.hibernate_enabled != Some(false) {
+        push(
+            Severity::Warn,
+            "Hibernate",
+            "The hibernation file is the reduced type, which supports Fast Startup only, so hybrid sleep, the hibernate timer and the critical-battery hibernate cannot work even though hibernate looks enabled.".into(),
+            "HiberFileType is 1 (reduced) under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power, with no custom HiberFileSizePercent of 40 or more that would make it a full file.".into(),
+            "If you want those protections, run powercfg /hibernate /type full as administrator, then re-scan. This app does not switch it for you: a full hibernation file uses more disk space, so that choice stays yours.",
+        );
+    }
+    if hw.power_throttling_off == Some(true) {
+        push(
+            Severity::Warn,
+            "Power throttling",
+            "Windows Power Throttling is turned off system-wide, so background work is not held to the most energy-efficient modes and Efficient on battery saves less than its settings suggest.".into(),
+            "PowerThrottlingOff is 1 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerThrottling, the value behind the Turn off Power Throttling policy.".into(),
+            "If you set this on purpose, ignore this. Otherwise set the Turn off Power Throttling policy to Not Configured (or remove the PowerThrottlingOff value), restart Windows, then re-scan. This app never writes that value in either mode: there is no proven foreground gain from forcing it off, and background saving is the point of Efficient.",
+        );
+    }
+    // Low free space on the system volume: Windows checks space
+    // before installing updates, and Microsoft puts a monthly
+    // quality update at typically 2-3 GB or more and a feature
+    // update at typically 6-11 GB or more, with extra space held
+    // temporarily so the update can be removed. Tiers follow those
+    // numbers: under 3 GB even a quality update may not install,
+    // under 6 GB a feature update cannot start, under 11 GB it may
+    // still prompt for more. Unread free space is never flagged,
+    // and the fix is manual review only: this app never deletes
+    // files or changes cleanup settings.
+    if let Some(free) = hw.storage_free_bytes.filter(|b| *b < 11_000_000_000) {
+        let label = storage_free_label(free);
+        let (severity, finding) = if free < 3_000_000_000 {
+            (
+                Severity::Warn,
+                format!(
+                    "Only {label} free on the system drive: even a monthly quality or security update, which typically needs 2-3 GB or more, may not install, and Windows has little room for temporary files."
+                ),
+            )
+        } else if free < 6_000_000_000 {
+            (
+                Severity::Warn,
+                format!(
+                    "Only {label} free on the system drive: monthly quality updates should still fit, but a feature update, which typically needs 6-11 GB or more, cannot start until space is freed."
+                ),
+            )
+        } else {
+            (
+                Severity::Info,
+                format!(
+                    "{label} free on the system drive: enough for monthly quality updates, but a feature update, which typically needs 6-11 GB or more, may still ask for more space."
+                ),
+            )
+        };
+        push(
+            severity,
+            "Storage space",
+            finding,
+            format!(
+                "Free bytes available to the caller on the system volume: {label} free{}.",
+                match hw.storage_capacity_gb {
+                    Some(gb) => format!(" of a {gb} GB system volume"),
+                    None => String::new(),
+                }
+            ),
+            "Open Settings > System > Storage > Cleanup recommendations and review each category before choosing Clean up, or move large personal files to another drive. Be careful with a Previous Windows installation entry: that space is held so the update can be removed, typically for 10 days. This app never deletes files or changes Storage Sense for you.",
+        );
+    }
+    // Pending restart: Windows Update and component servicing
+    // leave work that only finishes at the next restart, so a mode
+    // applied now is measured against a half-updated baseline and
+    // the restart can change drivers or settings under it. Those
+    // markers warn. Pending file renames alone are weaker (an
+    // installer queueing a file swap), so they are info only.
+    // Unread markers and an empty marker list are never flagged,
+    // applying is never blocked, and the fix is a manual restart:
+    // this app never restarts Windows and never deletes markers.
+    if let Some(reasons) = hw
+        .restart_pending_reasons
+        .as_ref()
+        .filter(|r| !r.is_empty())
+    {
+        let strong = reasons
+            .iter()
+            .any(|r| r == "windows-update" || r == "component-servicing");
+        let labels = reasons
+            .iter()
+            .map(|r| restart_pending_label(r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        push(
+            if strong { Severity::Warn } else { Severity::Info },
+            "Restart pending",
+            if strong {
+                "Windows has a restart pending, so updates or servicing work is only half finished; applying a mode now measures against that half-updated state, and the restart can change drivers or settings under the mode.".into()
+            } else {
+                "Windows has file rename operations queued for the next restart, usually from an installer replacing files that were in use.".into()
+            },
+            format!("Restart markers found: {labels}."),
+            "Save your work and choose Restart (not Shut Down, which can skip the full cycle with Fast Startup on) when it suits you, then re-scan before applying a mode. Applying now is not blocked. This app never restarts Windows for you and never deletes restart markers; do not delete them by hand, because the pending work would be lost or left half done.",
+        );
+    }
+    // Secure Boot reported off: startup software is not checked
+    // against trusted signatures before Windows loads. Only an
+    // explicit 0 warns; absent or unreadable (legacy boot or
+    // unsupported firmware) stays unknown and is never flagged,
+    // because this app cannot tell unsupported from off. The fix
+    // is manual firmware steps only, with the recovery-key check
+    // first: changing firmware security can ask for the
+    // BitLocker or device encryption recovery key, and some
+    // machines are off on purpose for another system or card.
+    // This app never changes firmware or security settings, and
+    // editing the reporting value enables nothing.
+    if hw.secure_boot == Some(false) {
+        push(
+            Severity::Warn,
+            "Secure Boot",
+            "Windows reports Secure Boot off, so startup software is not checked against trusted signatures before Windows loads.".into(),
+            "UEFISecureBootEnabled is 0 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State; 1 is the value Windows reports when Secure Boot is enabled. The value only reports firmware state.".into(),
+            "If it is off on purpose for another system or hardware, ignore this. Otherwise first make sure you have your BitLocker or device encryption recovery key, then restart into the UEFI firmware settings (Windows Recovery advanced startup offers UEFI Firmware Settings on many PCs), turn Secure Boot on under Boot, Security or Authentication (menus vary by maker), save, and re-scan. If Windows will not start afterwards, return to the firmware settings, turn it back off, and follow the maker guidance. This app never changes firmware or security settings; do not edit the registry value, because that enables nothing.",
+        );
+    }
+    // User Account Control off, or on with Never notify: apps
+    // running as an administrator make system changes with no
+    // approval prompt, so nothing separates a wanted installer
+    // from a silent one. Only explicit values warn: EnableLUA 0
+    // is UAC off entirely, and ConsentPromptBehaviorAdmin 0 with
+    // EnableLUA 1 is the Never notify level that auto-approves
+    // administrator elevation while standard-user requests are
+    // denied; absent or unreadable values stay unknown and are
+    // never flagged. The fix is manual only, with the
+    // intentional cases named first (a managed or test machine),
+    // because UAC is a security choice this app never changes:
+    // neither value is ever written, and the EnableLUA change
+    // needs a restart while the prompt level does not.
+    if hw.uac_enabled == Some(false) {
+        push(
+            Severity::Warn,
+            "User Account Control",
+            "User Account Control is turned off entirely, so every program an administrator runs has full rights and no prompt asks before system changes.".into(),
+            "EnableLUA is 0 under HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System, the value behind \"Run all administrators in Admin Approval Mode\"; 1 is the default that turns UAC on.".into(),
+            "If this is off on purpose on a managed or test machine, ignore this. Otherwise search Windows for \"Change User Account Control settings\", move the slider to \"Notify me only when apps try to make changes to my computer (default)\", choose OK, then restart Windows, because turning UAC back on only takes effect after a restart, and re-scan. If it turns itself off again, a policy is holding it: set \"User Account Control: Run all administrators in Admin Approval Mode\" to Enabled in Local Security Policy (Pro, Enterprise and Education editions) or ask the administrator who manages this PC. This app never changes security settings for you.",
+        );
+    } else if hw.uac_enabled == Some(true) && hw.uac_never_notify == Some(true) {
+        push(
+            Severity::Warn,
+            "User Account Control",
+            "User Account Control is set to Never notify, so administrator elevation is approved without a prompt and no approval separates a wanted installer from a silent one.".into(),
+            "ConsentPromptBehaviorAdmin is 0 (elevate without prompting) under HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System while EnableLUA is 1, so UAC is on but administrator prompts are auto-approved; 5 is the default prompting behaviour.".into(),
+            "If Never notify is set on purpose on a managed or test machine, ignore this. Otherwise search Windows for \"Change User Account Control settings\", move the slider up from Never notify to \"Notify me only when apps try to make changes to my computer (default)\", choose OK, and re-scan; no restart is needed for the prompt level. If the slider returns to Never notify, a policy is holding it there, so ask the administrator who manages this PC. This app never changes security settings for you.",
+        );
+    }
+    // Windows firewall profile explicitly off: unsolicited
+    // network connections on that kind of network are not
+    // filtered by Windows, the classic leftover from turning the
+    // firewall off to test a blocked app and forgetting it. Only
+    // an explicit EnableFirewall 0 warns, named per profile;
+    // absent or unreadable profiles stay unknown and are never
+    // flagged, and a profile that could not be read beside one
+    // found off does not hide the proven one. The fix is manual
+    // only, with the managed cases named first (another firewall
+    // provider shown in Windows Security, a managed or test
+    // machine, a policy holding it off), because the firewall is
+    // a security choice this app never changes: no profile value
+    // is ever written, and allowing the one blocked app is named
+    // instead of leaving a whole profile off.
+    if let Some(profiles) = hw.firewall_off_profiles.as_ref().filter(|p| !p.is_empty()) {
+        let labels = profiles
+            .iter()
+            .map(|c| firewall_profile_label(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let nodes = profiles
+            .iter()
+            .map(|c| firewall_profile_node(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        push(
+            Severity::Warn,
+            "Windows firewall",
+            format!(
+                "The Windows firewall is off for the {labels} profile{}, so unsolicited network connections on that kind of network are not filtered by Windows.",
+                if profiles.len() == 1 { "" } else { "s" }
+            ),
+            format!("EnableFirewall is 0 under HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy for: {nodes} (StandardProfile is the private profile); 1 is the on value."),
+            "If Windows Security shows another firewall provider managing this PC, or this is off on purpose on a managed or test machine, ignore this. Otherwise open Windows Security > Firewall & network protection, open each named profile and turn Microsoft Defender Firewall on, then re-scan; if one blocked app is the reason it was turned off, allow that app through the firewall instead of leaving a whole profile off. If the switch is greyed out or turns itself off again, a policy is holding it, so ask the administrator who manages this PC. This app never changes firewall or security settings; use Windows Security, not the registry values, to change it.",
+        );
+    }
+    // Automatic Windows updates disabled by policy: available
+    // updates must be downloaded and installed manually, so
+    // security fixes wait until someone remembers to check, the
+    // classic leftover from a tweak tool or a one-time pause
+    // that became permanent. Only an explicit NoAutoUpdate 1
+    // warns; 0 is the documented enabling value, and an absent
+    // or unreadable value stays unknown and is never flagged,
+    // because no policy value does not prove the Settings pause
+    // state or another servicing route. The fix is manual only,
+    // with the managed cases named first (updates delivered by
+    // an administrator or another servicing route, a managed or
+    // test machine, a deliberate manual routine), because update
+    // policy is a security choice this app never changes: the
+    // value is never written.
+    if hw.automatic_updates_disabled == Some(true) {
+        push(
+            Severity::Warn,
+            "Windows updates",
+            "Automatic Windows updates are disabled by policy, so available updates, security fixes included, are not downloaded or installed until someone checks by hand.".into(),
+            "NoAutoUpdate is 1 under HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU, the value behind the Configure Automatic Updates policy set to Disabled; 0 is the value that enables Automatic Updates.".into(),
+            "If updates are delivered by an administrator or another servicing route, or this is a managed or test machine, or you deliberately update by hand on a routine, ignore this. Otherwise set Computer Configuration > Administrative Templates > Windows Components > Windows Update > Manage end user experience > Configure Automatic Updates to Not Configured in the Group Policy Editor (on older Windows the policy sits directly under Windows Update; editions without the editor need the NoAutoUpdate value removed or set to 0, which is likely how a tweak tool set it), then open Settings > Windows Update, check for updates and install what is offered, and re-scan. If the value returns, a policy is holding it, so ask the administrator who manages this PC. This app never changes update or security settings for you.",
+        );
+    }
+    // Remote Desktop explicitly allowed: another device that
+    // can reach this PC over a network can try to sign in to
+    // it, the classic leftover from turning it on once for
+    // help or a trip and forgetting it. Only the resolved
+    // explicit allow warns (local fDenyTSConnections 0 with no
+    // blocking policy); a local deny, a blocking policy and
+    // every unread state stay unflagged. The fix is manual
+    // only, with the intentional cases named first (managed,
+    // work or test machine, remote access in real use),
+    // because Remote Desktop is a security choice this app
+    // never changes: neither value is ever written.
+    if hw.remote_desktop_allowed == Some(true) {
+        push(
+            Severity::Warn,
+            "Remote Desktop",
+            "Incoming Remote Desktop connections are allowed, so another device on a network that can reach this PC can try to sign in to it.".into(),
+            "fDenyTSConnections is 0 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server (0 allows incoming Remote Desktop, 1 denies it) and no blocking policy value was read under HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services.".into(),
+            "If Remote Desktop is in real use, or this is a managed, work or test machine, ignore this and keep a strong sign-in password on every account that can use it. Otherwise open Settings > System > Remote Desktop, turn Remote Desktop off, then re-scan. If the switch is greyed out or turns itself on again, a policy is holding it, so ask the administrator who manages this PC. This app never changes Remote Desktop or security settings; use Settings, not the registry values, to change it.",
+        );
+    }
+    // TRIM/delete notifications explicitly off on a solid-state
+    // system drive: Windows never tells the drive which blocks
+    // deletes freed, so write performance decays as the drive
+    // fills and garbage collection works blind. Only an explicit
+    // 1 in the all-volumes policy value or the NTFS value warns,
+    // and only when the system drive is a confirmed SSD (NVMe or
+    // non-rotating SATA): on a hard disk or an unread drive kind
+    // the same value is not called a problem, and absent values
+    // stay unknown instead of claiming the Windows default. The
+    // fix is manual only, with the intentional-off cases named
+    // first (deleted-data recovery, a vendor or storage
+    // procedure); this app never writes either value and never
+    // runs fsutil.
+    if matches!(hw.storage, StorageKind::Nvme | StorageKind::Sata)
+        && (hw.delete_notify_policy_disabled == Some(true)
+            || hw.ntfs_delete_notify_disabled == Some(true))
+    {
+        let evidence = match (
+            hw.delete_notify_policy_disabled,
+            hw.ntfs_delete_notify_disabled,
+        ) {
+            (Some(true), Some(true)) => "DisableDeleteNotification is 1 under HKLM\\SYSTEM\\CurrentControlSet\\Policies (all volumes) and NtfsDisableDeleteNotify is 1 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem (NTFS); 0 is the value that enables delete notifications.".to_string(),
+            (Some(true), _) => "DisableDeleteNotification is 1 under HKLM\\SYSTEM\\CurrentControlSet\\Policies, which disables delete notifications for all volumes; 0 is the documented default that enables them.".to_string(),
+            _ => "NtfsDisableDeleteNotify is 1 under HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem, the value behind fsutil behavior DisableDeleteNotify for NTFS; 0 allows TRIM operations to be sent to the storage device.".to_string(),
+        };
+        push(
+            Severity::Warn,
+            "Storage TRIM",
+            "Windows delete notifications (TRIM) are turned off, so the solid-state system drive is never told which blocks file deletes freed and write speed decays as it fills.".into(),
+            evidence,
+            "If this is off on purpose for deleted-data recovery or a vendor or storage procedure, ignore this. Otherwise open Command Prompt as administrator, run fsutil behavior set DisableDeleteNotify 0, then fsutil behavior query DisableDeleteNotify and confirm the NTFS result is 0; no restart is needed. If the query still shows 1, a policy is holding it off: set Computer Configuration > Administrative Templates > System > Filesystem > Disable delete notifications on all volumes to Not Configured (or ask the administrator who set it), then re-scan. This app never changes either value and never runs fsutil for you.",
+        );
+    }
     if kind.is_portable() && hw.vendor_software.is_empty() {
         push(
             Severity::Info,
@@ -3157,7 +6620,7 @@ pub fn diagnose(
                 Severity::Info,
                 "GPU",
                 "Discrete GPU state is not measured (it may be asleep).".into(),
-                "It does not drive a display and no load reading exists; this app never polls it awake.".into(),
+                "It does not drive a display and has no counter instances right now; passive counters never wake it.".into(),
                 if kind.is_portable() {
                     "Judge sleep by battery discharge rate. No action needed."
                 } else {
@@ -3305,6 +6768,13 @@ pub fn diagnose(
             "See the log page (filter: Errors) for the rest.",
         );
     }
+    // Problems first, worst first: errors, then warnings, then info.
+    // Stable, so checks keep their own order inside one severity.
+    out.sort_by_key(|p| match p.severity {
+        Severity::Error => 0,
+        Severity::Warn => 1,
+        Severity::Info => 2,
+    });
     out
 }
 
@@ -3328,7 +6798,10 @@ pub fn diagnostic(
         out.push_str(&format!("- {line}\n"));
     }
     let problems = diagnose(hw, cfg, report, None, log);
-    out.push_str("\n## Problems found\n");
+    let (errors, warnings, info) = problem_counts(&problems);
+    out.push_str(&format!(
+        "\n## Problems found ({errors} errors, {warnings} warnings, {info} info)\n"
+    ));
     if problems.is_empty() {
         out.push_str("- None. Every checked subsystem reported healthy.\n");
     }
@@ -3398,25 +6871,78 @@ pub fn diagnostic(
                 r.verify_ok, r.verify_checked
             ));
         }
+        // Matching lines collapse to the count above; only lines
+        // that differ are listed, so the report stays readable and
+        // nothing that matters is hidden.
+        let mut matching = 0usize;
         for v in &r.verify {
-            out.push_str(&format!("- {v}\n"));
+            if v.ends_with(" OK") {
+                matching += 1;
+            } else {
+                out.push_str(&format!("- {v}\n"));
+            }
+        }
+        if matching > 0 {
+            out.push_str(&format!(
+                "- ({matching} matching readback lines collapsed; full detail is in the Live log Verify section)\n"
+            ));
         }
         out.push_str("\n### Manual checks\n");
         if r.manual.is_empty() {
             out.push_str("- none\n");
         }
+        let mut why = 0usize;
         for m in &r.manual {
-            out.push_str(&format!("- {m}\n"));
+            if m.contains(": Why: ") {
+                why += 1;
+            } else {
+                out.push_str(&format!("- {m}\n"));
+            }
+        }
+        if why > 0 {
+            out.push_str(&format!(
+                "- ({why} per-setting explanations collapsed; full text is in the Live log Why section)\n"
+            ));
         }
     } else {
         out.push_str("\n## Last apply\nNo mode has been applied in this session.\n");
     }
-    out.push_str("\n## Session log\n```\n");
-    for line in log {
-        out.push_str(&line.text);
-        out.push('\n');
+    out.push_str("\n## Session log (grouped)\n");
+    if log.is_empty() {
+        out.push_str("- empty\n");
     }
-    out.push_str("```\n\n## Notes for support\n");
+    for section in log_sections(log) {
+        out.push_str(&format!(
+            "\n### {} - {}\n",
+            section.group.label(),
+            section.summary
+        ));
+        if section.group.starts_collapsed() {
+            // Reference detail: mismatches and warnings/errors are
+            // still listed; the matching bulk is the summary above.
+            for line in &log[section.start..section.start + section.len] {
+                if line.level == LogLevel::Warn
+                    || line.level == LogLevel::Error
+                    || (section.group == LogGroup::Verify && !line.text.ends_with(" OK"))
+                {
+                    out.push_str(&format!(
+                        "- [{}] {}\n",
+                        elapsed_label(line.at_secs),
+                        line.text
+                    ));
+                }
+            }
+        } else {
+            for line in &log[section.start..section.start + section.len] {
+                out.push_str(&format!(
+                    "- [{}] {}\n",
+                    elapsed_label(line.at_secs),
+                    line.text
+                ));
+            }
+        }
+    }
+    out.push_str("\n## Notes for support\n");
     out.push_str(&format!("- Power values are written with the Windows powrprof API (PowerWriteAC/DCValueIndex) to a fresh plan derived from Balanced, named {} Maximum / {} Efficient. Balanced-derived plans are used because they activate reliably on Modern Standby machines. Writes take effect when the plan is re-activated with PowerSetActiveScheme.\n", APP_NAME, APP_NAME));
     out.push_str("- The Windows 11 Power Mode setting (Best Performance / Best Efficiency) is set through PowerSetUserConfiguredAC/DCPowerMode where available. Processor settings are mirrored into the matching overlay scheme after its previous values are snapshotted, so rollback can restore them; a mirror that does not read back is reported as a failure.\n");
     out.push_str("- Class-1 (P-core) settings that are absent on non-hybrid CPUs are skipped, not failures.\n");
@@ -3424,7 +6950,7 @@ pub fn diagnostic(
         "- Registry failures under HKLM usually mean the app was not running as administrator.\n",
     );
     out.push_str("- This app is standalone: it calls no other app or tool. The vendor profile and fan settings are manual steps; fan boost stays off in both modes.\n");
-    out.push_str("- The app never polls the discrete GPU (no external GPU tool): polling wakes it and prevents battery sleep. Judge discrete-GPU sleep by the battery discharge rate.\n");
+    out.push_str("- GPU load comes from the passive Windows GPU Engine performance counters, split per adapter. Reading them never opens or wakes a sleeping discrete GPU, and no external GPU tool is used.\n");
     out.push_str(&format!("- Rules are editable in {} beside the exe; out-of-range values are clamped to safe ranges. Adjust the rules there before changing the program.\n", config_file_name()));
     out.push_str("- Rollback restores the previous plan, registry values, display rate and the snapshotted overlay processor values. The Windows Power Mode vote is not snapshotted; re-applying a mode or choosing a Power Mode in Windows Settings resets it.\n");
     out.push_str(&format!(
@@ -3436,20 +6962,30 @@ pub fn diagnostic(
 // ------------------------------------------------------------------ cockpit
 /// Live sensor snapshot. Every field is optional: a value exists only when a
 /// real source reported it. Nothing here is ever estimated or invented, and
-/// the discrete GPU is never polled to fill these in.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// a sleeping discrete GPU is never woken to fill these in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sensors {
     pub battery_percent: Option<u32>,
     pub on_ac: Option<bool>,
     /// Battery discharge power in watts, battery driver only, on battery.
     pub discharge_watts: Option<f32>,
+    /// Battery charge power in watts, battery driver only, plugged in
+    /// and charging. None when the battery reports no charge rate.
+    pub charge_watts: Option<f32>,
     /// Total CPU load percent from Windows system times (idle vs kernel +
     /// user deltas). Safe on every machine class; never touches a GPU.
     pub cpu_load_percent: Option<f32>,
-    /// GPU engine load percent from Windows GPU counters. Only ever read
-    /// when the discrete GPU is already awake and driving the
-    /// display on a desktop, so the read cannot wake a sleeping GPU.
+    /// Busiest GPU engine load percent across adapters, from the passive
+    /// Windows GPU Engine PDH counters (Task Manager's source). PDH reads
+    /// dxgkrnl accounting only: no vendor library, no device open, so a
+    /// sleeping discrete GPU is never woken to fill this in. A sleeping
+    /// adapter simply has no counter instances.
     pub gpu_load_percent: Option<f32>,
+    /// Load of the adapter(s) driving a display (integrated on hybrid).
+    pub gpu_display_percent: Option<f32>,
+    /// Load of adapter(s) not driving a display (discrete on hybrid).
+    /// None = no instances: asleep or idle, shown as a dash, never 0% fake.
+    pub gpu_discrete_percent: Option<f32>,
     /// Physical memory used percent from GlobalMemoryStatusEx.
     pub ram_used_percent: Option<f32>,
     /// Physical memory used / total in GiB, same source.
@@ -3685,20 +7221,18 @@ pub fn gpu_state(
     GpuState::NotMeasured
 }
 
-/// May the app read Windows GPU engine counters? Only when the discrete
-/// GPU is already awake on a desktop (driving a display, or the
-/// only adapter). On any portable the counters are never touched: the
-/// instance list itself could wake a sleeping discrete GPU.
+/// May the app read Windows GPU engine counters? Yes on every chassis
+/// with a real GPU: the PDH GPU Engine counters are passive dxgkrnl
+/// accounting (the same source Task Manager shows for both adapters on
+/// a hybrid laptop). Reading them opens no device and calls no vendor
+/// library (NVML/ADL are what wake a sleeping dGPU), and a sleeping
+/// adapter has no instances, so it stays asleep and reads as absent.
+/// The old desktop-only gate meant a hybrid laptop never counted its
+/// discrete GPU in game at all.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn gpu_load_poll_allowed(kind: ChassisKind, gpus: &[String], display_gpus: &[String]) -> bool {
-    if kind != ChassisKind::Desktop {
-        return false;
-    }
-    let real = real_gpus(gpus);
-    let Some(featured) = featured_gpu(gpus) else {
-        return false;
-    };
-    is_discrete_gpu(&featured) && (gpu_drives_display(&featured, display_gpus) || real.len() == 1)
+    let _ = (kind, display_gpus);
+    !real_gpus(gpus).is_empty()
 }
 
 /// Total CPU load percent from two GetSystemTimes snapshots
@@ -3717,30 +7251,30 @@ pub fn cpu_load_from_times(prev: (u64, u64, u64), now: (u64, u64, u64)) -> Optio
     Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-/// Aggregate Windows GPU Engine counter instances into one load percent.
-/// Instance names look like
-/// `pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D`.
-/// Task Manager's method: sum utilisation per engine type, then take the
-/// busiest engine type. Summing every instance would double-count.
+/// (display-adapter, other-adapter, busiest) GPU loads.
+pub type GpuLoads = (Option<f32>, Option<f32>, Option<f32>);
+
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn gpu_load_from_instances(instances: &[(String, f64)]) -> Option<f32> {
-    // Group by adapter (LUID) and engine type first. Summing across
-    // adapters would double-count on a multi-GPU desktop, so the result is
-    // the busiest engine type of the busiest adapter. The caller labels the
-    // scope honestly: this is an all-engines counter read, not a per-app or
-    // vendor reading.
-    let mut by_adapter_engine: Vec<((String, String), f64)> = Vec::new();
+pub fn gpu_loads_from_instances(
+    instances: &[(String, f64)],
+    display_luids: &[(i32, u32)],
+) -> GpuLoads {
+    type EngineSums = Vec<((Option<(i32, u32)>, String), f64)>;
+    let mut by_adapter_engine: EngineSums = Vec::new();
     for (name, value) in instances {
         if !value.is_finite() || *value < 0.0 {
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        let luid = lower
-            .split("luid_")
-            .nth(1)
-            .and_then(|rest| rest.split("_phys").next())
-            .unwrap_or("unknown")
-            .to_string();
+        let luid = lower.split("luid_").nth(1).and_then(|rest| {
+            let mut parts = rest.split('_');
+            let hi = parts.next()?.strip_prefix("0x")?;
+            let lo = parts.next()?.strip_prefix("0x")?;
+            Some((
+                i32::from_str_radix(hi, 16).ok()?,
+                u32::from_str_radix(lo, 16).ok()?,
+            ))
+        });
         let engine = lower
             .rsplit("engtype_")
             .next()
@@ -3753,12 +7287,26 @@ pub fn gpu_load_from_instances(instances: &[(String, f64)]) -> Option<f32> {
             None => by_adapter_engine.push((key, *value)),
         }
     }
-    by_adapter_engine
-        .into_iter()
-        .map(|(_, sum)| sum)
-        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))))
-        .map(|v| v.clamp(0.0, 100.0) as f32)
+    let (mut display, mut other) = (None::<f64>, None::<f64>);
+    for ((luid, _), sum) in by_adapter_engine {
+        let slot = match luid {
+            Some(l) if display_luids.contains(&l) => &mut display,
+            Some(_) => &mut other,
+            // Unparseable LUID: count toward busiest only via other slot
+            // when no display LUIDs are known; never invent a split.
+            None if display_luids.is_empty() => &mut other,
+            None => continue,
+        };
+        *slot = Some(slot.map_or(sum, |a: f64| a.max(sum)));
+    }
+    let clamp = |v: Option<f64>| v.map(|x| x.clamp(0.0, 100.0) as f32);
+    let busiest = match (display, other) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    (clamp(display), clamp(other), clamp(busiest))
 }
+
 /// Which real reading each of the four gauge slots shows. Own sources
 /// only: CPU load, GPU load/state, battery or display, RAM. Temperature
 /// and fan speed have no safe own source without drivers or external
@@ -3782,6 +7330,155 @@ pub fn gauge_plan(kind: ChassisKind, has_battery: bool, sensors: &Sensors) -> [G
         GaugeKind::Display
     };
     [GaugeKind::CpuLoad, GaugeKind::Gpu, third, GaugeKind::Ram]
+}
+
+/// Estimated battery runtime in minutes at the current discharge rate:
+/// remaining energy (full-charge capacity x charge percent) divided by
+/// the measured discharge watts. This is the same kind of approximate
+/// figure Windows reports as seconds of battery life remaining, and it
+/// moves with load, brightness and radios, so callers must label it as
+/// an estimate at the current drain, never a promise. Returns None
+/// when any input is missing or implausible (no percent, no full-charge
+/// capacity, a near-zero or absurd drain, or a result over 48 hours),
+/// Plain label for free system-volume space, decimal GB to match the
+/// capacity the scan already reports: "420 GB", "8.5 GB", "0.4 GB".
+/// One decimal below 20 GB, where the update thresholds live, so a
+/// value just under a threshold never rounds up across it in text.
+pub fn storage_free_label(bytes: u64) -> String {
+    let gb = bytes as f64 / 1_000_000_000.0;
+    if gb < 20.0 {
+        // Truncate, never round: 2.99 GB must read 2.9, not 3.0.
+        format!("{:.1} GB", (gb * 10.0).trunc() / 10.0)
+    } else {
+        format!("{} GB", gb.trunc() as u64)
+    }
+}
+
+/// Battery temperature from the driver value, tenths of a degree
+/// Kelvin, as tenths of a degree Celsius. Implausible answers (zero,
+/// or outside -20 to 80 C) stay unknown: some firmware reports a
+/// placeholder instead of a sensor, and a fake reading is worse than
+/// none.
+pub fn battery_temperature_tenths_c(tenths_kelvin: u32) -> Option<i32> {
+    let tenths_c = tenths_kelvin as i64 - 2732;
+    (-200..=800).contains(&tenths_c).then_some(tenths_c as i32)
+}
+
+/// Plain label for a battery temperature: "31.5 °C", "-2.0 °C".
+pub fn battery_temperature_label(tenths_c: i32) -> String {
+    format!("{:.1} °C", tenths_c as f64 / 10.0)
+}
+
+/// instead of inventing a number. Rounded to the nearest 5 minutes:
+/// the inputs do not support minute precision.
+pub fn battery_runtime_minutes(
+    percent: Option<u32>,
+    full_mwh: Option<u32>,
+    discharge_watts: Option<f32>,
+) -> Option<u32> {
+    let percent = percent.filter(|p| (1..=100).contains(p))?;
+    // 1 Wh to 300 Wh covers handhelds through large laptop packs and
+    // excludes placeholder capacities some firmware reports.
+    let full_mwh = full_mwh.filter(|f| (1_000..=300_000).contains(f))?;
+    let watts = discharge_watts.filter(|w| w.is_finite() && (0.5..=200.0).contains(w))?;
+    let remaining_wh = full_mwh as f64 / 1000.0 * percent as f64 / 100.0;
+    let minutes = remaining_wh / watts as f64 * 60.0;
+    if !minutes.is_finite() || minutes < 1.0 || minutes > 48.0 * 60.0 {
+        return None;
+    }
+    let rounded = (minutes / 5.0).round() * 5.0;
+    Some((rounded as u32).max(5))
+}
+
+/// Plain label for a runtime estimate, for example "about 3 h 20 min
+/// left at current drain" or "about 45 min left at current drain".
+pub fn battery_runtime_label(minutes: u32) -> String {
+    if minutes >= 60 {
+        let (h, m) = (minutes / 60, minutes % 60);
+        if m == 0 {
+            format!("about {h} h left at current drain")
+        } else {
+            format!("about {h} h {m} min left at current drain")
+        }
+    } else {
+        format!("about {minutes} min left at current drain")
+    }
+}
+
+/// Short runtime label for the one-line dashboard gauge sub-text,
+/// which elides at narrow widths: "~4 h left" / "~3 h 20 min left" /
+/// "~45 min left". The tilde carries the estimate honesty in the
+/// space available; scan and report use the full label.
+pub fn battery_runtime_short_label(minutes: u32) -> String {
+    if minutes >= 60 {
+        let (h, m) = (minutes / 60, minutes % 60);
+        if m == 0 {
+            format!("~{h} h left")
+        } else {
+            format!("~{h} h {m} min left")
+        }
+    } else {
+        format!("~{minutes} min left")
+    }
+}
+
+/// Estimated minutes to a full charge at the current charge rate:
+/// missing energy (full-charge capacity times the unfilled share)
+/// over measured charge watts. None when percent, capacity or rate
+/// is missing or implausible, and at 100% where there is nothing to
+/// fill, instead of inventing a number. Rounded to the nearest
+/// 5 minutes: the inputs do not support minute precision, and the
+/// rate itself usually eases as the battery nears full, so the
+/// label always says "at current charge rate".
+pub fn battery_charge_minutes(
+    percent: Option<u32>,
+    full_mwh: Option<u32>,
+    charge_watts: Option<f32>,
+) -> Option<u32> {
+    let percent = percent.filter(|p| *p < 100)?;
+    // Same capacity bounds as the runtime estimate.
+    let full_mwh = full_mwh.filter(|f| (1_000..=300_000).contains(f))?;
+    // 0.5 W trickle to 300 W fast charge; outside that the rate is a
+    // placeholder, not a measurement.
+    let watts = charge_watts.filter(|w| w.is_finite() && (0.5..=300.0).contains(w))?;
+    let missing_wh = full_mwh as f64 / 1000.0 * (100 - percent) as f64 / 100.0;
+    let minutes = missing_wh / watts as f64 * 60.0;
+    if !minutes.is_finite() || minutes < 1.0 || minutes > 24.0 * 60.0 {
+        return None;
+    }
+    let rounded = (minutes / 5.0).round() * 5.0;
+    Some((rounded as u32).max(5))
+}
+
+/// Plain label for a charge estimate, for example "about 1 h 20 min
+/// to full at current charge rate" or "about 35 min to full at
+/// current charge rate".
+pub fn battery_charge_label(minutes: u32) -> String {
+    if minutes >= 60 {
+        let (h, m) = (minutes / 60, minutes % 60);
+        if m == 0 {
+            format!("about {h} h to full at current charge rate")
+        } else {
+            format!("about {h} h {m} min to full at current charge rate")
+        }
+    } else {
+        format!("about {minutes} min to full at current charge rate")
+    }
+}
+
+/// Short charge label for the one-line dashboard gauge sub-text:
+/// "~1 h 20 min to full" / "~35 min to full".
+pub fn battery_charge_short_label(minutes: u32) -> String {
+    if minutes >= 60 {
+        let (h, m) = (minutes / 60, minutes % 60);
+        if m == 0 {
+            format!("~{h} h to full")
+        } else {
+            format!("~{h} h {m} min to full")
+        }
+    } else {
+        format!("~{minutes} min to full")
+    }
 }
 
 /// Fraction 0..1 for a stat bar. NaN, infinity and out-of-range inputs
@@ -4003,7 +7700,7 @@ pub fn short_actual(rest: &str) -> String {
     let r = rest.trim();
     if r.starts_with("skipped on a desktop") {
         "Skipped \u{b7} desktop".into()
-    } else if r == "absent on this CPU, skipped" {
+    } else if r == "absent on this system, skipped" {
         "Skipped \u{b7} absent".into()
     } else if r.starts_with("unreadable on a hybrid CPU") {
         "Unreadable \u{b7} skipped".into()
@@ -4220,6 +7917,18 @@ impl SampleBuffer {
     }
 }
 
+/// The brightness to set on the live panel for the power source in
+/// use. Unknown source keeps the mode's headline value (Maximum
+/// plugged in, Efficient on battery) rather than guessing.
+pub fn live_brightness(mode: Mode, cfg: &Config, on_ac: Option<bool>) -> u32 {
+    match (mode, on_ac) {
+        (Mode::Maximum, Some(false)) => cfg.maximum_brightness_battery,
+        (Mode::Maximum, _) => cfg.maximum_brightness,
+        (Mode::Efficient, Some(true)) => cfg.efficient_brightness_plugged,
+        (Mode::Efficient, _) => cfg.efficient_brightness,
+    }
+}
+
 /// Headline + honest summary for the hero, derived from mode, chassis and
 /// config. Desktop Efficient never claims battery savings.
 /// The four why-lines on a dashboard Mode Card. Every line is derived from
@@ -4227,14 +7936,22 @@ impl SampleBuffer {
 /// boost/EPP per power source, parking, Energy Saver, fans automatic.
 /// A desktop never gets a battery line; a portable never gets an AC-only
 /// claim dressed up as the whole story.
-pub fn mode_card_lines(mode: Mode, desktop: bool, hybrid: bool, hz: Option<u32>) -> [String; 4] {
+pub fn mode_card_lines(
+    mode: Mode,
+    desktop: bool,
+    hybrid: bool,
+    hz: Option<u32>,
+    cfg: &Config,
+) -> [String; 4] {
     match mode {
         Mode::Maximum => [
             "Boost aggressive, EPP 0 on AC".into(),
             "No core parking on AC, devices full power".into(),
-            match hz {
-                Some(h) => format!("{h} Hz, never sleep on AC"),
-                None => "Panel refresh, never sleep on AC".into(),
+            match (hz, cfg.maximum_standby_minutes) {
+                (Some(h), 0) => format!("{h} Hz, never sleep on AC"),
+                (Some(h), m) => format!("{h} Hz, sleep after {m} min on AC"),
+                (None, 0) => "Panel refresh, never sleep on AC".into(),
+                (None, m) => format!("Panel refresh, sleep after {m} min on AC"),
             },
             "Fans automatic, never forced".into(),
         ],
@@ -4255,7 +7972,10 @@ pub fn mode_card_lines(mode: Mode, desktop: bool, hybrid: bool, hz: Option<u32>)
                 (false, Some(h)) => format!("Idle cores park, screen {h} Hz"),
                 (false, None) => "Idle cores park, lower refresh".into(),
             },
-            "Energy Saver from 50% battery".into(),
+            format!(
+                "Energy Saver from {}% battery",
+                cfg.efficient_energy_saver_percent
+            ),
             "Quiet, not crippled on AC".into(),
         ],
     }
@@ -4320,14 +8040,14 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
         )),
     }
     if portable {
-        let bright = if max {
-            cfg.maximum_brightness
+        let (bright_ac, bright_dc) = if max {
+            (cfg.maximum_brightness, cfg.maximum_brightness_battery)
         } else {
-            cfg.efficient_brightness
+            (cfg.efficient_brightness_plugged, cfg.efficient_brightness)
         };
         rows.push(plan_row(
             "Brightness",
-            format!("{bright}% panel brightness"),
+            format!("{bright_ac}% plugged in, {bright_dc}% battery"),
             true,
         ));
     } else {
@@ -4353,6 +8073,11 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
             "No battery on desktop".into(),
             false,
         ));
+        rows.push(plan_row(
+            "Battery warning",
+            "No battery on desktop".into(),
+            false,
+        ));
     } else {
         rows.push(plan_row(
             "Lid",
@@ -4366,23 +8091,68 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
         rows.push(plan_row(
             "Energy Saver",
             if max {
-                "Off in Maximum".into()
+                format!("Guard from {}% battery", cfg.maximum_energy_saver_percent)
             } else {
-                "Battery only, never AC".into()
+                format!(
+                    "From {}% battery, never AC",
+                    cfg.efficient_energy_saver_percent
+                )
             },
             true,
         ));
+        rows.push(plan_row(
+            "Battery warning",
+            format!(
+                "Warns at {}%, hibernates at 5%",
+                cfg.low_battery_warning_percent
+            ),
+            true,
+        ));
+        if !max {
+            rows.push(plan_row(
+                "Idle dim",
+                format!(
+                    "Dims to {}% on battery",
+                    cfg.efficient_dimmed_brightness_percent
+                        .min(cfg.efficient_brightness.saturating_sub(5).max(10))
+                ),
+                true,
+            ));
+        }
     }
     rows.push(plan_row(
         "Sleep timers",
         if max {
-            "Never sleep AC, safe timers DC".into()
+            // 0 = never, the default; a chosen timer is named plainly.
+            let sleep = if cfg.maximum_standby_minutes == 0 {
+                "never".to_string()
+            } else {
+                format!("{} min", cfg.maximum_standby_minutes)
+            };
+            let screen = if cfg.maximum_monitor_minutes == 0 {
+                "never".to_string()
+            } else {
+                format!("{} min", cfg.maximum_monitor_minutes)
+            };
+            if cfg.maximum_standby_minutes == 0 && cfg.maximum_monitor_minutes == 0 {
+                format!(
+                    "Never AC, sleep {} screen {} DC",
+                    cfg.maximum_standby_battery_minutes, cfg.maximum_monitor_battery_minutes
+                )
+            } else {
+                // Eight words at most, like every plan note.
+                format!(
+                    "Sleep {sleep}/{}, screen {screen}/{} min",
+                    cfg.maximum_standby_battery_minutes, cfg.maximum_monitor_battery_minutes
+                )
+            }
         } else {
             format!(
-                "Sleep {}, screen {}, hibernate {} min",
+                "Sleep {}/{} min, screen {}/{}, hibernate follows",
+                cfg.efficient_standby_plugged_minutes,
                 cfg.efficient_standby_minutes,
-                cfg.efficient_monitor_minutes,
-                ((cfg.efficient_standby_minutes * 60 + 1800).max(3600)) / 60
+                cfg.efficient_monitor_plugged_minutes,
+                cfg.efficient_monitor_minutes
             )
         },
         true,
@@ -4438,15 +8208,7 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
             false,
         ));
     } else {
-        rows.push(plan_row(
-            "Startup apps",
-            if max {
-                "Useful on, junk off".into()
-            } else {
-                "Useful and junk off".into()
-            },
-            true,
-        ));
+        rows.push(plan_row("Startup apps", "Useful on, junk off".into(), true));
     }
     if desktop {
         rows.push(plan_row(
@@ -4570,17 +8332,81 @@ pub fn split_os_build(os: &str) -> (String, String) {
     (os.to_string(), String::new())
 }
 
-/// Sensor sample cadence: once a second. The reads are own counters
-/// (system times, memory status, one PDH collect on a persistent query);
-/// the expensive lanes (battery driver, GPU counters) are throttled
-/// inside the platform layer. Rendering is separate: the dashboard
-/// repaints at a low animation cadence and scrolls the fixed graph
-/// window between samples, so motion stays smooth while samples stay
-/// honest and idle CPU stays in the under-1% class. (Twice-a-second
-/// samples plus 30 fps full-window repaints measured several percent CPU in Task
-/// Manager on a desktop; that cost bought nothing visible.)
-pub fn sensor_cadence() -> std::time::Duration {
-    std::time::Duration::from_millis(1000)
+/// How often the dashboard takes a live reading, as the user picked it.
+/// Same shape as the Windows Task Manager update speed (Normal once a
+/// second, Low every 4 seconds, Paused not at all), minus High: half-
+/// second samples buy nothing for discharge or CPU load here and only
+/// double the wake-ups. Low and Paused are the honest way to make the
+/// dashboard cost less; Paused freezes the last readings and the graph
+/// says so instead of presenting them as live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveUpdateSpeed {
+    Normal,
+    Low,
+    Paused,
+}
+
+impl LiveUpdateSpeed {
+    pub const ALL: [LiveUpdateSpeed; 3] = [
+        LiveUpdateSpeed::Normal,
+        LiveUpdateSpeed::Low,
+        LiveUpdateSpeed::Paused,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            LiveUpdateSpeed::Normal => "Normal",
+            LiveUpdateSpeed::Low => "Low",
+            LiveUpdateSpeed::Paused => "Paused",
+        }
+    }
+
+    /// Persisted label. Unknown labels read as Normal, so a state file
+    /// from a newer build can never freeze the dashboard by accident.
+    pub fn label(self) -> &'static str {
+        match self {
+            LiveUpdateSpeed::Normal => "normal",
+            LiveUpdateSpeed::Low => "low",
+            LiveUpdateSpeed::Paused => "paused",
+        }
+    }
+
+    pub fn from_label(s: &str) -> LiveUpdateSpeed {
+        match s {
+            "low" => LiveUpdateSpeed::Low,
+            "paused" => LiveUpdateSpeed::Paused,
+            _ => LiveUpdateSpeed::Normal,
+        }
+    }
+
+    /// Sample interval; None = paused, take no readings at all.
+    pub fn cadence(self) -> Option<std::time::Duration> {
+        match self {
+            LiveUpdateSpeed::Normal => Some(std::time::Duration::from_millis(1000)),
+            LiveUpdateSpeed::Low => Some(std::time::Duration::from_millis(4000)),
+            LiveUpdateSpeed::Paused => None,
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            LiveUpdateSpeed::Normal => "A reading every second.",
+            LiveUpdateSpeed::Low => "A reading every 4 seconds. Wakes the machine less.",
+            LiveUpdateSpeed::Paused => {
+                "No readings. The dashboard holds the last ones and says Paused."
+            }
+        }
+    }
+
+    /// How old a discharge sample may be and still count as the live
+    /// series: two sample intervals, never under the old 5 seconds, so
+    /// Low does not flip the graph to CPU load between its readings.
+    pub fn fresh_window_secs(self) -> f64 {
+        match self.cadence() {
+            Some(c) => (c.as_secs_f64() * 2.0).max(5.0),
+            None => f64::INFINITY,
+        }
+    }
 }
 
 /// Dashboard animation frame interval while the graph is visible and
@@ -4596,6 +8422,58 @@ pub fn graph_frame_interval() -> std::time::Duration {
 /// burning CPU behind other windows.
 pub fn graph_frame_interval_unfocused() -> std::time::Duration {
     std::time::Duration::from_millis(500)
+}
+
+/// Reduced motion follows the Windows Animation effects switch
+/// (Settings > Accessibility > Visual effects): only an explicit
+/// "animations off" answer reduces motion. An unread answer keeps
+/// the normal motion Windows ships with, never a guessed one.
+pub fn reduced_motion(animations_enabled: Option<bool>) -> bool {
+    animations_enabled == Some(false)
+}
+
+/// Switch knob position: animated between the ends normally, snapped
+/// straight to the end under reduced motion, so the state is never
+/// mid-travel for someone who turned animation effects off.
+pub fn switch_position(on: bool, animated: f32, reduced: bool) -> f32 {
+    if reduced {
+        if on {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        animated.clamp(0.0, 1.0)
+    }
+}
+
+/// Dashboard repaint interval: animation rate normally, but under
+/// reduced motion only when the next reading is due, so the graph
+/// steps once per reading instead of scrolling between them and the
+/// open dashboard wakes the machine no more than the readings do.
+pub fn dashboard_frame_interval(
+    focused: bool,
+    reduced: bool,
+    cadence: std::time::Duration,
+) -> std::time::Duration {
+    if reduced {
+        cadence
+    } else if focused {
+        graph_frame_interval()
+    } else {
+        graph_frame_interval_unfocused()
+    }
+}
+
+/// egui animation time for the style: the usual twelfth of a second,
+/// zero under reduced motion so egui's own animated values land on
+/// their end state in the same frame.
+pub fn animation_time_secs(reduced: bool) -> f32 {
+    if reduced {
+        0.0
+    } else {
+        1.0 / 12.0
+    }
 }
 
 /// Fixed live-graph time window. A fixed window is what makes the line
@@ -4655,12 +8533,195 @@ mod tests {
             let get = |n: &str| s.iter().find(|x| x.name == n).unwrap();
             // Closed lid on battery always sleeps; Energy Saver never on AC.
             assert_eq!(get("Lid action").dc, 1, "{mode:?}");
+            // Opening the lid always turns the display on, portable-only.
+            assert_eq!(
+                (get("Lid open action").ac, get("Lid open action").dc),
+                (1, 1),
+                "{mode:?}"
+            );
+            assert!(get("Lid open action").portable_only, "{mode:?}");
             assert_eq!(get("Energy Saver threshold %").ac, 0, "{mode:?}");
             // Every setting carries its reason.
             assert!(s.iter().all(|x| x.why.starts_with("Why:")), "{mode:?}");
+            // Battery guardrails hold in both modes.
+            assert_eq!(get("Low battery level %").dc, 10, "{mode:?}");
+            assert_eq!(get("Low battery warning").dc, 1, "{mode:?}");
+            assert_eq!(get("Low battery action").dc, 0, "{mode:?}");
+            assert_eq!(get("Reserve battery level %").dc, 7, "{mode:?}");
+            assert!(get("Reserve battery level %").portable_only, "{mode:?}");
+            // The warning ladder stays ordered: low, then reserve, then
+            // critical, so no warning is skipped or stacked on another.
+            assert!(
+                get("Critical battery level %").dc < get("Reserve battery level %").dc
+                    && get("Reserve battery level %").dc < get("Low battery level %").dc,
+                "{mode:?}"
+            );
+            assert_eq!(get("Critical battery level %").dc, 5, "{mode:?}");
+            assert_eq!(
+                (
+                    get("Critical battery warning").ac,
+                    get("Critical battery warning").dc
+                ),
+                (1, 1),
+                "{mode:?}"
+            );
+            assert!(get("Critical battery warning").portable_only, "{mode:?}");
+            // Autonomous mode stays enabled so the EPP rows take
+            // effect, and it applies to desktops too.
+            assert_eq!(
+                (get("CPU autonomous mode").ac, get("CPU autonomous mode").dc),
+                (1, 1),
+                "{mode:?}"
+            );
+            assert!(!get("CPU autonomous mode").portable_only, "{mode:?}");
+            // Performance thresholds: the OS-managed ramp fallback.
+            // Decrease always sits at least 20 points below increase
+            // (hysteresis, no oscillation), increase never exceeds 75
+            // (responsiveness kept), and the rows apply on desktops too.
+            for (inc, dec) in [
+                ("Perf increase E-cores %", "Perf decrease E-cores %"),
+                ("Perf increase P-cores %", "Perf decrease P-cores %"),
+            ] {
+                assert!(!get(inc).portable_only, "{mode:?} {inc}");
+                assert!(!get(dec).portable_only, "{mode:?} {dec}");
+                assert!(get(inc).ac <= 75 && get(inc).dc <= 75, "{mode:?} {inc}");
+                assert!(get(dec).ac + 20 <= get(inc).ac, "{mode:?} {dec}");
+                assert!(get(dec).dc + 20 <= get(inc).dc, "{mode:?} {dec}");
+            }
+            assert_eq!(get("Critical battery action").dc, 2, "{mode:?}");
+            assert!(get("Critical battery action").portable_only, "{mode:?}");
+            // A wake on battery always returns to sleep quickly.
+            assert_eq!(get("Unattended sleep timeout s").dc, 300, "{mode:?}");
+            assert!(!get("Unattended sleep timeout s").portable_only, "{mode:?}");
+            // Hybrid sleep protects the session on AC, never delays
+            // lid-close sleep on battery, and applies to desktops too.
+            assert_eq!(get("Hybrid sleep").ac, 1, "{mode:?}");
+            assert_eq!(get("Hybrid sleep").dc, 0, "{mode:?}");
+            assert!(!get("Hybrid sleep").portable_only, "{mode:?}");
+            // Buttons only ever sleep, in both modes and on desktops too:
+            // an accidental press never shuts the machine down.
+            for name in ["Power button action", "Sleep button action"] {
+                assert_eq!((get(name).ac, get(name).dc), (1, 1), "{mode:?} {name}");
+                assert!(!get(name).portable_only, "{mode:?} {name}");
+            }
+            // Idle dim lands before screen-off on battery, stays readable,
+            // and only touches portable integrated displays.
+            let dim = get("Dim display after s");
+            assert!(dim.portable_only, "{mode:?}");
+            assert!(
+                dim.dc > 0 && dim.dc < get("Monitor timeout s").dc,
+                "{mode:?}"
+            );
+            assert!(get("Dimmed brightness %").portable_only, "{mode:?}");
+            assert!(get("Dimmed brightness %").dc >= 40, "{mode:?}");
+            // Adaptive brightness: never on AC, portable-only, and only
+            // Efficient on battery may follow the light sensor.
+            assert!(get("Adaptive brightness").portable_only, "{mode:?}");
+            assert_eq!(get("Adaptive brightness").ac, 0, "{mode:?}");
             // No maximum device saving anywhere.
             assert!(get("PCIe link state").dc <= 1);
             assert!(get("Wi-Fi power saving").dc <= 2);
+            // USB 3 link power never reaches maximum saving (3), and
+            // applies on desktops too.
+            assert!(get("USB 3 link power").ac <= 2, "{mode:?}");
+            assert!(get("USB 3 link power").dc <= 2, "{mode:?}");
+            assert!(!get("USB 3 link power").portable_only, "{mode:?}");
+            // Video playback rows apply on desktops too, and only
+            // Efficient on battery may use the power-saving levers.
+            assert!(
+                !get("Video playback quality bias").portable_only,
+                "{mode:?}"
+            );
+            assert!(!get("When playing video").portable_only, "{mode:?}");
+            // Media sharing never uses legacy Away Mode (2), never blocks
+            // sleep on battery, and applies on desktops too.
+            assert!(!get("When sharing media").portable_only, "{mode:?}");
+            assert!(get("When sharing media").ac <= 1, "{mode:?}");
+            assert_eq!(get("When sharing media").dc, 0, "{mode:?}");
+            assert_eq!(get("Video playback quality bias").ac, 1, "{mode:?}");
+            // Slideshow: available plugged in in both modes, applies
+            // on desktops too, and only Efficient on battery pauses it.
+            assert!(!get("Background slideshow").portable_only, "{mode:?}");
+            assert_eq!(get("Background slideshow").ac, 0, "{mode:?}");
+            // AHCI link power: never the deepest DEVSLP state, and
+            // applies on desktops too (SATA storage is not portable-only).
+            assert!(!get("AHCI link power").portable_only, "{mode:?}");
+            assert!(get("AHCI link power").ac <= 2, "{mode:?}");
+            assert!(get("AHCI link power").dc <= 2, "{mode:?}");
+            // NVMe idle timeouts apply on desktops too, are never zero
+            // (ambiguous: disable vs evaluate at once), and stay within
+            // seconds so an idle drive still sleeps and heat is bounded.
+            for name in ["Primary NVMe idle ms", "Secondary NVMe idle ms"] {
+                assert!(!get(name).portable_only, "{mode:?} {name}");
+                assert!(
+                    get(name).ac >= 100 && get(name).ac <= 5000,
+                    "{mode:?} {name}"
+                );
+                assert!(
+                    get(name).dc >= 100 && get(name).dc <= 2000,
+                    "{mode:?} {name}"
+                );
+                assert!(get(name).ac >= get(name).dc, "{mode:?} {name}");
+            }
+            assert!(
+                get("Secondary NVMe idle ms").ac > get("Primary NVMe idle ms").ac,
+                "{mode:?}"
+            );
+            // NVMe latency tolerance: never zero (that blocks idle
+            // saving entirely), never the 200 ms Power Saver depth,
+            // and the secondary budget is never tighter than primary.
+            for name in ["Primary NVMe latency ms", "Secondary NVMe latency ms"] {
+                assert!(!get(name).portable_only, "{mode:?} {name}");
+                assert!(get(name).ac >= 15 && get(name).ac <= 100, "{mode:?} {name}");
+                assert!(get(name).dc >= 15 && get(name).dc <= 100, "{mode:?} {name}");
+            }
+            assert!(
+                get("Secondary NVMe latency ms").ac >= get("Primary NVMe latency ms").ac,
+                "{mode:?}"
+            );
+            assert!(
+                get("Secondary NVMe latency ms").dc >= get("Primary NVMe latency ms").dc,
+                "{mode:?}"
+            );
+            // Away Mode policy off everywhere, desktops too: sleep
+            // always means sleep, never a half-awake legacy state.
+            assert_eq!(
+                (get("Allow Away Mode").ac, get("Allow Away Mode").dc),
+                (0, 0),
+                "{mode:?}"
+            );
+            assert!(!get("Allow Away Mode").portable_only, "{mode:?}");
+            // Waking always asks for sign-in, desktops too: an opened
+            // lid never hands over an open session.
+            assert_eq!(
+                (get("Password on wake").ac, get("Password on wake").dc),
+                (1, 1),
+                "{mode:?}"
+            );
+            assert!(!get("Password on wake").portable_only, "{mode:?}");
+            // Real sleep states stay available everywhere, desktops
+            // too: timers decide when to sleep, this guarantees sleep
+            // exists to enter instead of hibernate-only fallback.
+            assert_eq!(
+                (
+                    get("Allow standby states").ac,
+                    get("Allow standby states").dc
+                ),
+                (1, 1),
+                "{mode:?}"
+            );
+            assert!(!get("Allow standby states").portable_only, "{mode:?}");
+            // Adaptive display timeout applies on desktops too, and is
+            // on plugged in in both modes.
+            assert!(!get("Adaptive display timeout").portable_only, "{mode:?}");
+            assert_eq!(get("Adaptive display timeout").ac, 1, "{mode:?}");
+            // App keep-awake requests are accepted everywhere, desktops
+            // too: started work and playback are never cut by a timer,
+            // and the timers still govern unrequested idle time.
+            for name in ["Allow display requests", "Allow system requests"] {
+                assert_eq!((get(name).ac, get(name).dc), (1, 1), "{mode:?} {name}");
+                assert!(!get(name).portable_only, "{mode:?} {name}");
+            }
         }
         let m = power_settings(Mode::Maximum, &cfg);
         let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
@@ -4670,13 +8731,74 @@ mod tests {
         );
         assert!(gm("Monitor timeout s").dc > 0);
         assert!(gm("Plan brightness %").dc <= 80);
+        assert_eq!(gm("Unattended sleep timeout s").ac, 0);
+        // Maximum plugged in keeps USB 3 links fully awake.
+        assert_eq!(gm("USB 3 link power").ac, 0);
+        // Maximum plugged in never dims under the user.
+        assert_eq!(gm("Dim display after s").ac, 0);
+        assert_eq!(gm("Dim display after s").dc, 300);
+        // Maximum brightness stays exact: no light sensor overrides it.
+        assert_eq!(gm("Adaptive brightness").dc, 0);
+        // Maximum video: performance bias everywhere, full quality
+        // plugged in, balanced only on battery.
+        assert_eq!(gm("Video playback quality bias").dc, 1);
+        assert_eq!(
+            (gm("When playing video").ac, gm("When playing video").dc),
+            (0, 1)
+        );
+        // Maximum plugged in keeps sharing awake.
+        assert_eq!(gm("When sharing media").ac, 1);
+        // Maximum never freezes a chosen slideshow.
+        assert_eq!(gm("Background slideshow").dc, 0);
+        // Maximum lock screen: readable 5 minutes plugged in, 60 seconds
+        // on battery, never lit forever.
+        assert_eq!(
+            (
+                gm("Lock screen timeout s").ac,
+                gm("Lock screen timeout s").dc
+            ),
+            (300, 60)
+        );
+        // Maximum AHCI: Active plugged in, HIPM only on battery.
+        assert_eq!((gm("AHCI link power").ac, gm("AHCI link power").dc), (0, 1));
+        // Maximum NVMe: waits longer before idling, bounded in seconds.
+        assert_eq!(
+            (gm("Primary NVMe idle ms").ac, gm("Primary NVMe idle ms").dc),
+            (1000, 200)
+        );
+        assert_eq!(
+            (
+                gm("Secondary NVMe idle ms").ac,
+                gm("Secondary NVMe idle ms").dc
+            ),
+            (5000, 2000)
+        );
+        // Maximum NVMe latency: shallow wake budget, never zero.
+        assert_eq!(
+            (
+                gm("Primary NVMe latency ms").ac,
+                gm("Primary NVMe latency ms").dc
+            ),
+            (15, 15)
+        );
+        assert_eq!(
+            (
+                gm("Secondary NVMe latency ms").ac,
+                gm("Secondary NVMe latency ms").dc
+            ),
+            (50, 50)
+        );
+        assert!(!gm("Primary NVMe latency ms").portable_only);
+        assert!(!gm("Secondary NVMe latency ms").portable_only);
+        // Maximum lets a present user extend the display timeout.
+        assert_eq!(gm("Adaptive display timeout").dc, 1);
     }
 
     #[test]
     fn standard_values_maximum() {
         let cfg = Config::default();
         let s = power_settings(Mode::Maximum, &cfg);
-        assert_eq!(s.len(), 30);
+        assert_eq!(s.len(), 152);
         let get = |n: &str| s.iter().find(|x| x.name == n).unwrap().ac;
         assert_eq!(get("CPU max E-cores %"), 100);
         assert_eq!(get("CPU min E-cores %"), 5);
@@ -4685,13 +8807,16 @@ mod tests {
         assert_eq!(get("Parking min P-cores %"), 100);
         assert_eq!(get("Plan brightness %"), 100);
         assert_eq!(get("Energy Saver threshold %"), 0);
+        // OS-managed ramp fallback: early up, late down, plugged in.
+        assert_eq!(get("Perf increase E-cores %"), 30);
+        assert_eq!(get("Perf decrease E-cores %"), 10);
     }
 
     #[test]
     fn standard_values_efficient() {
         let cfg = Config::default();
         let s = power_settings(Mode::Efficient, &cfg);
-        assert_eq!(s.len(), 30);
+        assert_eq!(s.len(), 152);
         let get = |n: &str| s.iter().find(|x| x.name == n).unwrap().clone();
         // Smart Efficient: one boost lever per source, no stacked cripples.
         assert_eq!(get("CPU max P-cores %").ac, 100);
@@ -4701,6 +8826,52 @@ mod tests {
         assert_eq!(get("Parking min P-cores %").dc, 0);
         assert_eq!(get("Standby timeout s").dc, 900);
         assert_eq!(get("Monitor timeout s").dc, 300);
+        // Efficient on battery follows room light; on AC it does not.
+        assert_eq!(get("Adaptive brightness").dc, 1);
+        // OS-managed ramp fallback: heavier load to ramp up, sooner
+        // step-down, on both sources.
+        assert_eq!(
+            (
+                get("Perf increase E-cores %").ac,
+                get("Perf increase E-cores %").dc
+            ),
+            (60, 75)
+        );
+        assert_eq!(
+            (
+                get("Perf decrease E-cores %").ac,
+                get("Perf decrease E-cores %").dc
+            ),
+            (40, 50)
+        );
+        // Efficient video: saving levers only on battery.
+        assert_eq!(get("Video playback quality bias").dc, 0);
+        assert_eq!(
+            (get("When playing video").ac, get("When playing video").dc),
+            (1, 2)
+        );
+        // Efficient never lets sharing block sleep.
+        assert_eq!(get("When sharing media").ac, 0);
+        // Efficient pauses the slideshow on battery only.
+        assert_eq!(get("Background slideshow").dc, 1);
+        // Efficient lock screen: 60 seconds on both sources.
+        let lock = get("Lock screen timeout s");
+        assert_eq!((lock.ac, lock.dc), (60, 60));
+        // Efficient AHCI: HIPM plugged in, HIPM+DIPM on battery.
+        let ahci = get("AHCI link power");
+        assert_eq!((ahci.ac, ahci.dc), (1, 2));
+        // Efficient NVMe: Windows Balanced defaults exactly.
+        let nvme = get("Primary NVMe idle ms");
+        assert_eq!((nvme.ac, nvme.dc), (200, 100));
+        let nvme2 = get("Secondary NVMe idle ms");
+        assert_eq!((nvme2.ac, nvme2.dc), (2000, 1000));
+        // Efficient NVMe latency: Windows Balanced defaults exactly.
+        let lat = get("Primary NVMe latency ms");
+        assert_eq!((lat.ac, lat.dc), (15, 50));
+        let lat2 = get("Secondary NVMe latency ms");
+        assert_eq!((lat2.ac, lat2.dc), (100, 100));
+        // Efficient on battery keeps the display timeout exact.
+        assert_eq!(get("Adaptive display timeout").dc, 0);
         let es = get("Energy Saver threshold %");
         assert_eq!((es.ac, es.dc), (0, 50));
         // AC and DC genuinely differ where the reason differs.
@@ -4714,6 +8885,70 @@ mod tests {
         assert_eq!(cfg.efficient_brightness, 100);
         assert_eq!(cfg.maximum_refresh_hz, 480);
         assert_eq!(fixed.len(), 2);
+    }
+
+    #[test]
+    fn maximum_timers_are_opt_in_and_ac_only() {
+        // Default: never plugged in, exactly the old Maximum table,
+        // battery guardrails fixed.
+        let cfg = Config::default();
+        assert_eq!(cfg.maximum_standby_minutes, 0);
+        assert_eq!(cfg.maximum_monitor_minutes, 0);
+        let m = power_settings(Mode::Maximum, &cfg);
+        let get = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (get("Standby timeout s").ac, get("Standby timeout s").dc),
+            (0, 1800)
+        );
+        assert_eq!(
+            (get("Monitor timeout s").ac, get("Monitor timeout s").dc),
+            (0, 600)
+        );
+        assert_eq!(get("Hibernate timeout s").ac, 0);
+        assert_eq!(get("Dim display after s").ac, 0);
+
+        // Chosen timers apply plugged in only; screen and sleep stay
+        // independent, hibernate follows sleep, dim precedes blank,
+        // and the battery guardrails never move.
+        let (cfg, notes) =
+            Config::from_toml("maximum_standby_minutes = 60\nmaximum_monitor_minutes = 20\n")
+                .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let m = power_settings(Mode::Maximum, &cfg);
+        let get = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (get("Standby timeout s").ac, get("Standby timeout s").dc),
+            (3600, 1800)
+        );
+        assert_eq!(
+            (get("Monitor timeout s").ac, get("Monitor timeout s").dc),
+            (1200, 600)
+        );
+        assert_eq!(get("Hibernate timeout s").ac, 5400);
+        assert_eq!(get("Dim display after s").ac, 600);
+        // Efficient is untouched by the Maximum timers.
+        let e = power_settings(Mode::Efficient, &cfg);
+        let standby = e.iter().find(|x| x.name == "Standby timeout s").unwrap();
+        assert_eq!((standby.ac, standby.dc), (1800, 900));
+
+        // Out-of-range values clamp to the caps, never apply raw.
+        let (cfg, fixed) =
+            Config::from_toml("maximum_standby_minutes = 9999\nmaximum_monitor_minutes = 9999\n")
+                .unwrap();
+        assert_eq!(cfg.maximum_standby_minutes, 240);
+        assert_eq!(cfg.maximum_monitor_minutes, 120);
+        assert_eq!(fixed.len(), 2);
+
+        // Screen longer than sleep is named as a likely mistake.
+        let cfg = Config {
+            maximum_standby_minutes: 30,
+            maximum_monitor_minutes: 60,
+            ..Default::default()
+        };
+        assert!(cfg
+            .warnings()
+            .iter()
+            .any(|w| w.contains("Maximum screen-off timer")));
     }
 
     #[test]
@@ -4762,6 +8997,127 @@ mod tests {
         assert!(d.contains("2026-01-01 12:00"));
         assert!(d.contains("## Detected hardware"));
         assert!(d.contains("## Config in use"));
+    }
+
+    #[test]
+    fn log_sections_collapse_verify_and_why_with_honest_summaries() {
+        let mut log = vec![
+            LogLine::grouped("Laptop: X".into(), LogLevel::Info, LogGroup::Scan),
+            LogLine::grouped("Maximum applied".into(), LogLevel::Ok, LogGroup::Apply),
+        ];
+        for i in 1..=152 {
+            log.push(LogLine::grouped(
+                format!("Setting {i}: AC=1 DC=2 OK"),
+                LogLevel::Info,
+                LogGroup::Verify,
+            ));
+        }
+        for i in 1..=152 {
+            log.push(LogLine::grouped(
+                format!("Setting {i}: Why: reason"),
+                LogLevel::Info,
+                LogGroup::Why,
+            ));
+        }
+        log.push(LogLine::grouped(
+            "Restart once".into(),
+            LogLevel::Warn,
+            LogGroup::Manual,
+        ));
+        let sections = log_sections(&log);
+        assert_eq!(sections.len(), 5);
+        assert_eq!(sections[2].summary, "152/152 read back correct");
+        assert_eq!(sections[3].summary, "152 settings explained");
+        assert!(sections[2].group.starts_collapsed());
+        assert!(sections[3].group.starts_collapsed());
+        assert!(!sections[1].group.starts_collapsed());
+        assert_eq!(sections[4].warnings, 1);
+        // A differing readback is named, never hidden in the count.
+        log[3].text = "Setting 2: intended AC=1 DC=2, actual AC=9 DC=2".into();
+        let sections = log_sections(&log);
+        assert_eq!(sections[2].summary, "151/152 read back correct, 1 differ");
+    }
+
+    #[test]
+    fn split_manual_keeps_actions_and_counts_why() {
+        let manual = vec![
+            "Vendor profile is a manual step.".to_string(),
+            "CPU min %: Why: idle floor stays low".to_string(),
+            "Restart Windows once.".to_string(),
+            "EPP %: Why: performance bias".to_string(),
+        ];
+        let (actions, why) = split_manual(&manual);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(why, 2);
+        assert!(actions.iter().all(|a| !a.contains("Why:")));
+    }
+
+    #[test]
+    fn progress_counter_is_not_a_new_log_step() {
+        assert_eq!(
+            progress_log_key("Writing power values (57/152)"),
+            "Writing power values"
+        );
+        assert_eq!(progress_log_key("Plan created"), "Plan created");
+        assert_eq!(progress_log_key("Step (beta)"), "Step (beta)");
+        assert_eq!(elapsed_label(7), "0:07");
+        assert_eq!(elapsed_label(754), "12:34");
+        assert_eq!(elapsed_label(3723), "1:02:03");
+    }
+
+    #[test]
+    fn diagnostic_export_groups_and_collapses_reference_bulk() {
+        let hw = Hardware {
+            manufacturer: "Micro-Star".into(),
+            model: "Notebook 14".into(),
+            secure_boot: Some(true),
+            firewall_off_profiles: Some(Vec::new()),
+            ..Default::default()
+        };
+        let mut log = vec![LogLine::grouped(
+            "Maximum applied".into(),
+            LogLevel::Ok,
+            LogGroup::Apply,
+        )];
+        for i in 1..=152 {
+            log.push(LogLine::grouped(
+                format!("Setting {i}: AC=1 DC=2 OK"),
+                LogLevel::Info,
+                LogGroup::Verify,
+            ));
+        }
+        let d = diagnostic(&hw, &Config::default(), None, &log, "2026-01-01 12:00");
+        assert!(d.contains("## Session log (grouped)"), "{d}");
+        assert!(d.contains("### Verify readback - 152/152 read back correct"));
+        assert!(!d.contains("Setting 57: AC=1"), "bulk must collapse: {d}");
+        assert!(d.contains("errors,"));
+        let healthy = healthy_checks(&hw);
+        assert!(healthy.iter().any(|h| h.contains("Secure Boot")));
+        assert!(healthy.iter().any(|h| h.contains("firewall")));
+        // Unknown is never a pass.
+        let unknown = healthy_checks(&Hardware::default());
+        assert!(!unknown.iter().any(|h| h.contains("Secure Boot")));
+    }
+
+    #[test]
+    fn diagnose_sorts_errors_before_warnings_before_info() {
+        let hw = Hardware::default();
+        let log = vec![LogLine::new("boom".into(), LogLevel::Error)];
+        let problems = diagnose(&hw, &Config::default(), None, None, &log);
+        let ranks: Vec<u8> = problems
+            .iter()
+            .map(|p| match p.severity {
+                Severity::Error => 0,
+                Severity::Warn => 1,
+                Severity::Info => 2,
+            })
+            .collect();
+        let mut sorted = ranks.clone();
+        sorted.sort_unstable();
+        assert_eq!(ranks, sorted);
+        assert_eq!(problems[0].severity, Severity::Error);
+        let (e, w, i) = problem_counts(&problems);
+        assert_eq!(e + w + i, problems.len());
     }
 
     #[test]
@@ -5171,6 +9527,61 @@ mod tests {
             "no proven foreground gain, never forced"
         );
         assert!(!eff.iter().any(|x| x.value == "PowerThrottlingOff"));
+        // MMCSS: Maximum reserves the documented minimum 10% for
+        // low-priority work and raises the network throttle cap to the
+        // documented maximum 70; Efficient restores the Windows 20 and
+        // 10. The tweak values 0 (clamped to 20), 100 (disables MMCSS)
+        // and FFFFFFFF (disables network protection) are never written.
+        assert_eq!(
+            find(&max, "SystemResponsiveness").val,
+            Some(RegVal::Dword(10))
+        );
+        assert_eq!(
+            find(&eff, "SystemResponsiveness").val,
+            Some(RegVal::Dword(20))
+        );
+        assert_eq!(
+            find(&max, "NetworkThrottlingIndex").val,
+            Some(RegVal::Dword(70))
+        );
+        assert_eq!(
+            find(&eff, "NetworkThrottlingIndex").val,
+            Some(RegVal::Dword(10))
+        );
+        for w in [&max, &eff] {
+            for value in ["SystemResponsiveness", "NetworkThrottlingIndex"] {
+                let write = find(w, value);
+                assert_eq!(write.hive, "HKLM");
+                assert!(write.key.ends_with(r"Multimedia\SystemProfile"), "{value}");
+                assert!(
+                    !matches!(
+                        write.val,
+                        Some(RegVal::Dword(0))
+                            | Some(RegVal::Dword(100))
+                            | Some(RegVal::Dword(u32::MAX))
+                    ),
+                    "{value} never writes a tweak value"
+                );
+            }
+        }
+        // Foreground scheduling: both modes restore the documented
+        // default 2 (short, variable, foreground 3:1 on a
+        // workstation). The Background services value 0x18, the
+        // decimal-26 mistake 0x1A and every other tweak value are
+        // never written.
+        for w in [&max, &eff] {
+            let write = find(w, "Win32PrioritySeparation");
+            assert_eq!(write.val, Some(RegVal::Dword(2)));
+            assert_eq!(write.hive, "HKLM");
+            assert_eq!(write.key, PRIORITY_CONTROL_KEY);
+            assert!(
+                !matches!(
+                    write.val,
+                    Some(RegVal::Dword(0x18)) | Some(RegVal::Dword(0x1A))
+                ),
+                "long fixed equal scheduling is never written"
+            );
+        }
         assert_eq!(
             find(&eff, "HighEfficiencyModeEnabled").val,
             Some(RegVal::Dword(1))
@@ -5186,6 +9597,68 @@ mod tests {
         );
         assert_eq!(find(&eff, "EfficiencyMode").val, Some(RegVal::Dword(5)));
         assert_eq!(find(&max, "EfficiencyMode").val, None);
+        // Windowed-games flip model: both modes plan the one flag
+        // in the global DirectX string; the platform merges it, so
+        // the plan itself must never carry a whole-string value
+        // that could clobber Auto HDR or variable refresh rate.
+        for w in [&max, &eff] {
+            let write = find(w, DIRECTX_GLOBAL_VALUE);
+            assert_eq!(write.hive, "HKCU");
+            assert_eq!(write.key, GPU_PREF_KEY);
+            assert_eq!(
+                write.val,
+                Some(RegVal::Str("SwapEffectUpgradeEnable=1;".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn directx_global_merge_keeps_other_flags() {
+        assert_eq!(
+            merge_directx_global_settings(None),
+            "SwapEffectUpgradeEnable=1;"
+        );
+        assert_eq!(
+            merge_directx_global_settings(Some("")),
+            "SwapEffectUpgradeEnable=1;"
+        );
+        // Existing flags keep their values and order; only the
+        // flip-model flag flips, wherever it sits.
+        assert_eq!(
+            merge_directx_global_settings(Some(
+                "AutoHDREnable=0;SwapEffectUpgradeEnable=0;VRROptimizeEnable=1;"
+            )),
+            "AutoHDREnable=0;SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;"
+        );
+        assert_eq!(
+            merge_directx_global_settings(Some("AutoHDREnable=1;")),
+            "AutoHDREnable=1;SwapEffectUpgradeEnable=1;"
+        );
+        // A duplicated flag collapses to the single set value, and
+        // merging an already-merged string changes nothing, so
+        // drift checks stay quiet after apply.
+        let once = merge_directx_global_settings(Some(
+            "SwapEffectUpgradeEnable=0;AutoHDREnable=1;SwapEffectUpgradeEnable=0;",
+        ));
+        assert_eq!(once, "SwapEffectUpgradeEnable=1;AutoHDREnable=1;");
+        assert_eq!(merge_directx_global_settings(Some(&once)), once);
+        // The rollback snapshot validator accepts this value in
+        // the GPU-preference key, so the previous string restores.
+        let entry = (
+            "HKCU".to_string(),
+            GPU_PREF_KEY.to_string(),
+            DIRECTX_GLOBAL_VALUE.to_string(),
+            Some(RegVal::Str("AutoHDREnable=0;".into())),
+        );
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "",
+            &[],
+            std::slice::from_ref(&entry),
+            0
+        )
+        .is_ok());
     }
 
     #[test]
@@ -5327,6 +9800,160 @@ mod tests {
         });
         assert_eq!(drift.len(), 1);
         assert!(drift[0].contains("unreadable"));
+        // Hybrid sleep may be absent on Modern Standby machines: skipped
+        // with a reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Hybrid sleep" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No sleep button on this keyboard: same skipped-with-reason rule.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Sleep button action" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No multimedia subgroup on this system: all three multimedia rows are
+        // skipped with a reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.subgroup == SUB_MULTIMEDIA {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 3);
+        assert!(drift.iter().all(|d| d.contains("not present")), "{drift:?}");
+        // No console-lock timeout row on this system: skipped with a
+        // reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Lock screen timeout s" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No AHCI row on this system (NVMe-only storage): skipped with
+        // a reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "AHCI link power" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No Away Mode policy row on this system: skipped with a
+        // reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Allow Away Mode" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No password-on-wake row on this system: skipped with a
+        // reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Password on wake" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No allow-standby row on this system (Modern Standby):
+        // skipped with a reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Allow standby states" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No adaptive display timeout row on this system: skipped
+        // with a reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Adaptive display timeout" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No app keep-awake request rows on this system: skipped
+        // with a reason, never permanent drift.
+        for name in ["Allow display requests", "Allow system requests"] {
+            let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+                if s.name == name {
+                    None
+                } else {
+                    Some((s.ac, s.dc))
+                }
+            });
+            assert_eq!(drift.len(), 1, "{name}");
+            assert!(drift[0].contains("not present"), "{name} {drift:?}");
+        }
+        // No autonomous mode row on this system (no hardware
+        // P-states): skipped with a reason, never permanent drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "CPU autonomous mode" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].contains("not present"), "{drift:?}");
+        // No performance threshold rows on this system: skipped with
+        // a reason, never permanent drift.
+        for name in ["Perf increase E-cores %", "Perf decrease E-cores %"] {
+            let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+                if s.name == name {
+                    None
+                } else {
+                    Some((s.ac, s.dc))
+                }
+            });
+            assert_eq!(drift.len(), 1, "{name}");
+            assert!(drift[0].contains("not present"), "{name} {drift:?}");
+        }
+        // No NVMe idle timeout rows on this system (SATA-only storage
+        // or a vendor NVMe driver): skipped with a reason, never
+        // permanent drift.
+        for name in [
+            "Primary NVMe idle ms",
+            "Secondary NVMe idle ms",
+            "Primary NVMe latency ms",
+            "Secondary NVMe latency ms",
+        ] {
+            let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+                if s.name == name {
+                    None
+                } else {
+                    Some((s.ac, s.dc))
+                }
+            });
+            assert_eq!(drift.len(), 1, "{name}");
+            assert!(drift[0].contains("not present"), "{name} {drift:?}");
+        }
     }
 
     #[test]
@@ -5503,6 +10130,2341 @@ mod tests {
         assert_eq!(gm("Boost mode").ac, 2);
         assert_eq!(gm("CPU max E-cores %").ac, 100);
         assert_eq!(gm("EPP E-cores").ac, 0);
+        // Ramp policies: Maximum plugged in is IdealAggressive up and
+        // Single down; Efficient on battery is Single up, Ideal down.
+        // Rocket (2, straight to the extreme) is never used.
+        for name in [
+            "Perf increase policy E-cores",
+            "Perf increase policy P-cores",
+        ] {
+            assert_eq!((gm(name).ac, gm(name).dc), (3, 0), "{name}");
+            assert_eq!((get(name).ac, get(name).dc), (0, 1), "{name}");
+        }
+        for name in [
+            "Perf decrease policy E-cores",
+            "Perf decrease policy P-cores",
+        ] {
+            assert_eq!((gm(name).ac, gm(name).dc), (1, 0), "{name}");
+            assert_eq!((get(name).ac, get(name).dc), (0, 0), "{name}");
+        }
+        for rows in [&s, &m] {
+            for row in rows
+                .iter()
+                .filter(|x| x.name.contains("policy") && x.name.starts_with("Perf"))
+            {
+                assert_ne!(row.ac, 2, "{}", row.name);
+                assert_ne!(row.dc, 2, "{}", row.name);
+            }
+        }
+        // Ramp timing: the check interval stays in the fast documented
+        // range, never a leftover seconds-long latency tweak, and no
+        // increase or decrease spacing exceeds 60 ms in either mode.
+        assert_eq!(
+            (
+                gm("Perf check interval ms").ac,
+                gm("Perf check interval ms").dc
+            ),
+            (15, 30)
+        );
+        assert_eq!(
+            (
+                get("Perf check interval ms").ac,
+                get("Perf check interval ms").dc
+            ),
+            (30, 30)
+        );
+        for name in ["Perf increase time E-cores", "Perf increase time P-cores"] {
+            assert_eq!((gm(name).ac, gm(name).dc), (1, 1), "{name}");
+            assert_eq!((get(name).ac, get(name).dc), (1, 2), "{name}");
+        }
+        for name in ["Perf decrease time E-cores", "Perf decrease time P-cores"] {
+            assert_eq!((gm(name).ac, gm(name).dc), (2, 1), "{name}");
+            assert_eq!((get(name).ac, get(name).dc), (1, 1), "{name}");
+        }
+        for rows in [&s, &m] {
+            let check = rows
+                .iter()
+                .find(|x| x.name == "Perf check interval ms")
+                .unwrap();
+            assert!(check.ac <= 30 && check.dc <= 30);
+            for row in rows.iter().filter(|x| {
+                x.name.starts_with("Perf increase time") || x.name.starts_with("Perf decrease time")
+            }) {
+                assert!(row.ac * check.ac <= 60, "{}", row.name);
+                assert!(row.dc * check.dc <= 60, "{}", row.name);
+                assert!(!row.portable_only, "{}", row.name);
+            }
+        }
+    }
+
+    #[test]
+    fn idle_thresholds_keep_hysteresis_and_bounds() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        let ge = |n: &str| e.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (
+                gm("Idle promote threshold %").ac,
+                gm("Idle promote threshold %").dc
+            ),
+            (60, 50)
+        );
+        assert_eq!(
+            (
+                gm("Idle demote threshold %").ac,
+                gm("Idle demote threshold %").dc
+            ),
+            (40, 30)
+        );
+        assert_eq!(
+            (
+                ge("Idle promote threshold %").ac,
+                ge("Idle promote threshold %").dc
+            ),
+            (50, 40)
+        );
+        assert_eq!(
+            (
+                ge("Idle demote threshold %").ac,
+                ge("Idle demote threshold %").dc
+            ),
+            (30, 20)
+        );
+        for rows in [&m, &e] {
+            let promote = rows
+                .iter()
+                .find(|x| x.name == "Idle promote threshold %")
+                .unwrap();
+            let demote = rows
+                .iter()
+                .find(|x| x.name == "Idle demote threshold %")
+                .unwrap();
+            assert!(!promote.portable_only && !demote.portable_only);
+            assert_eq!(promote.ac, demote.ac + 20);
+            assert_eq!(promote.dc, demote.dc + 20);
+            assert!(promote.ac <= 60 && promote.dc <= 60);
+            assert!(demote.ac >= 20 && demote.dc >= 20);
+        }
+    }
+
+    #[test]
+    fn parking_times_keep_unpark_fast_and_park_bounded() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        let ge = |n: &str| e.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (
+                gm("Parking increase time").ac,
+                gm("Parking increase time").dc
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            (
+                gm("Parking decrease time").ac,
+                gm("Parking decrease time").dc
+            ),
+            (20, 10)
+        );
+        assert_eq!(
+            (
+                ge("Parking increase time").ac,
+                ge("Parking increase time").dc
+            ),
+            (3, 3)
+        );
+        assert_eq!(
+            (
+                ge("Parking decrease time").ac,
+                ge("Parking decrease time").dc
+            ),
+            (10, 5)
+        );
+        for rows in [&m, &e] {
+            let check = rows
+                .iter()
+                .find(|x| x.name == "Perf check interval ms")
+                .unwrap();
+            let inc = rows
+                .iter()
+                .find(|x| x.name == "Parking increase time")
+                .unwrap();
+            let dec = rows
+                .iter()
+                .find(|x| x.name == "Parking decrease time")
+                .unwrap();
+            assert!(!inc.portable_only && !dec.portable_only);
+            // Zero is never used, unparking is spaced at most 90 ms
+            // apart, and parking waits 150 to 300 ms after a burst.
+            assert!(inc.ac >= 1 && inc.dc >= 1);
+            assert!(inc.ac * check.ac <= 90 && inc.dc * check.dc <= 90);
+            assert!((150..=300).contains(&(dec.ac * check.ac)));
+            assert!((150..=300).contains(&(dec.dc * check.dc)));
+        }
+    }
+
+    #[test]
+    fn parking_responsiveness_calls_cores_back_before_saturation() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        let ge = |n: &str| e.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (
+                gm("Parking overutilization %").ac,
+                gm("Parking overutilization %").dc
+            ),
+            (60, 75)
+        );
+        assert_eq!(
+            (
+                ge("Parking overutilization %").ac,
+                ge("Parking overutilization %").dc
+            ),
+            (85, 85)
+        );
+        assert_eq!(
+            (
+                gm("Parking increase policy").ac,
+                gm("Parking increase policy").dc
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                ge("Parking increase policy").ac,
+                ge("Parking increase policy").dc
+            ),
+            (0, 3)
+        );
+        assert_eq!(
+            (
+                gm("Parking decrease policy").ac,
+                gm("Parking decrease policy").dc
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            (
+                ge("Parking decrease policy").ac,
+                ge("Parking decrease policy").dc
+            ),
+            (0, 0)
+        );
+        for rows in [&m, &e] {
+            for name in [
+                "Parking overutilization %",
+                "Parking increase policy",
+                "Parking decrease policy",
+            ] {
+                assert!(!rows.iter().find(|x| x.name == name).unwrap().portable_only);
+            }
+            let over = rows
+                .iter()
+                .find(|x| x.name == "Parking overutilization %")
+                .unwrap();
+            // Never the Power Saver 90 point, never below High 60.
+            assert!((60..=85).contains(&over.ac) && (60..=85).contains(&over.dc));
+            for name in ["Parking increase policy", "Parking decrease policy"] {
+                let pol = rows.iter().find(|x| x.name == name).unwrap();
+                // All possible cores (2) is never used either way.
+                assert_ne!(pol.ac, 2);
+                assert_ne!(pol.dc, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn short_threads_stay_snappy_without_waking_fast_cores_on_battery() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        let ge = |n: &str| e.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (
+                gm("Short thread scheduling").ac,
+                gm("Short thread scheduling").dc
+            ),
+            (2, 2)
+        );
+        assert_eq!(
+            (
+                ge("Short thread scheduling").ac,
+                ge("Short thread scheduling").dc
+            ),
+            (2, 4)
+        );
+        // Long work still saves in Efficient; only short bursts differ.
+        assert_eq!(
+            (ge("Scheduling policy").ac, ge("Scheduling policy").dc),
+            (4, 4)
+        );
+        for rows in [&m, &e] {
+            for name in ["Scheduling policy", "Short thread scheduling"] {
+                let row = rows.iter().find(|x| x.name == name).unwrap();
+                assert!(!row.portable_only);
+                // Preference only: exclusive 1/3 and leftover Automatic
+                // 5 are never used, so no core class is shut out.
+                assert!(matches!(row.ac, 2 | 4) && matches!(row.dc, 2 | 4));
+            }
+        }
+    }
+
+    #[test]
+    fn woken_performance_cores_start_fast_except_efficient_on_battery() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = m
+            .iter()
+            .find(|x| x.name == "P-core initial perf %")
+            .unwrap();
+        let ge = e
+            .iter()
+            .find(|x| x.name == "P-core initial perf %")
+            .unwrap();
+        assert_eq!((gm.ac, gm.dc), (100, 100));
+        assert_eq!((ge.ac, ge.dc), (100, 50));
+        for row in [gm, ge] {
+            assert!(!row.portable_only);
+            // Class-1 only: absent on non-hybrid CPUs, skipped there.
+            assert!(row.class1);
+            // Never below the Windows half-speed start, never over full.
+            assert!((50..=100).contains(&row.ac) && (50..=100).contains(&row.dc));
+        }
+    }
+
+    #[test]
+    fn latency_hints_answer_input_without_full_spikes_on_battery() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = |n: &str| m.iter().find(|x| x.name == n).unwrap();
+        let ge = |n: &str| e.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(
+            (
+                gm("Latency hint E-cores %").ac,
+                gm("Latency hint E-cores %").dc
+            ),
+            (99, 99)
+        );
+        assert_eq!(
+            (
+                gm("Latency hint P-cores %").ac,
+                gm("Latency hint P-cores %").dc
+            ),
+            (99, 99)
+        );
+        assert_eq!(
+            (
+                ge("Latency hint E-cores %").ac,
+                ge("Latency hint E-cores %").dc
+            ),
+            (99, 75)
+        );
+        assert_eq!(
+            (
+                ge("Latency hint P-cores %").ac,
+                ge("Latency hint P-cores %").dc
+            ),
+            (99, 50)
+        );
+        for rows in [&m, &e] {
+            for name in ["Latency hint E-cores %", "Latency hint P-cores %"] {
+                let row = rows.iter().find(|x| x.name == name).unwrap();
+                assert!(!row.portable_only);
+                // Zero ignores latency hints entirely; never used.
+                // Never above the Windows 99 either.
+                assert!((50..=99).contains(&row.ac) && (50..=99).contains(&row.dc));
+            }
+            assert!(
+                !rows
+                    .iter()
+                    .find(|x| x.name == "Latency hint E-cores %")
+                    .unwrap()
+                    .class1
+            );
+            assert!(
+                rows.iter()
+                    .find(|x| x.name == "Latency hint P-cores %")
+                    .unwrap()
+                    .class1
+            );
+        }
+    }
+
+    #[test]
+    fn idle_time_check_spaces_idle_decisions_without_churn() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let gm = m.iter().find(|x| x.name == "Idle time check us").unwrap();
+        let ge = e.iter().find(|x| x.name == "Idle time check us").unwrap();
+        // Maximum plugged in: 30 ms, one scheduling quantum.
+        // Everywhere else the Windows 50 ms default stands.
+        assert_eq!((gm.ac, gm.dc), (30000, 50000));
+        assert_eq!((ge.ac, ge.dc), (50000, 50000));
+        for row in [gm, ge] {
+            assert!(!row.portable_only);
+            assert!(!row.class1);
+            // Never faster than the quantum, never the 200 ms
+            // leftover spacing that strands a core in deep idle.
+            assert!((30000..=50000).contains(&row.ac));
+            assert!((30000..=50000).contains(&row.dc));
+        }
+        // Absent on a system that does not expose it: skipped with a
+        // reason, never permanent drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Idle time check us" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Idle time check us")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn latency_hint_epp_leans_to_performance_not_full_saving() {
+        let cfg = Config::default();
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let get = |rows: &[PowerSetting], name: &str| {
+            let r = rows.iter().find(|x| x.name == name).unwrap();
+            (r.ac, r.dc)
+        };
+        // Maximum: fully to performance for the brief hint, both
+        // classes, both sources.
+        assert_eq!(get(&m, "Latency hint EPP E-cores %"), (0, 0));
+        assert_eq!(get(&m, "Latency hint EPP P-cores %"), (0, 0));
+        // Efficient: one step toward performance from the steady EPP
+        // for efficient cores; performance cores on battery keep the
+        // steady saving lean.
+        assert_eq!(get(&e, "Latency hint EPP E-cores %"), (25, 50));
+        assert_eq!(get(&e, "Latency hint EPP P-cores %"), (25, 75));
+        for rows in [&m, &e] {
+            for (hint, steady) in [
+                ("Latency hint EPP E-cores %", "EPP E-cores"),
+                ("Latency hint EPP P-cores %", "EPP P-cores"),
+            ] {
+                let h = rows.iter().find(|x| x.name == hint).unwrap();
+                let s = rows.iter().find(|x| x.name == steady).unwrap();
+                assert!(!h.portable_only);
+                // The Windows 100 full-saving lean is never used, and
+                // the hint never leans more to saving than steady.
+                assert!(h.ac < 100 && h.dc < 100, "{hint}");
+                assert!(h.ac <= s.ac && h.dc <= s.dc, "{hint} vs {steady}");
+            }
+            assert!(
+                !rows
+                    .iter()
+                    .find(|x| x.name == "Latency hint EPP E-cores %")
+                    .unwrap()
+                    .class1
+            );
+            assert!(
+                rows.iter()
+                    .find(|x| x.name == "Latency hint EPP P-cores %")
+                    .unwrap()
+                    .class1
+            );
+        }
+        // Absent on Windows 10 / no autonomous states: skipped with a
+        // reason, never permanent drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Latency hint EPP E-cores %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Latency hint EPP E-cores %")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn duty_cycling_stays_disabled_in_both_modes() {
+        let cfg = Config::default();
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows.iter().find(|x| x.name == "Duty cycling").unwrap();
+            // Disabled on both sources, as every built-in Windows
+            // plan ships it, Power Saver included.
+            assert_eq!((r.ac, r.dc), (0, 0), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent on systems without the capability: skipped with a
+        // reason, never permanent drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Duty cycling" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift.iter().any(|d| d.contains("Skipped: Duty cycling")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn device_idle_policy_follows_the_power_source() {
+        let cfg = Config::default();
+        // Maximum mirrors High performance (performance timeouts on
+        // both sources); Efficient mirrors Balanced (performance
+        // plugged in, conservation on battery). The Power saver
+        // plugged-in conservation value is never used.
+        let max_rows = power_settings(Mode::Maximum, &cfg);
+        let r = max_rows
+            .iter()
+            .find(|x| x.name == "Device idle policy")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (0, 0));
+        assert!(!r.portable_only);
+        assert!(!r.class1);
+        assert_eq!(r.subgroup, SUB_NONE);
+        let eff_rows = power_settings(Mode::Efficient, &cfg);
+        let r = eff_rows
+            .iter()
+            .find(|x| x.name == "Device idle policy")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (0, 1));
+        // Absent row: skipped with a reason, never permanent drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Device idle policy" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Device idle policy")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn ahci_adaptive_idle_waits_before_slumber() {
+        let cfg = Config::default();
+        // Maximum: partial only plugged in (0), 1000 ms of true idle
+        // before slumber on battery. Efficient: 100 ms on both
+        // sources, so slumber saving arrives promptly but never on
+        // every brief gap between I/O.
+        let max_rows = power_settings(Mode::Maximum, &cfg);
+        let r = max_rows
+            .iter()
+            .find(|x| x.name == "AHCI adaptive idle ms")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (0, 1000));
+        assert!(!r.portable_only);
+        assert!(!r.class1);
+        assert_eq!(r.subgroup, SUB_DISK);
+        let eff_rows = power_settings(Mode::Efficient, &cfg);
+        let r = eff_rows
+            .iter()
+            .find(|x| x.name == "AHCI adaptive idle ms")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (100, 100));
+        // Bounded in both modes: never near the 300000 ms maximum,
+        // and Efficient always allows slumber where saving pays.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "AHCI adaptive idle ms")
+                .unwrap();
+            assert!(r.ac <= 1000 && r.dc <= 1000, "{mode:?}");
+            if mode == Mode::Efficient {
+                assert!(r.ac > 0 && r.dc > 0);
+            }
+        }
+        // Absent on NVMe-only machines: skipped with a reason, never
+        // permanent drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "AHCI adaptive idle ms" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: AHCI adaptive idle ms")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn usb_hub_suspend_waits_for_true_idle() {
+        let cfg = Config::default();
+        // Maximum: 5 s plugged in, 1 s on battery. Efficient: 1 s
+        // plugged in, 100 ms on battery. A suspended upstream hub can
+        // idle every device behind it, so no value is near-immediate,
+        // and zero is never used: its meaning is disputed, so the
+        // wait stays explicit and bounded in both modes.
+        let max_rows = power_settings(Mode::Maximum, &cfg);
+        let r = max_rows
+            .iter()
+            .find(|x| x.name == "USB hub suspend timeout ms")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (5000, 1000));
+        assert!(!r.portable_only);
+        assert!(!r.class1);
+        assert_eq!(r.subgroup, SUB_USB);
+        let eff_rows = power_settings(Mode::Efficient, &cfg);
+        let r = eff_rows
+            .iter()
+            .find(|x| x.name == "USB hub suspend timeout ms")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (1000, 100));
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "USB hub suspend timeout ms")
+                .unwrap();
+            assert!(r.ac >= 100 && r.dc >= 100, "{mode:?}");
+            assert!(r.ac <= 5000 && r.dc <= 5000, "{mode:?}");
+            assert!(r.ac >= r.dc, "{mode:?}");
+        }
+        // Absent USB subgroup: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "USB hub suspend timeout ms" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: USB hub suspend timeout ms")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn autonomous_window_reacts_fast_only_where_power_is_free() {
+        let cfg = Config::default();
+        // Maximum: 10 ms plugged in, 30 ms on battery. Efficient:
+        // 30 ms plugged in, 60 ms on battery. The window only ever
+        // smooths brief spikes; it never reaches the seconds a
+        // leftover tweak could set, and zero is never used.
+        let max_rows = power_settings(Mode::Maximum, &cfg);
+        let r = max_rows
+            .iter()
+            .find(|x| x.name == "Autonomous window us")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (10000, 30000));
+        assert!(!r.portable_only);
+        assert!(!r.class1);
+        assert_eq!(r.subgroup, SUB_PROCESSOR);
+        let eff_rows = power_settings(Mode::Efficient, &cfg);
+        let r = eff_rows
+            .iter()
+            .find(|x| x.name == "Autonomous window us")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (30000, 60000));
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Autonomous window us")
+                .unwrap();
+            assert!(r.ac >= 10000 && r.dc >= 10000, "{mode:?}");
+            assert!(r.ac <= 60000 && r.dc <= 60000, "{mode:?}");
+            assert!(r.ac <= r.dc, "{mode:?}");
+        }
+        // Absent row (no CPPC v2): skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Autonomous window us" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Autonomous window us")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn idle_threshold_scaling_exact_except_efficient_battery() {
+        let cfg = Config::default();
+        // Maximum: scaling off both sources, thresholds exact.
+        // Efficient: off plugged in, on battery the Power Saver
+        // behaviour, deeper idle sooner at lower speeds.
+        let max_rows = power_settings(Mode::Maximum, &cfg);
+        let r = max_rows
+            .iter()
+            .find(|x| x.name == "Idle threshold scaling")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (0, 0));
+        assert!(!r.portable_only);
+        assert!(!r.class1);
+        assert_eq!(r.subgroup, SUB_PROCESSOR);
+        let eff_rows = power_settings(Mode::Efficient, &cfg);
+        let r = eff_rows
+            .iter()
+            .find(|x| x.name == "Idle threshold scaling")
+            .unwrap();
+        assert_eq!((r.ac, r.dc), (0, 1));
+        // Absent row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Idle threshold scaling" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Idle threshold scaling")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn throttle_states_off_only_maximum_plugged_in_never_forced() {
+        let cfg = Config::default();
+        // Maximum: Off plugged in, Automatic on battery.
+        // Efficient: Automatic on both sources, as Windows ships it.
+        // Forced On (1) is never used in either mode.
+        for (mode, want) in [(Mode::Maximum, (0, 2)), (Mode::Efficient, (2, 2))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Allow throttle states")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert_ne!(r.ac, 1, "{mode:?}");
+            assert_ne!(r.dc, 1, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Allow throttle states" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Allow throttle states")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn parking_headroom_unparks_parallel_work_early_never_saver_point() {
+        let cfg = Config::default();
+        // Maximum: plain Windows 20 plugged in, provisioned 50 on
+        // battery. Efficient: provisioned Balanced pair (50, 60).
+        // The 80 Power Saver point and a near-100 leftover that
+        // would forbid unparking are never used.
+        for (mode, want) in [(Mode::Maximum, (20, 50)), (Mode::Efficient, (50, 60))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Parking headroom %")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac <= 60 && r.dc <= 60, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Parking headroom %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Parking headroom %")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn parking_concurrency_keeps_regularly_needed_cores_awake() {
+        let cfg = Config::default();
+        // Higher threshold = more cores kept unparked. Maximum
+        // (90, 75), Efficient (75, 50 observed Windows battery
+        // value). 100 and near-zero aggressive parking never used.
+        for (mode, want) in [(Mode::Maximum, (90, 75)), (Mode::Efficient, (75, 50))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Parking concurrency %")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(
+                r.ac >= 50 && r.ac <= 90 && r.dc >= 50 && r.dc <= 90,
+                "{mode:?}"
+            );
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Parking concurrency %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Parking concurrency %")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn parking_distribution_spreads_load_only_where_power_is_free() {
+        let cfg = Config::default();
+        // Lower threshold = more cores kept unparked. Maximum
+        // (50, 75) spreads parallel work over a wider awake set;
+        // Efficient (75, 90) concentrates it so the rest may
+        // park. Zero and 100 extremes never used.
+        for (mode, want) in [(Mode::Maximum, (50, 75)), (Mode::Efficient, (75, 90))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Parking distribution %")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(
+                r.ac >= 50 && r.ac <= 90 && r.dc >= 50 && r.dc <= 90,
+                "{mode:?}"
+            );
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Maximum never concentrates more than Efficient on the
+        // same source.
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let get = |rows: &[PowerSetting]| {
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Parking distribution %")
+                .unwrap();
+            (r.ac, r.dc)
+        };
+        assert!(get(&m).0 < get(&e).0 && get(&m).1 < get(&e).1);
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Parking distribution %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Parking distribution %")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn latency_hint_unpark_keeps_cores_awake_for_input() {
+        let cfg = Config::default();
+        // Maximum (100, 50): every core unparked for the brief
+        // hint plugged in, the Windows half on battery.
+        // Efficient (50, 50): the Windows/provisioned half on
+        // both sources. Zero never used, bounded 50-100.
+        for (mode, want) in [(Mode::Maximum, (100, 50)), (Mode::Efficient, (50, 50))] {
+            let rows = power_settings(mode, &cfg);
+            for (name, class1) in [
+                ("Latency hint unpark E-cores %", false),
+                ("Latency hint unpark P-cores %", true),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(
+                    r.ac >= 50 && r.ac <= 100 && r.dc >= 50 && r.dc <= 100,
+                    "{mode:?} {name}"
+                );
+                assert!(!r.portable_only, "{name}");
+                assert_eq!(r.class1, class1, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Maximum never keeps fewer cores awake for a hint than
+        // Efficient on the same source.
+        let m = power_settings(Mode::Maximum, &cfg);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let get = |rows: &[PowerSetting]| {
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Latency hint unpark E-cores %")
+                .unwrap();
+            (r.ac, r.dc)
+        };
+        assert!(get(&m).0 > get(&e).0 && get(&m).1 >= get(&e).1);
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Latency hint unpark E-cores %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Latency hint unpark E-cores %")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn idle_state_maximum_never_caps_deep_idle() {
+        let cfg = Config::default();
+        // Both modes (0, 0): zero is ignored by Windows, so no
+        // cap on idle depth; thresholds govern actual depth.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Idle state maximum")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (0, 0), "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_PROCESSOR, "{mode:?}");
+            assert_eq!(r.setting, "9943e905-9a30-4ec1-9b99-44dd3b76f7a2");
+        }
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Idle state maximum" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Idle state maximum")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn parked_perf_state_resumes_fast_only_where_power_is_free() {
+        let cfg = Config::default();
+        // Maximum (2, 0): Lightest plugged in, Windows No
+        // Preference on battery. Efficient (0, 1): No
+        // Preference plugged in, Deepest on battery.
+        // Lightest never on battery, Deepest never plugged in.
+        for (mode, want) in [(Mode::Maximum, (2, 0)), (Mode::Efficient, (0, 1))] {
+            let rows = power_settings(mode, &cfg);
+            for (name, class1) in [
+                ("Parked perf state E-cores", false),
+                ("Parked perf state P-cores", true),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(r.ac <= 2 && r.dc <= 2, "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert_eq!(r.class1, class1, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Parked perf state E-cores" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Parked perf state E-cores")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn smt_unpark_spreads_threads_only_in_maximum() {
+        let cfg = Config::default();
+        // Maximum (1, 1): Core per Thread on both sources.
+        // Efficient (0, 0): the Windows Core group default.
+        // Sequential (3), sibling-first packing, is never used.
+        for (mode, want) in [(Mode::Maximum, (1, 1)), (Mode::Efficient, (0, 0))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows.iter().find(|x| x.name == "SMT unpark policy").unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac <= 1 && r.dc <= 1, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent on Windows 10: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "SMT unpark policy" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: SMT unpark policy")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn interrupt_steering_never_pins_interrupts_to_one_core() {
+        let cfg = Config::default();
+        // Maximum (1, 3): any processor plugged in, any unparked
+        // processor on battery. Efficient (3, 2): any unparked
+        // plugged in, any unparked with time delay on battery.
+        // Default (0), lock routing (4) and pinning to processor
+        // 0 or 1 (5, 6) are never used, so a leftover pin cannot
+        // pile every device interrupt onto a single core.
+        for (mode, want) in [(Mode::Maximum, (1, 3)), (Mode::Efficient, (3, 2))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Interrupt steering")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!((1..=3).contains(&r.ac), "{mode:?}");
+            assert!((1..=3).contains(&r.dc), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_INTSTEER);
+        }
+        // Absent row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Interrupt steering" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Interrupt steering")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn wps_efficiency_score_stays_disabled_as_windows_ships_it() {
+        let cfg = Config::default();
+        // Both modes (0, 0): the WPS efficiency-score policy
+        // stays disabled, the value Windows ships in every
+        // built-in plan on both sources, so no leftover score
+        // threshold reclassifies which cores count as
+        // efficient or small against the scheduling and
+        // parking policies. A nonzero score is never used.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "WPS efficiency score")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (0, 0), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent row (Windows 10): skipped with a reason,
+        // never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "WPS efficiency score" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: WPS efficiency score")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn ecore_floor_when_p_cores_wake_is_bounded_where_it_costs() {
+        let cfg = Config::default();
+        // Maximum (100, 50): the Windows full floor plugged
+        // in, halved on battery. Efficient (50, 0): halved
+        // plugged in, no floor on battery, the provisioned
+        // value, so efficient cores follow their own load.
+        // The 100 floor is used only for Maximum plugged in.
+        for (mode, want) in [(Mode::Maximum, (100, 50)), (Mode::Efficient, (50, 0))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "E-core floor when P-cores wake %")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+            if mode == Mode::Efficient {
+                assert!(r.ac < 100 && r.dc < 100);
+            }
+        }
+        // Absent row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "E-core floor when P-cores wake %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: E-core floor when P-cores wake %")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn hetero_containment_stays_enabled_as_windows_ships_it() {
+        let cfg = Config::default();
+        // Guardrail (1, 1) in both modes: containment for
+        // heterogeneous parking stays enabled as Windows
+        // ships it in every built-in plan, so a leftover
+        // disabled value never makes parking treat mixed
+        // core classes as interchangeable.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Hetero containment")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (1, 1), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent row (Windows 10): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Hetero containment" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Hetero containment")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn containment_escape_thresholds_stay_at_windows_zero() {
+        let cfg = Config::default();
+        // Guardrail (0, 0) in both modes for both zones: the
+        // important-utility bar for workload to leave the
+        // efficiency zone, and then the hybrid zone, stays at
+        // the value Windows ships in every built-in plan, so
+        // a leftover raised threshold never pins busy work
+        // away from the cores the scheduling policy chose.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            for name in [
+                "Efficiency containment escape %",
+                "Hybrid containment escape %",
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), (0, 0), "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert!(!r.class1, "{name}");
+                assert!(!r.class2, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent rows (Windows 10): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name.contains("containment escape") {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("containment escape"))
+                .count(),
+            2,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn containment_busy_thresholds_stay_at_windows_zero() {
+        let cfg = Config::default();
+        // Guardrail (0, 0) in both modes for both crosses: the
+        // busy threshold for calculating the containment cross
+        // from efficiency to hybrid, and from hybrid to no
+        // containment, stays at the value Windows ships in
+        // every built-in plan, so a leftover raised threshold
+        // never holds workload in a zone until the cores are
+        // far busier than the scheduling policy needs.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            for name in ["Efficiency containment busy %", "Hybrid containment busy %"] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), (0, 0), "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert!(!r.class1, "{name}");
+                assert!(!r.class2, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent rows (Windows 10): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name.contains("containment busy") {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("containment busy"))
+                .count(),
+            2,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn thread_arch_limits_stay_full_range() {
+        let cfg = Config::default();
+        // Guardrail full range in both modes: long- and
+        // short-running threads may use architecture class
+        // 0 to 255, as Windows ships in every built-in plan,
+        // so a leftover narrowed range never bars a thread
+        // kind from a whole core class against the
+        // scheduling preferences, which only prefer.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            for (name, want) in [
+                ("Long thread arch lower", (0, 0)),
+                ("Long thread arch upper", (255, 255)),
+                ("Short thread arch lower", (0, 0)),
+                ("Short thread arch upper", (255, 255)),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert!(!r.class1, "{name}");
+                assert!(!r.class2, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent rows (Windows 10): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name.contains("thread arch") {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("thread arch"))
+                .count(),
+            4,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn restriction_count_stays_at_windows_zero() {
+        let cfg = Config::default();
+        // Guardrail zero in both modes, as Windows ships
+        // in every built-in plan, so a leftover count
+        // never restricts a thread QoS class against the
+        // scheduling and parking policies.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Processor restriction count")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (0, 0), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent row (Windows 10): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Processor restriction count" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("restriction count"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn integrated_graphics_plan_follows_the_mode() {
+        let cfg = Config::default();
+        // Where the driver exposes an integrated graphics
+        // power plan in the plan: 0 maximum battery life,
+        // 1 balanced, 2 maximum performance. Maximum is
+        // (2, 1), Efficient is (1, 0); maximum battery life
+        // only in Efficient on battery, maximum performance
+        // only in Maximum plugged in.
+        for (mode, want) in [(Mode::Maximum, (2, 1)), (Mode::Efficient, (1, 0))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Integrated graphics plan")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_IGPU);
+        }
+        // Absent row (other integrated graphics or
+        // discrete-only): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Integrated graphics plan" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Integrated graphics"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn remote_files_sleep_protects_changed_work() {
+        let cfg = Config::default();
+        // Both values block automatic sleep over a remote
+        // file changed since opening. Maximum is (0, 0),
+        // Efficient is (0, 1): only Efficient on battery
+        // lets unchanged remote files stop holding the
+        // machine awake.
+        for (mode, want) in [(Mode::Maximum, (0, 0)), (Mode::Efficient, (0, 1))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Remote files sleep")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_SLEEP);
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Remote files sleep" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Remote files"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn forced_shutdown_stays_off() {
+        let cfg = Config::default();
+        // Guardrail 0 in both modes on both sources: a button
+        // shutdown, if one is ever configured, is normal and
+        // lets apps save or prompt, never forced.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows.iter().find(|x| x.name == "Forced shutdown").unwrap();
+            assert_eq!((r.ac, r.dc), (0, 0), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_BUTTONS);
+            // The buttons themselves still only sleep, so the
+            // guardrail is inert until an action changes.
+            let b = rows
+                .iter()
+                .find(|x| x.name == "Power button action")
+                .unwrap();
+            assert_eq!((b.ac, b.dc), (1, 1), "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Forced shutdown" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Forced shutdown"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn start_menu_power_button_shuts_down() {
+        let cfg = Config::default();
+        // Guardrail 2 (Shut down) in both modes on both
+        // sources, never Sleep (0) or Hibernate (1): the
+        // physical buttons only sleep, so this deliberate
+        // click is the one real shutdown path and a
+        // leftover value must not leave a machine believed
+        // off merely sleeping in a bag.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Start menu power button")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (2, 2), "{mode:?}");
+            assert!((0..=2).contains(&r.ac), "{mode:?}");
+            assert!((0..=2).contains(&r.dc), "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_BUTTONS);
+            assert_eq!(r.setting, "a7066653-8d6c-40a8-910e-a1f54b84c7e5");
+            // The physical button still only sleeps, and
+            // forced shutdown stays off, so this shutdown
+            // is deliberate and normal, never accidental
+            // or forced.
+            let b = rows
+                .iter()
+                .find(|x| x.name == "Power button action")
+                .unwrap();
+            assert_eq!((b.ac, b.dc), (1, 1), "{mode:?}");
+            let f = rows.iter().find(|x| x.name == "Forced shutdown").unwrap();
+            assert_eq!((f.ac, f.dc), (0, 0), "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Start menu power button" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Start menu power button"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn disk_burst_ignore_is_bounded() {
+        let cfg = Config::default();
+        // Maximum ignores no disk activity on either
+        // source, matching its never-spin-down timeout.
+        // Efficient mirrors the Windows Balanced pair:
+        // 0 plugged in, 30 on battery, never more, so a
+        // leftover value of minutes or hours is capped.
+        for (mode, want, timeout) in [
+            (Mode::Maximum, (0, 0), (0, 0)),
+            (Mode::Efficient, (0, 30), (600, 300)),
+        ] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Disk burst ignore s")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac <= 30 && r.dc <= 30, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_DISK);
+            let d = rows.iter().find(|x| x.name == "Disk timeout s").unwrap();
+            assert_eq!((d.ac, d.dc), timeout, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Disk burst ignore s" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Disk burst ignore"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn advanced_color_bias_follows_mode() {
+        let cfg = Config::default();
+        // Maximum: visual quality on both sources.
+        // Efficient: visual quality plugged in, battery
+        // life only on battery. Battery-life bias never
+        // appears plugged in, in either mode.
+        for (mode, want) in [(Mode::Maximum, (1, 1)), (Mode::Efficient, (1, 0))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Advanced Color quality bias")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert_eq!(r.ac, 1, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_VIDEO);
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Advanced Color quality bias" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Advanced Color"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn presence_dim_waits_before_dimming() {
+        let cfg = Config::default();
+        // Maximum: 30 s plugged in, 15 s on battery, so a
+        // brief look away never dims work. Efficient: 15 s
+        // plugged in, the Windows 5 s default on battery.
+        // Zero, which stops the dimming entirely, and any
+        // value under the Windows default are never used.
+        for (mode, want) in [(Mode::Maximum, (30, 15)), (Mode::Efficient, (15, 5))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Presence dim after s")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac >= 5 && r.dc >= 5, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_PRESENCE);
+        }
+        // Absent row (no presence sensor): skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Presence dim after s" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Presence dim"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn presence_display_off_waits_past_the_dim() {
+        let cfg = Config::default();
+        // Maximum: 120 s plugged in, 60 s on battery.
+        // Efficient: 60 s plugged in, 30 s on battery. The
+        // display-off wait always lands well after the dim
+        // timeout, so the screen dims as a warning first,
+        // and zero is never used.
+        for (mode, want) in [(Mode::Maximum, (120, 60)), (Mode::Efficient, (60, 30))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Presence display off after s")
+                .unwrap();
+            let dim = rows
+                .iter()
+                .find(|x| x.name == "Presence dim after s")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac > dim.ac && r.dc > dim.dc, "{mode:?}");
+            assert!(r.ac >= 30 && r.dc >= 30, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert!(!r.class2);
+            assert_eq!(r.subgroup, SUB_PRESENCE);
+        }
+        // Absent row (no presence sensor): skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Presence display off after s" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Presence display off"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn execution_requests_finish_but_never_hold_standby_forever() {
+        let cfg = Config::default();
+        // Maximum keeps the Windows pair: indefinite plugged
+        // in, 300 s on battery. Efficient bounds the wait:
+        // 600 s plugged in, 120 s on battery. Zero, which
+        // disables execution-required requests, never used;
+        // indefinite only Maximum plugged in.
+        for (mode, want) in [
+            (Mode::Maximum, (u32::MAX, 300)),
+            (Mode::Efficient, (600, 120)),
+        ] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Execution request timeout s")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac > 0 && r.dc >= 120, "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_IDLE_RESILIENCY, "{mode:?}");
+        }
+        // Absent row (no Modern Standby): skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Execution request timeout s" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Execution request"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn disk_power_ceiling_never_caps_active_storage() {
+        let cfg = Config::default();
+        // Both modes keep the Windows 100% ceiling on
+        // both sources: active storage is never capped,
+        // Efficient saves only when the disk is idle.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Disk maximum power %")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (100, 100), "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_DISK, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Disk maximum power %" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Disk maximum power"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn disconnected_standby_stays_normal() {
+        let cfg = Config::default();
+        // Both modes keep the shipped Normal value on
+        // both sources; Aggressive is never used.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Disconnected standby mode")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (0, 0), "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_NONE, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Disconnected standby mode" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Disconnected standby"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn io_coalescing_never_defers_plugged_in_or_past_shipped_minute() {
+        let cfg = Config::default();
+        // Maximum (0, 10000), Efficient (0, 60000 shipped).
+        for (mode, want) in [(Mode::Maximum, (0, 10000)), (Mode::Efficient, (0, 60000))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "IO coalescing timeout ms")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert_eq!(r.ac, 0, "{mode:?}");
+            assert!(r.dc <= 60000, "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_IDLE_RESILIENCY, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "IO coalescing timeout ms" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("IO coalescing"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn nvme_idle_background_work_on_ac_only() {
+        let cfg = Config::default();
+        // Both modes (1, 0): permissive plugged in as Windows
+        // ships it, idle cap never exceeded on battery.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "NVMe idle background work")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), (1, 0), "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_DISK, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "NVMe idle background work" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("NVMe idle background"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn power_plan_type_stays_balanced_in_both_modes() {
+        let cfg = Config::default();
+        // Both modes (2, 2) Balanced personality: never
+        // the High performance or Power saver label, so
+        // derived defaults never fight the explicit
+        // rows and Modern Standby stays allowed.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows.iter().find(|x| x.name == "Power plan type").unwrap();
+            assert_eq!((r.ac, r.dc), (2, 2), "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_NONE, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Power plan type" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Power plan type"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn soft_park_latency_off_in_maximum_provisioned_in_efficient() {
+        let cfg = Config::default();
+        // Maximum (0, 0) soft parking disabled as Windows
+        // ships it; Efficient (1000, 1000) provisioned point,
+        // never above it.
+        for (mode, want) in [(Mode::Maximum, (0, 0)), (Mode::Efficient, (1000, 1000))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Soft park latency us")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac <= 1000 && r.dc <= 1000, "{mode:?}");
+            assert!(!r.portable_only, "{mode:?}");
+            assert!(!r.class1 && !r.class2, "{mode:?}");
+            assert_eq!(r.subgroup, SUB_PROCESSOR, "{mode:?}");
+        }
+        // Absent row: skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name == "Soft park latency us" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Soft park latency"))
+                .count(),
+            1,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn presence_away_acts_sooner_than_look_away() {
+        let cfg = Config::default();
+        // Away dim Maximum (15, 10), Efficient (10, 5);
+        // away display off Maximum (60, 30), Efficient
+        // (30, 15). Both land sooner than the inattentive
+        // pair, dim still warns before dark, zero never.
+        for (mode, dim_want, off_want) in [
+            (Mode::Maximum, (15, 10), (60, 30)),
+            (Mode::Efficient, (10, 5), (30, 15)),
+        ] {
+            let rows = power_settings(mode, &cfg);
+            let get = |name: &str| rows.iter().find(|x| x.name == name).unwrap();
+            let dim = get("Presence away dim after s");
+            let off = get("Presence away display off after s");
+            let look_dim = get("Presence dim after s");
+            let look_off = get("Presence display off after s");
+            assert_eq!((dim.ac, dim.dc), dim_want, "{mode:?}");
+            assert_eq!((off.ac, off.dc), off_want, "{mode:?}");
+            assert!(dim.ac < look_dim.ac && dim.dc <= look_dim.dc, "{mode:?}");
+            assert!(off.ac < look_off.ac && off.dc < look_off.dc, "{mode:?}");
+            assert!(off.ac > dim.ac && off.dc > dim.dc, "{mode:?}");
+            assert!(dim.ac >= 5 && dim.dc >= 5, "{mode:?}");
+            for r in [dim, off] {
+                assert!(!r.portable_only);
+                assert!(!r.class1);
+                assert!(!r.class2);
+                assert_eq!(r.subgroup, SUB_PRESENCE);
+            }
+        }
+        // Absent rows (no presence sensor): skipped, never drift.
+        let drift = power_drift(Mode::Efficient, &cfg, ChassisKind::Desktop, &|s| {
+            if s.name.starts_with("Presence away") {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Presence away"))
+                .count(),
+            2,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn resource_priority_stays_at_windows_full() {
+        let cfg = Config::default();
+        // Guardrail 100 in both modes for all three core
+        // classes, as Windows ships in every built-in
+        // plan, so a leftover lowered value never
+        // deprioritises a whole core class against the
+        // scheduling and parking policies.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            for (name, class1, class2) in [
+                ("Resource priority E-cores %", false, false),
+                ("Resource priority P-cores %", true, false),
+                ("Resource priority class-2 cores %", false, true),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), (100, 100), "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert_eq!(r.class1, class1, "{name}");
+                assert_eq!(r.class2, class2, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent rows (Windows 10): skipped, never drift.
+        // The class-1 copy skips silently like every other
+        // P-core copy; base and class-2 skip with a reason.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name.starts_with("Resource priority") {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(
+            drift
+                .iter()
+                .filter(|d| d.contains("Skipped:") && d.contains("Resource priority"))
+                .count(),
+            2,
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn class2_cores_follow_the_same_floor_ceiling_and_preference() {
+        let cfg = Config::default();
+        // Windows 11 exposes a third processor efficiency class
+        // with its own minimum state, maximum state and energy
+        // preference copies. They follow the same values as the
+        // other classes in both modes, so no core class keeps a
+        // leftover floor, cap or preference that fights the mode:
+        // floor 5/5, ceiling 100/100, preference Maximum (0, 25),
+        // Efficient (50, 75), never pinned to 100.
+        for (mode, epp) in [(Mode::Maximum, (0, 25)), (Mode::Efficient, (50, 75))] {
+            let rows = power_settings(mode, &cfg);
+            for (name, want) in [
+                ("CPU min class-2 cores %", (5, 5)),
+                ("CPU max class-2 cores %", (100, 100)),
+                ("EPP class-2 cores", epp),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(r.class2, "{name}");
+                assert!(!r.class1, "{name}");
+                assert!(!r.portable_only, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+            // Exactly seven class-2 copies: floor, ceiling,
+            // preference, frequency cap and resource priority
+            // matching the other classes, plus the latency
+            // hint performance and preference copies matching
+            // the performance cores.
+            assert_eq!(rows.iter().filter(|x| x.class2).count(), 7, "{mode:?}");
+            for (base, class2) in [
+                ("CPU min E-cores %", "CPU min class-2 cores %"),
+                ("CPU max E-cores %", "CPU max class-2 cores %"),
+                ("EPP E-cores", "EPP class-2 cores"),
+                ("Freq cap E-cores MHz", "Freq cap class-2 cores MHz"),
+            ] {
+                let b = rows.iter().find(|x| x.name == base).unwrap();
+                let c = rows.iter().find(|x| x.name == class2).unwrap();
+                assert_eq!((b.ac, b.dc), (c.ac, c.dc), "{mode:?} {class2}");
+            }
+        }
+        // Absent rows (Windows 10): skipped with a reason,
+        // never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.class2 {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert_eq!(drift.len(), 7, "{drift:?}");
+        assert!(
+            drift.iter().all(|d| d.starts_with("Skipped: ")),
+            "{drift:?}"
+        );
+        // The overlay snapshot cap is derived from the table:
+        // every processor row in both overlays fits, so growing
+        // the table can never make the validator reject the
+        // app's own backup.
+        let processor_rows = power_settings(Mode::Maximum, &cfg)
+            .iter()
+            .filter(|s| s.subgroup == SUB_PROCESSOR)
+            .count();
+        assert_eq!(overlay_snapshot_cap(), 2 * processor_rows);
+        assert!(overlay_snapshot_cap() > 64);
+    }
+
+    #[test]
+    fn class2_latency_hint_matches_performance_cores() {
+        let cfg = Config::default();
+        // Windows 11 exposes class-2 copies of the latency hint
+        // performance (plain 50 in every built-in plan) and the
+        // latency hint preference (plain 100, full saving). They
+        // follow the performance-core values in both modes, so a
+        // click or Enter press lifts the third core class with
+        // the rest instead of leaving it at half speed leaning
+        // fully to saving; Efficient on battery still does not
+        // spike it.
+        for (mode, perf, epp) in [
+            (Mode::Maximum, (99, 99), (0, 0)),
+            (Mode::Efficient, (99, 50), (25, 75)),
+        ] {
+            let rows = power_settings(mode, &cfg);
+            for (name, want, pcore) in [
+                (
+                    "Latency hint class-2 cores %",
+                    perf,
+                    "Latency hint P-cores %",
+                ),
+                (
+                    "Latency hint EPP class-2 cores %",
+                    epp,
+                    "Latency hint EPP P-cores %",
+                ),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(r.class2, "{name}");
+                assert!(!r.class1, "{name}");
+                assert!(!r.portable_only, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+                let p = rows.iter().find(|x| x.name == pcore).unwrap();
+                assert_eq!((r.ac, r.dc), (p.ac, p.dc), "{mode:?} {name}");
+            }
+            // Zero ignores hints and 100 leans fully to saving;
+            // neither is ever used for the third class.
+            let perf_row = rows
+                .iter()
+                .find(|x| x.name == "Latency hint class-2 cores %")
+                .unwrap();
+            assert!((50..=99).contains(&perf_row.ac) && (50..=99).contains(&perf_row.dc));
+            let epp_row = rows
+                .iter()
+                .find(|x| x.name == "Latency hint EPP class-2 cores %")
+                .unwrap();
+            assert!(epp_row.ac < 100 && epp_row.dc < 100);
+        }
+    }
+
+    #[test]
+    fn utility_distribution_off_only_for_maximum_plugged_in() {
+        let cfg = Config::default();
+        // Maximum (0, 1): disabled plugged in, so bursty work
+        // that shifts across processors is not under-read by
+        // the even-spread prediction; enabled on battery, so
+        // steady work still lowers requested frequencies.
+        // Efficient (1, 1): enabled on both sources, where
+        // steady-state saving is the point. Only the boolean
+        // values are ever used.
+        for (mode, want) in [(Mode::Maximum, (0, 1)), (Mode::Efficient, (1, 1))] {
+            let rows = power_settings(mode, &cfg);
+            let r = rows
+                .iter()
+                .find(|x| x.name == "Utility distribution")
+                .unwrap();
+            assert_eq!((r.ac, r.dc), want, "{mode:?}");
+            assert!(r.ac <= 1 && r.dc <= 1, "{mode:?}");
+            assert!(!r.portable_only);
+            assert!(!r.class1);
+            assert_eq!(r.subgroup, SUB_PROCESSOR);
+        }
+        // Absent row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Utility distribution" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Utility distribution")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn cache_unpark_spreads_plugged_in_and_packs_on_battery_efficient() {
+        let cfg = Config::default();
+        // Maximum (1, 1): round robin among L2 modules and LLC
+        // complexes on both sources, the provisioned High
+        // performance module pair. Efficient (1, 2): round robin
+        // plugged in, sequential on battery, the provisioned
+        // Balanced module pair. No-preference (0) is never left
+        // in place, so a leftover value cannot pack returning
+        // threads into one cache domain in Maximum.
+        for (mode, want) in [(Mode::Maximum, (1, 1)), (Mode::Efficient, (1, 2))] {
+            let rows = power_settings(mode, &cfg);
+            for name in ["Module unpark policy", "Complex unpark policy"] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(r.ac >= 1 && r.dc >= 1, "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert!(!r.class1, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent on Windows 10: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Module unpark policy" || s.name == "Complex unpark policy" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        for name in ["Module unpark policy", "Complex unpark policy"] {
+            assert!(
+                drift
+                    .iter()
+                    .any(|d| d.contains(&format!("Skipped: {name}"))),
+                "{drift:?}"
+            );
+        }
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn perf_history_never_averages_a_burst_away() {
+        let cfg = Config::default();
+        // Maximum (1, 1): latest interval only, as Windows ships.
+        // Efficient (1, 3): three intervals averaged on battery.
+        // The averaged window (history x check interval) never
+        // exceeds 90 ms, so a leftover count of 128 intervals,
+        // almost four seconds of history, is never left in place.
+        for (mode, want) in [(Mode::Maximum, (1, 1)), (Mode::Efficient, (1, 3))] {
+            let rows = power_settings(mode, &cfg);
+            let check = rows
+                .iter()
+                .find(|x| x.name == "Perf check interval ms")
+                .unwrap();
+            for (name, class1) in [
+                ("Perf history E-cores", false),
+                ("Perf history P-cores", true),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(r.ac >= 1 && r.dc >= 1, "{mode:?} {name}");
+                assert!(r.ac * check.ac <= 90, "{mode:?} {name}");
+                assert!(r.dc * check.dc <= 90, "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert_eq!(r.class1, class1, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent base row: skipped with a reason, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "Perf history E-cores" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains("Skipped: Perf history E-cores")),
+            "{drift:?}"
+        );
+        assert!(!drift.iter().any(|d| d.starts_with("Drift:")), "{drift:?}");
+    }
+
+    #[test]
+    fn pcore_count_spacing_returns_fast_and_holds_briefly() {
+        let cfg = Config::default();
+        // Unpark spacing: Maximum (1, 1) as Windows ships, Efficient
+        // (1, 2). Park spacing: Maximum (20, 10), Efficient (10, 5),
+        // matching the general parking hold in milliseconds. The
+        // unpark wait never exceeds 60 ms and the park hold never
+        // exceeds 300 ms, so a leftover count of 100 intervals is
+        // never left in place in either direction.
+        for (mode, inc, dec) in [
+            (Mode::Maximum, (1, 1), (20, 10)),
+            (Mode::Efficient, (1, 2), (10, 5)),
+        ] {
+            let rows = power_settings(mode, &cfg);
+            let check = rows
+                .iter()
+                .find(|x| x.name == "Perf check interval ms")
+                .unwrap();
+            for (name, want, cap_ms) in [
+                ("P-core unpark spacing", inc, 60),
+                ("P-core park spacing", dec, 300),
+            ] {
+                let r = rows.iter().find(|x| x.name == name).unwrap();
+                assert_eq!((r.ac, r.dc), want, "{mode:?} {name}");
+                assert!(r.ac >= 1 && r.dc >= 1, "{mode:?} {name}");
+                assert!(r.ac * check.ac <= cap_ms, "{mode:?} {name}");
+                assert!(r.dc * check.dc <= cap_ms, "{mode:?} {name}");
+                assert!(!r.portable_only, "{name}");
+                assert!(r.class1, "{name}");
+                assert_eq!(r.subgroup, SUB_PROCESSOR, "{name}");
+            }
+        }
+        // Absent rows (non-hybrid CPU): skipped, never drift.
+        let drift = power_drift(Mode::Maximum, &cfg, ChassisKind::Laptop, &|s| {
+            if s.name == "P-core unpark spacing" || s.name == "P-core park spacing" {
+                None
+            } else {
+                Some((s.ac, s.dc))
+            }
+        });
+        // Class-1 copies absent on a non-hybrid CPU are never drift.
+        assert!(drift.is_empty(), "{drift:?}");
     }
 
     #[test]
@@ -5516,6 +12478,20 @@ mod tests {
         assert!(class1.contains(&"Parking min P-cores %"));
         assert!(class1.contains(&"Parking max P-cores %"));
         assert!(class1.contains(&"Freq cap P-cores MHz"));
+        assert!(class1.contains(&"Perf increase P-cores %"));
+        assert!(class1.contains(&"Perf decrease P-cores %"));
+        assert!(class1.contains(&"Perf increase policy P-cores"));
+        assert!(class1.contains(&"Perf decrease policy P-cores"));
+        assert!(class1.contains(&"Perf increase time P-cores"));
+        assert!(class1.contains(&"Perf decrease time P-cores"));
+        assert!(class1.contains(&"P-core initial perf %"));
+        assert!(class1.contains(&"Latency hint P-cores %"));
+        assert!(class1.contains(&"Latency hint EPP P-cores %"));
+        assert!(class1.contains(&"Latency hint unpark P-cores %"));
+        assert!(class1.contains(&"Parked perf state P-cores"));
+        assert!(class1.contains(&"Perf history P-cores"));
+        assert!(class1.contains(&"P-core unpark spacing"));
+        assert!(class1.contains(&"P-core park spacing"));
         // The base (class-0) rows must not be marked class-1.
         assert!(
             !s.iter()
@@ -5523,8 +12499,9 @@ mod tests {
                 .unwrap()
                 .class1
         );
-        // Exactly six class-1 copies, all in the processor subgroup.
-        assert_eq!(class1.len(), 6);
+        // Exactly twenty-one class-1 copies, all in the
+        // processor subgroup.
+        assert_eq!(class1.len(), 21);
         for row in s.iter().filter(|x| x.class1) {
             assert_eq!(row.subgroup, SUB_PROCESSOR, "{}", row.name);
         }
@@ -5792,9 +12769,16 @@ mod tests {
         assert!(!skipped.is_empty());
         for name in [
             "Lid action",
+            "Lid open action",
             "Plan brightness %",
+            "Dim display after s",
+            "Dimmed brightness %",
+            "Adaptive brightness",
             "Energy Saver threshold %",
             "Energy Saver brightness %",
+            "Low battery level %",
+            "Reserve battery level %",
+            "Critical battery action",
         ] {
             assert!(
                 !rows.iter().any(|r| r.name == name),
@@ -5811,6 +12795,15 @@ mod tests {
             "Standby timeout s",
             "Monitor timeout s",
             "Hibernate timeout s",
+            "Power button action",
+            "Sleep button action",
+            "Start menu power button",
+            "Lock screen timeout s",
+            "AHCI link power",
+            "Allow standby states",
+            "Adaptive display timeout",
+            "Allow display requests",
+            "Allow system requests",
         ] {
             assert!(
                 rows.iter().any(|r| r.name == name),
@@ -5831,7 +12824,7 @@ mod tests {
             ChassisKind::Unknown,
         ] {
             let (rows, skipped) = settings_for_chassis(Mode::Maximum, &cfg, kind);
-            assert_eq!(rows.len(), 30, "{kind:?}");
+            assert_eq!(rows.len(), 152, "{kind:?}");
             assert!(skipped.is_empty(), "{kind:?}");
         }
     }
@@ -5931,7 +12924,7 @@ mod tests {
             "CPU min: intended AC=5 DC=5, actual AC=5 DC=10",
             "Parking: intended AC=100 DC=100, corrected to AC=100 DC=100",
             "Registry GameDVR: readback does not match the written value",
-            "P-core max: absent on this CPU, skipped",
+            "P-core max: absent on this system, skipped",
             "USB selective: MISSING on this system, rewriting",
             "Wi-Fi: unreadable after write",
             "Overlay CPU max: intended AC=99 DC=99, actual AC=100 DC=100",
@@ -6205,25 +13198,541 @@ mod tests {
     #[test]
     fn mode_card_lines_maximum_match_power_table() {
         // Maximum AC: boost 2 (aggressive), EPP 0, parking min 100.
-        let max = mode_card_lines(Mode::Maximum, false, true, Some(240));
+        let max = mode_card_lines(Mode::Maximum, false, true, Some(240), &Config::default());
         assert!(max[0].contains("EPP 0 on AC"));
         assert!(max[1].contains("No core parking on AC"));
         assert!(max[2].starts_with("240 Hz"));
+        assert!(max[2].contains("never sleep on AC"));
+        // A chosen Maximum sleep timer replaces the never claim.
+        let cfg = Config {
+            maximum_standby_minutes: 60,
+            ..Default::default()
+        };
+        let max = mode_card_lines(Mode::Maximum, false, true, Some(240), &cfg);
+        assert!(max[2].contains("sleep after 60 min on AC"));
         assert!(max[3].contains("never forced"));
     }
 
     #[test]
     fn mode_card_lines_efficient_portable_match_power_table() {
         // Efficient portable DC: boost 0, EPP 75, Energy Saver from 50.
-        let eff = mode_card_lines(Mode::Efficient, false, true, Some(120));
+        let eff = mode_card_lines(Mode::Efficient, false, true, Some(120), &Config::default());
         assert!(eff[0].contains("Boost off on battery, EPP 75"));
         assert!(eff[1].contains("P-cores park first, screen 120 Hz"));
         assert!(eff[2].contains("50%"));
+        // A chosen level replaces the default claim.
+        let cfg = Config {
+            efficient_energy_saver_percent: 30,
+            ..Default::default()
+        };
+        let eff = mode_card_lines(Mode::Efficient, false, true, Some(120), &cfg);
+        assert!(eff[2].contains("30%"));
+    }
+
+    #[test]
+    fn settings_presets_are_safe_scoped_and_named_honestly() {
+        // Defaults are the Everyday preset, exactly.
+        assert_eq!(
+            SettingsPreset::matching(&Config::default()),
+            Some(SettingsPreset::Everyday)
+        );
+        for preset in SettingsPreset::ALL {
+            // A preset changes only its numeric values: lists, switches
+            // and unknown fields survive untouched.
+            let mut cfg = Config {
+                apply_browser_policies: false,
+                check_updates: false,
+                useful_startup_apps: vec!["KeepMe".into()],
+                ..Default::default()
+            };
+            cfg.extra.insert("future".into(), toml::Value::Integer(7));
+            preset.apply_to(&mut cfg);
+            assert!(!cfg.apply_browser_policies && !cfg.check_updates);
+            assert_eq!(cfg.useful_startup_apps, ["KeepMe"]);
+            assert_eq!(cfg.extra.get("future"), Some(&toml::Value::Integer(7)));
+            // Every preset validates clean and warns about nothing.
+            let mut checked = cfg.clone();
+            assert!(checked.validate().is_empty(), "{} clamped", preset.label());
+            assert!(cfg.warnings().is_empty(), "{} warns", preset.label());
+            assert_eq!(SettingsPreset::matching(&cfg), Some(preset));
+            // Battery never brighter than plugged in, in either mode.
+            assert!(cfg.maximum_brightness_battery <= cfg.maximum_brightness);
+            assert!(cfg.efficient_brightness <= cfg.efficient_brightness_plugged);
+            // Tweaking one value afterwards makes it Custom.
+            cfg.efficient_monitor_minutes += 1;
+            assert_eq!(SettingsPreset::matching(&cfg), None);
+        }
+        // Travel really is the battery-first set, Desk the plugged-in one.
+        let mut travel = Config::default();
+        SettingsPreset::Travel.apply_to(&mut travel);
+        assert!(travel.efficient_brightness < Config::default().efficient_brightness);
+        assert_eq!(travel.efficient_energy_saver_percent, 50);
+        assert_eq!(travel.low_battery_warning_percent, 20);
+        assert_eq!(travel.maximum_energy_saver_percent, 30);
+        let mut desk = Config::default();
+        SettingsPreset::Desk.apply_to(&mut desk);
+        assert!(desk.maximum_standby_minutes > 0);
+        assert!(desk.efficient_standby_minutes > Config::default().efficient_standby_minutes);
+        // Present keeps the screen on plugged in but never gives up
+        // the battery guardrails: Maximum battery timers stay at the
+        // 30/10 ceiling, Efficient battery timers stay bounded, and
+        // the warning moves earlier, never later.
+        let mut present = Config::default();
+        SettingsPreset::Present.apply_to(&mut present);
+        assert_eq!(
+            (
+                present.maximum_standby_minutes,
+                present.maximum_monitor_minutes
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                present.maximum_standby_battery_minutes,
+                present.maximum_monitor_battery_minutes
+            ),
+            (30, 10)
+        );
+        assert!(present.efficient_standby_minutes <= 30);
+        assert!(present.efficient_monitor_minutes <= 15);
+        assert!(present.efficient_standby_plugged_minutes > present.efficient_standby_minutes);
+        assert!(
+            present.low_battery_warning_percent > Config::default().low_battery_warning_percent
+        );
+    }
+
+    #[test]
+    fn efficient_energy_saver_level_is_bounded_and_dc_only() {
+        // Default: half charge, exactly the old Efficient table; the
+        // Maximum guard stays at its own 20% default whatever Efficient chooses.
+        let cfg = Config::default();
+        assert_eq!(cfg.efficient_energy_saver_percent, 50);
+        let get = |mode: Mode, cfg: &Config| {
+            power_settings(mode, cfg)
+                .into_iter()
+                .find(|x| x.name == "Energy Saver threshold %")
+                .unwrap()
+        };
+        assert_eq!(
+            (get(Mode::Efficient, &cfg).ac, get(Mode::Efficient, &cfg).dc),
+            (0, 50)
+        );
+        assert_eq!(
+            (get(Mode::Maximum, &cfg).ac, get(Mode::Maximum, &cfg).dc),
+            (0, 20)
+        );
+
+        // A chosen preset applies on battery only, never on AC.
+        let (cfg, notes) = Config::from_toml("efficient_energy_saver_percent = 30\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            (get(Mode::Efficient, &cfg).ac, get(Mode::Efficient, &cfg).dc),
+            (0, 30)
+        );
+        assert_eq!(get(Mode::Maximum, &cfg).dc, 20);
+
+        // Never (0) and Always (100) are clamped into the preset range,
+        // with the correction named.
+        let (cfg, notes) = Config::from_toml("efficient_energy_saver_percent = 0\n").unwrap();
+        assert_eq!(cfg.efficient_energy_saver_percent, 10);
+        assert_eq!(notes.len(), 1);
+        let (cfg, notes) = Config::from_toml("efficient_energy_saver_percent = 100\n").unwrap();
+        assert_eq!(cfg.efficient_energy_saver_percent, 50);
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn maximum_energy_saver_guard_level_is_bounded_and_dc_only() {
+        let get = |mode: Mode, cfg: &Config| {
+            power_settings(mode, cfg)
+                .into_iter()
+                .find(|x| x.name == "Energy Saver threshold %")
+                .unwrap()
+        };
+        // Default 20% on battery only, exactly the old fixed guard.
+        let cfg = Config::default();
+        assert_eq!(cfg.maximum_energy_saver_percent, 20);
+        assert_eq!(
+            (get(Mode::Maximum, &cfg).ac, get(Mode::Maximum, &cfg).dc),
+            (0, 20)
+        );
+        // A chosen level moves Maximum only; Efficient never follows.
+        let (cfg, notes) = Config::from_toml("maximum_energy_saver_percent = 30\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            (get(Mode::Maximum, &cfg).ac, get(Mode::Maximum, &cfg).dc),
+            (0, 30)
+        );
+        assert_eq!(get(Mode::Efficient, &cfg).dc, 50);
+        // Never (0) and an early 50% both clamp into 10-30%, named.
+        let (cfg, notes) = Config::from_toml("maximum_energy_saver_percent = 0\n").unwrap();
+        assert_eq!(cfg.maximum_energy_saver_percent, 10);
+        assert_eq!(notes.len(), 1);
+        let (cfg, notes) = Config::from_toml("maximum_energy_saver_percent = 50\n").unwrap();
+        assert_eq!(cfg.maximum_energy_saver_percent, 30);
+        assert_eq!(notes.len(), 1);
+        // Maximum saving earlier than Efficient is named a likely
+        // mistake; defaults warn about nothing.
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            maximum_energy_saver_percent: 30,
+            efficient_energy_saver_percent: 10,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings()
+                .iter()
+                .any(|x| x.contains("earlier than Efficient")),
+            "{:?}",
+            cfg.warnings()
+        );
+    }
+
+    #[test]
+    fn efficient_timers_are_chosen_per_power_source() {
+        let get = |cfg: &Config, name: &str| {
+            power_settings(Mode::Efficient, cfg)
+                .into_iter()
+                .find(|x| x.name == name)
+                .unwrap()
+        };
+        // Defaults keep the old derived pair exactly.
+        let cfg = Config::default();
+        assert_eq!(
+            (
+                cfg.efficient_standby_plugged_minutes,
+                cfg.efficient_monitor_plugged_minutes
+            ),
+            (30, 10)
+        );
+        let s = get(&cfg, "Standby timeout s");
+        assert_eq!((s.ac, s.dc), (1800, 900));
+        let s = get(&cfg, "Monitor timeout s");
+        assert_eq!((s.ac, s.dc), (600, 300));
+
+        // A chosen plugged-in pair moves AC only; battery and the
+        // Maximum guardrails never follow it, hibernate follows AC.
+        let (cfg, notes) = Config::from_toml(
+            "efficient_standby_plugged_minutes = 60\nefficient_monitor_plugged_minutes = 20\n",
+        )
+        .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let s = get(&cfg, "Standby timeout s");
+        assert_eq!((s.ac, s.dc), (3600, 900));
+        let s = get(&cfg, "Monitor timeout s");
+        assert_eq!((s.ac, s.dc), (1200, 300));
+        let s = get(&cfg, "Hibernate timeout s");
+        assert_eq!(s.ac, 5400);
+
+        // Old configs derive plugged-in exactly as the old table did:
+        // battery timer floored at 30 sleep / 10 screen, no notes.
+        let (cfg, notes) =
+            Config::from_toml("efficient_standby_minutes = 45\nefficient_monitor_minutes = 20\n")
+                .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            (
+                cfg.efficient_standby_plugged_minutes,
+                cfg.efficient_monitor_plugged_minutes
+            ),
+            (45, 20)
+        );
+        let (cfg, notes) =
+            Config::from_toml("efficient_standby_minutes = 10\nefficient_monitor_minutes = 3\n")
+                .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            (
+                cfg.efficient_standby_plugged_minutes,
+                cfg.efficient_monitor_plugged_minutes
+            ),
+            (30, 10)
+        );
+
+        // Never (0) and over-cap values clamp with the correction
+        // named: Efficient always ends idle time in sleep.
+        let (cfg, notes) = Config::from_toml(
+            "efficient_standby_plugged_minutes = 0\nefficient_monitor_plugged_minutes = 9999\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.efficient_standby_plugged_minutes, 1);
+        assert_eq!(cfg.efficient_monitor_plugged_minutes, 120);
+        assert_eq!(notes.len(), 2);
+
+        // Likely mistakes are named, defaults warn about nothing.
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            efficient_standby_plugged_minutes: 10,
+            efficient_monitor_plugged_minutes: 20,
+            ..Default::default()
+        };
+        let w = cfg.warnings();
+        assert!(
+            w.iter().any(|x| x.contains("plugged in is longer")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter().any(|x| x.contains("shorter than on battery")),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn maximum_battery_timers_only_ever_end_idle_sooner() {
+        let get = |cfg: &Config, name: &str| {
+            power_settings(Mode::Maximum, cfg)
+                .into_iter()
+                .find(|x| x.name == name)
+                .unwrap()
+        };
+        // Defaults are the old fixed guardrail exactly, and an old
+        // config without the fields keeps them with no notes.
+        let cfg = Config::default();
+        assert_eq!(
+            (
+                cfg.maximum_standby_battery_minutes,
+                cfg.maximum_monitor_battery_minutes
+            ),
+            (30, 10)
+        );
+        let (cfg, notes) = Config::from_toml("maximum_standby_minutes = 60\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            (
+                cfg.maximum_standby_battery_minutes,
+                cfg.maximum_monitor_battery_minutes
+            ),
+            (30, 10)
+        );
+
+        // A chosen sooner pair moves battery only; plugged in and
+        // Efficient never follow it, dim still precedes blank, and
+        // hibernate keeps its one-hour floor on battery.
+        let (cfg, notes) = Config::from_toml(
+            "maximum_standby_battery_minutes = 15\nmaximum_monitor_battery_minutes = 5\n",
+        )
+        .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let s = get(&cfg, "Standby timeout s");
+        assert_eq!((s.ac, s.dc), (0, 900));
+        let s = get(&cfg, "Monitor timeout s");
+        assert_eq!((s.ac, s.dc), (0, 300));
+        assert_eq!(get(&cfg, "Dim display after s").dc, 150);
+        assert_eq!(get(&cfg, "Hibernate timeout s").dc, 3600);
+        let e = power_settings(Mode::Efficient, &cfg);
+        let standby = e.iter().find(|x| x.name == "Standby timeout s").unwrap();
+        assert_eq!((standby.ac, standby.dc), (1800, 900));
+
+        // Later than the guardrail and never (0) both clamp back
+        // inside it, with the correction named.
+        let (cfg, notes) = Config::from_toml(
+            "maximum_standby_battery_minutes = 240\nmaximum_monitor_battery_minutes = 60\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.maximum_standby_battery_minutes,
+                cfg.maximum_monitor_battery_minutes
+            ),
+            (30, 10)
+        );
+        assert_eq!(notes.len(), 2);
+        let (cfg, notes) = Config::from_toml(
+            "maximum_standby_battery_minutes = 0\nmaximum_monitor_battery_minutes = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.maximum_standby_battery_minutes,
+                cfg.maximum_monitor_battery_minutes
+            ),
+            (5, 1)
+        );
+        assert_eq!(notes.len(), 2);
+
+        // Screen longer than sleep on battery is named a likely
+        // mistake; defaults warn about nothing.
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            maximum_standby_battery_minutes: 5,
+            maximum_monitor_battery_minutes: 10,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings()
+                .iter()
+                .any(|w| w.contains("on battery is longer")),
+            "{:?}",
+            cfg.warnings()
+        );
+    }
+
+    #[test]
+    fn low_battery_warning_level_only_ever_warns_earlier() {
+        // Default 10% in both modes, exactly the old fixed table, with
+        // the reserve and critical steps fixed below it.
+        let get = |mode: Mode, cfg: &Config, name: &str| {
+            power_settings(mode, cfg)
+                .into_iter()
+                .find(|x| x.name == name)
+                .unwrap()
+        };
+        let cfg = Config::default();
+        assert_eq!(cfg.low_battery_warning_percent, 10);
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let low = get(mode, &cfg, "Low battery level %");
+            assert_eq!((low.ac, low.dc), (10, 10), "{mode:?}");
+        }
+
+        // A chosen earlier warning applies in both modes; reserve and
+        // critical never move, and the ladder stays ordered.
+        let (cfg, notes) = Config::from_toml("low_battery_warning_percent = 20\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            assert_eq!(get(mode, &cfg, "Low battery level %").dc, 20, "{mode:?}");
+            assert_eq!(get(mode, &cfg, "Reserve battery level %").dc, 7, "{mode:?}");
+            assert_eq!(
+                get(mode, &cfg, "Critical battery level %").dc,
+                5,
+                "{mode:?}"
+            );
+        }
+
+        // Later than 10% and earlier than 30% are both clamped, with
+        // the correction named: never a later warning than before.
+        let (cfg, notes) = Config::from_toml("low_battery_warning_percent = 5\n").unwrap();
+        assert_eq!(cfg.low_battery_warning_percent, 10);
+        assert_eq!(notes.len(), 1);
+        let (cfg, notes) = Config::from_toml("low_battery_warning_percent = 90\n").unwrap();
+        assert_eq!(cfg.low_battery_warning_percent, 30);
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn efficient_idle_dim_level_is_bounded_and_never_brightens() {
+        let get = |mode: Mode, cfg: &Config| {
+            power_settings(mode, cfg)
+                .into_iter()
+                .find(|x| x.name == "Dimmed brightness %")
+                .unwrap()
+        };
+        // Default 40% keeps the old Efficient table exactly; Maximum
+        // stays 50/50 and plugged-in Efficient stays 50.
+        let cfg = Config::default();
+        assert_eq!(cfg.efficient_dimmed_brightness_percent, 40);
+        assert_eq!(
+            (get(Mode::Efficient, &cfg).ac, get(Mode::Efficient, &cfg).dc),
+            (50, 40)
+        );
+        assert_eq!(
+            (get(Mode::Maximum, &cfg).ac, get(Mode::Maximum, &cfg).dc),
+            (50, 50)
+        );
+
+        // A chosen level applies on Efficient battery only.
+        let (cfg, notes) = Config::from_toml("efficient_dimmed_brightness_percent = 25\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(get(Mode::Efficient, &cfg).dc, 25);
+        assert_eq!(get(Mode::Maximum, &cfg).dc, 50);
+
+        // Near-black and pointless-high values clamp to 20-60, named.
+        let (cfg, notes) = Config::from_toml("efficient_dimmed_brightness_percent = 0\n").unwrap();
+        assert_eq!(cfg.efficient_dimmed_brightness_percent, 20);
+        assert_eq!(notes.len(), 1);
+        let (cfg, notes) =
+            Config::from_toml("efficient_dimmed_brightness_percent = 100\n").unwrap();
+        assert_eq!(cfg.efficient_dimmed_brightness_percent, 60);
+        assert_eq!(notes.len(), 1);
+
+        // The dim is an absolute level, so it is capped below the
+        // normal brightness: a dim above it would brighten the idle
+        // screen instead of dimming it, in either mode.
+        let cfg = Config {
+            efficient_brightness: 30,
+            efficient_dimmed_brightness_percent: 60,
+            maximum_brightness_battery: 30,
+            ..Default::default()
+        };
+        assert_eq!(get(Mode::Efficient, &cfg).dc, 25);
+        assert_eq!(get(Mode::Maximum, &cfg).dc, 25);
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains("idle dim")),
+            "{:?}",
+            cfg.warnings()
+        );
+
+        // Presets set it (Travel dimmer, Quiet lowest, Present
+        // readable) and tweaking it afterwards reads Custom.
+        let mut cfg = Config::default();
+        SettingsPreset::Travel.apply_to(&mut cfg);
+        assert_eq!(cfg.efficient_dimmed_brightness_percent, 25);
+        SettingsPreset::Quiet.apply_to(&mut cfg);
+        assert_eq!(cfg.efficient_dimmed_brightness_percent, 20);
+        SettingsPreset::Present.apply_to(&mut cfg);
+        assert_eq!(cfg.efficient_dimmed_brightness_percent, 50);
+        cfg.efficient_dimmed_brightness_percent = 45;
+        assert_eq!(SettingsPreset::matching(&cfg), None);
+    }
+
+    #[test]
+    fn brightness_is_per_power_source_and_old_configs_keep_their_pair() {
+        // Defaults keep the old pair exactly: Maximum 100/80,
+        // Efficient 60/45.
+        let cfg = Config::default();
+        let pair = |mode: Mode, cfg: &Config| {
+            let row = power_settings(mode, cfg)
+                .into_iter()
+                .find(|x| x.name == "Plan brightness %")
+                .unwrap();
+            (row.ac, row.dc)
+        };
+        assert_eq!(pair(Mode::Maximum, &cfg), (100, 80));
+        assert_eq!(pair(Mode::Efficient, &cfg), (60, 45));
+
+        // Chosen values apply per source, and the live panel pick
+        // follows the source in use; unknown keeps the headline value.
+        let (cfg, notes) = Config::from_toml(
+            "maximum_brightness = 90\nmaximum_brightness_battery = 70\nefficient_brightness_plugged = 55\nefficient_brightness = 35\n",
+        )
+        .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(pair(Mode::Maximum, &cfg), (90, 70));
+        assert_eq!(pair(Mode::Efficient, &cfg), (55, 35));
+        assert_eq!(live_brightness(Mode::Maximum, &cfg, Some(true)), 90);
+        assert_eq!(live_brightness(Mode::Maximum, &cfg, Some(false)), 70);
+        assert_eq!(live_brightness(Mode::Efficient, &cfg, Some(true)), 55);
+        assert_eq!(live_brightness(Mode::Efficient, &cfg, Some(false)), 35);
+        assert_eq!(live_brightness(Mode::Maximum, &cfg, None), 90);
+        assert_eq!(live_brightness(Mode::Efficient, &cfg, None), 35);
+
+        // An old config without the new fields derives them exactly as
+        // the old table computed them: nothing changes until a slider
+        // moves, even with non-default old values.
+        let (cfg, notes) =
+            Config::from_toml("maximum_brightness = 60\nefficient_brightness = 80\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(pair(Mode::Maximum, &cfg), (60, 60));
+        assert_eq!(pair(Mode::Efficient, &cfg), (80, 80));
+
+        // Out-of-range values clamp to the readable 10-100 range, and
+        // a battery-brighter-than-plugged-in pair is named a likely
+        // mistake, not silently applied.
+        let (cfg, notes) = Config::from_toml(
+            "maximum_brightness = 50\nmaximum_brightness_battery = 999\nefficient_brightness_plugged = 0\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.maximum_brightness_battery, 100);
+        assert_eq!(cfg.efficient_brightness_plugged, 10);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(cfg
+            .warnings()
+            .iter()
+            .any(|w| w.contains("on battery (100%) is higher than plugged in")));
     }
 
     #[test]
     fn mode_card_lines_non_hybrid_never_claim_p_cores() {
-        let eff = mode_card_lines(Mode::Efficient, false, false, Some(60));
+        let eff = mode_card_lines(Mode::Efficient, false, false, Some(60), &Config::default());
         assert!(eff[1].contains("Idle cores park, screen 60 Hz"));
         assert!(!eff.join(" ").contains("P-cores"));
     }
@@ -6231,11 +13740,11 @@ mod tests {
     #[test]
     fn mode_card_lines_desktop_never_claim_battery() {
         // Desktop Efficient is an AC story: boost 1, EPP 50, no battery.
-        let desk = mode_card_lines(Mode::Efficient, true, true, Some(120));
+        let desk = mode_card_lines(Mode::Efficient, true, true, Some(120), &Config::default());
         assert!(desk[0].contains("EPP 50 on AC"));
         assert!(!desk.join(" ").to_lowercase().contains("battery"));
         // Unknown panel rates never invent a Hz value.
-        let none = mode_card_lines(Mode::Maximum, true, false, None);
+        let none = mode_card_lines(Mode::Maximum, true, false, None, &Config::default());
         assert!(!none[2].contains("Hz,"));
     }
 
@@ -6392,45 +13901,60 @@ mod tests {
     }
 
     #[test]
-    fn gpu_load_poll_gate_is_desktop_display_only() {
-        let desktop_gpus = vec!["NVIDIA GeForce RTX 4070".to_string()];
-        let display = vec!["NVIDIA GeForce RTX 4070".to_string()];
-        assert!(gpu_load_poll_allowed(
-            ChassisKind::Desktop,
-            &desktop_gpus,
-            &display
-        ));
-        // Hybrid laptop: never, even if the dGPU drives a display.
+    fn gpu_load_poll_gate_allows_hybrid_laptop() {
+        // PDH GPU Engine counters are passive; a hybrid laptop must poll
+        // or its discrete GPU is never counted in game.
         let hybrid = vec![
             "Intel(R) Iris(R) Xe Graphics".to_string(),
             "NVIDIA GeForce RTX 4070 Ti Laptop GPU".to_string(),
         ];
-        assert!(!gpu_load_poll_allowed(
-            ChassisKind::Laptop,
-            &hybrid,
-            &["NVIDIA GeForce RTX 4070 Ti Laptop GPU".to_string()]
+        assert!(gpu_load_poll_allowed(ChassisKind::Laptop, &hybrid, &[]));
+        assert!(gpu_load_poll_allowed(
+            ChassisKind::Desktop,
+            &["AMD Radeon RX 7800 XT".to_string()],
+            &[]
         ));
-        assert!(!gpu_load_poll_allowed(ChassisKind::Laptop, &hybrid, &[]));
-        assert!(!gpu_load_poll_allowed(
-            ChassisKind::Handheld,
-            &desktop_gpus,
-            &display
-        ));
-        assert!(!gpu_load_poll_allowed(
-            ChassisKind::Unknown,
-            &desktop_gpus,
-            &display
-        ));
-        // Desktop iGPU+dGPU, dGPU not driving: no poll.
-        let hybrid_desktop = vec![
-            "Intel(R) UHD Graphics 770".to_string(),
-            "NVIDIA GeForce RTX 4070".to_string(),
-        ];
+        assert!(!gpu_load_poll_allowed(ChassisKind::Laptop, &[], &[]));
         assert!(!gpu_load_poll_allowed(
             ChassisKind::Desktop,
-            &hybrid_desktop,
-            &["Intel(R) UHD Graphics 770".to_string()]
+            &["Microsoft Basic Display Adapter".to_string()],
+            &[]
         ));
+    }
+
+    #[test]
+    fn gpu_loads_split_display_and_discrete() {
+        // Display adapter LUID (0, 0x1111) = integrated, other = discrete.
+        let instances = vec![
+            (
+                "pid_1_luid_0x00000000_0x00001111_phys_0_eng_0_engtype_3D".to_string(),
+                12.0,
+            ),
+            (
+                "pid_2_luid_0x00000000_0x00001111_phys_0_eng_0_engtype_3D".to_string(),
+                8.0,
+            ),
+            (
+                "pid_3_luid_0x00000000_0x00002222_phys_0_eng_0_engtype_3D".to_string(),
+                70.0,
+            ),
+            (
+                "pid_3_luid_0x00000000_0x00002222_phys_0_eng_1_engtype_Copy".to_string(),
+                5.0,
+            ),
+        ];
+        let (display, discrete, busiest) = gpu_loads_from_instances(&instances, &[(0, 0x1111)]);
+        assert_eq!(display, Some(20.0));
+        assert_eq!(discrete, Some(70.0));
+        assert_eq!(busiest, Some(70.0));
+        // Discrete asleep: no instances for it, None not fake 0.
+        let (display, discrete, _) = gpu_loads_from_instances(&instances[..2], &[(0, 0x1111)]);
+        assert_eq!(display, Some(20.0));
+        assert_eq!(discrete, None);
+        assert_eq!(
+            gpu_loads_from_instances(&[], &[(0, 0x1111)]),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -6479,10 +14003,10 @@ mod tests {
                 80.0,
             ),
         ];
-        assert_eq!(gpu_load_from_instances(&instances), Some(80.0));
-        assert_eq!(gpu_load_from_instances(&[]), None);
+        assert_eq!(gpu_loads_from_instances(&instances, &[]).2, Some(80.0));
+        assert_eq!(gpu_loads_from_instances(&[], &[]).2, None);
         assert_eq!(
-            gpu_load_from_instances(&[("x_engtype_3D".to_string(), 250.0)]),
+            gpu_loads_from_instances(&[("x_engtype_3D".to_string(), 250.0)], &[]).2,
             Some(100.0)
         );
     }
@@ -6493,7 +14017,7 @@ mod tests {
             "Lid action: skipped on a desktop (no battery or lid to apply it to)".to_string(),
             "Energy Saver threshold %: skipped on a desktop (no battery or lid to apply it to)"
                 .to_string(),
-            "P-core max: absent on this CPU, skipped".to_string(),
+            "P-core max: absent on this system, skipped".to_string(),
         ]);
         assert_eq!(rows[0].actual, "Skipped · desktop");
         assert_eq!(rows[1].actual, "Skipped · desktop");
@@ -6506,9 +14030,9 @@ mod tests {
     #[test]
     fn mode_plan_desktop_skips_portable_rows_with_short_notes() {
         let hw = Hardware {
-            manufacturer: "Gigabyte Technology Co., Ltd.".into(),
+            manufacturer: "Example Systems".into(),
             model: "Example Desktop Board".into(),
-            cpu: "Intel(R) Core(TM) i7-12700".into(),
+            cpu: "Intel(R) Core(TM) i7-14700".into(),
             gpus: vec!["NVIDIA GeForce RTX 4070".into()],
             display_rates_hz: vec![60, 165],
             chassis_kind: ChassisKind::Desktop,
@@ -6517,7 +14041,7 @@ mod tests {
         let cfg = Config::default();
         for mode in [Mode::Maximum, Mode::Efficient] {
             let rows = mode_plan(&hw, &cfg, mode);
-            assert_eq!(rows.len(), 13);
+            assert_eq!(rows.len(), 14);
             for row in &rows {
                 assert!(
                     row.note.split_whitespace().count() <= 8,
@@ -6531,6 +14055,7 @@ mod tests {
             assert_eq!(get("Lid").note, "No lid on desktop");
             assert!(!get("Brightness").applied);
             assert!(!get("Energy Saver").applied);
+            assert!(!get("Battery warning").applied);
             assert!(!get("GPU per app").applied);
             // Desktop without a vendor path: fan row is honest guidance.
             assert!(!get("Fan boost").applied);
@@ -6655,6 +14180,42 @@ mod tests {
     }
 
     #[test]
+    fn live_update_speed_choices_are_bounded_and_honest() {
+        use std::time::Duration;
+        // Default stays the old once-a-second cadence exactly.
+        assert_eq!(LiveUpdateSpeed::from_label(""), LiveUpdateSpeed::Normal);
+        assert_eq!(
+            LiveUpdateSpeed::from_label("something-newer"),
+            LiveUpdateSpeed::Normal
+        );
+        assert_eq!(
+            LiveUpdateSpeed::Normal.cadence(),
+            Some(Duration::from_millis(1000))
+        );
+        for speed in LiveUpdateSpeed::ALL {
+            assert_eq!(LiveUpdateSpeed::from_label(speed.label()), speed);
+            assert!(!speed.summary().is_empty());
+        }
+        assert_eq!(
+            LiveUpdateSpeed::Low.cadence(),
+            Some(Duration::from_millis(4000))
+        );
+        // Paused takes no readings at all; nothing faster than Normal
+        // is offered, so the choice can only cost less, never more.
+        assert_eq!(LiveUpdateSpeed::Paused.cadence(), None);
+        for speed in LiveUpdateSpeed::ALL {
+            if let Some(c) = speed.cadence() {
+                assert!(c >= Duration::from_millis(1000), "{speed:?}");
+            }
+        }
+        // Freshness window covers two Low intervals so the graph does
+        // not flip series between readings; Paused keeps its series.
+        assert_eq!(LiveUpdateSpeed::Normal.fresh_window_secs(), 5.0);
+        assert_eq!(LiveUpdateSpeed::Low.fresh_window_secs(), 8.0);
+        assert!(LiveUpdateSpeed::Paused.fresh_window_secs().is_infinite());
+    }
+
+    #[test]
     fn poll_scheduling_never_leaves_the_dashboard_frozen() {
         use std::time::Duration;
         let cadence = Duration::from_secs(1);
@@ -6680,10 +14241,44 @@ mod tests {
             next_poll_delay(Some(Duration::from_secs(9)), cadence, true),
             Duration::from_millis(250)
         );
-        // Cadence: samples twice a second, render frames separate.
-        assert_eq!(sensor_cadence(), Duration::from_millis(1000));
+        // Cadence: Normal samples once a second, render frames separate.
+        assert_eq!(
+            LiveUpdateSpeed::Normal.cadence(),
+            Some(Duration::from_millis(1000))
+        );
         assert_eq!(graph_frame_interval(), Duration::from_millis(100));
         assert_eq!(graph_frame_interval_unfocused(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn reduced_motion_snaps_switches_and_steps_the_graph() {
+        use std::time::Duration;
+        // Only an explicit animations-off answer reduces motion; an
+        // unread answer keeps normal motion, never a guess.
+        assert!(reduced_motion(Some(false)));
+        assert!(!reduced_motion(Some(true)));
+        assert!(!reduced_motion(None));
+        // Knob snaps to the end under reduced motion, animates and
+        // stays inside 0..1 otherwise.
+        assert_eq!(switch_position(true, 0.25, true), 1.0);
+        assert_eq!(switch_position(false, 0.75, true), 0.0);
+        assert_eq!(switch_position(true, 0.25, false), 0.25);
+        assert_eq!(switch_position(true, 1.5, false), 1.0);
+        // Graph repaints at animation rate normally, only at the
+        // reading cadence under reduced motion, focused or not.
+        let cadence = Duration::from_millis(1000);
+        assert_eq!(
+            dashboard_frame_interval(true, false, cadence),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            dashboard_frame_interval(false, false, cadence),
+            Duration::from_millis(500)
+        );
+        assert_eq!(dashboard_frame_interval(true, true, cadence), cadence);
+        assert_eq!(dashboard_frame_interval(false, true, cadence), cadence);
+        assert_eq!(animation_time_secs(true), 0.0);
+        assert!(animation_time_secs(false) > 0.0);
     }
     #[test]
     fn config_salvages_bad_fields_and_preserves_unknown_keys() {
@@ -6714,13 +14309,14 @@ mod tests {
             "Maximum",
             BALANCED_GUID,
             "11111111-2222-3333-4444-555555555555",
+            &[],
             std::slice::from_ref(&entry),
             165,
         );
         assert_eq!(ok.unwrap(), Some(Mode::Maximum));
         // Legacy empty label, no created plan.
         assert_eq!(
-            validate_snapshot("", BALANCED_GUID, "", std::slice::from_ref(&entry), 0).unwrap(),
+            validate_snapshot("", BALANCED_GUID, "", &[], std::slice::from_ref(&entry), 0).unwrap(),
             None
         );
         for (label, prev, created, entries, hz) in [
@@ -6767,10 +14363,134 @@ mod tests {
             ),
         ] {
             assert!(
-                validate_snapshot(label, prev, created, &entries, hz).is_err(),
+                validate_snapshot(label, prev, created, &[], &entries, hz).is_err(),
                 "{label} {prev} {created} {hz}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_validation_rejects_crafted_targets() {
+        let entry = (
+            "HKCU".to_string(),
+            r"Software\Microsoft\GameBar".to_string(),
+            "AutoGameModeEnabled".to_string(),
+            Some(RegVal::Dword(0)),
+        );
+        // A built-in plan named in the created list is rejected, so
+        // rollback can never delete Balanced/High performance/Power saver.
+        assert!(validate_snapshot(
+            "Maximum",
+            "11111111-2222-3333-4444-555555555555",
+            "",
+            &[BALANCED_GUID.to_string()],
+            std::slice::from_ref(&entry),
+            60,
+        )
+        .is_err());
+        // A value name this app never wrote, under an allowed key.
+        let foreign = (
+            "HKLM".to_string(),
+            r"SOFTWARE\Policies\Google\Chrome".to_string(),
+            "ProxyServer".to_string(),
+            Some(RegVal::Str("127.0.0.1:8080".into())),
+        );
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "",
+            &[],
+            std::slice::from_ref(&foreign),
+            60,
+        )
+        .is_err());
+        // Right value, wrong hive.
+        let wrong_hive = (
+            "HKLM".to_string(),
+            r"Software\Microsoft\GameBar".to_string(),
+            "AutoGameModeEnabled".to_string(),
+            Some(RegVal::Dword(0)),
+        );
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "",
+            &[],
+            std::slice::from_ref(&wrong_hive),
+            60,
+        )
+        .is_err());
+        // Duplicate target, case-shifted.
+        let dup = (
+            "HKCU".to_string(),
+            r"software\microsoft\gamebar".to_string(),
+            "autogamemodeenabled".to_string(),
+            None,
+        );
+        assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &[], &[entry, dup], 60,).is_err());
+    }
+
+    #[test]
+    fn every_own_registry_write_survives_snapshot_validation() {
+        // The backup snapshot captures the old value of every write an
+        // apply is about to make, and rollback validates that snapshot
+        // against an allowlist before restoring anything. A write whose
+        // key is missing from the allowlist therefore makes the app
+        // reject its own backup and lose rollback. Cover every variant:
+        // both modes, both Edge generations and no Edge, browsers
+        // present, and startup flips for useful and junk apps.
+        let cfg = Config {
+            useful_startup_apps: vec!["ExampleApp".into()],
+            junk_startup_apps: vec!["ExampleJunk".into()],
+            ..Default::default()
+        };
+        let mut writes = Vec::new();
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            for edge_major in [None, Some(120), Some(200)] {
+                writes.extend(registry_plan(
+                    mode,
+                    &cfg,
+                    edge_major,
+                    BrowserPresence {
+                        chrome: true,
+                        brave: true,
+                    },
+                ));
+            }
+            writes.extend(startup_writes(mode, &cfg, &|_, _, _| true));
+        }
+        // The MMCSS guardrails are part of the plan and must be covered.
+        assert!(writes.iter().any(|w| w.key == MMCSS_KEY));
+        // The foreground scheduling guardrail must be covered too.
+        assert!(writes.iter().any(|w| w.key == PRIORITY_CONTROL_KEY));
+        // One entry per target, as a real snapshot holds: the same
+        // value written by several mode/generation variants is
+        // captured once.
+        let mut entries: Vec<SnapshotEntry> = Vec::new();
+        for w in &writes {
+            let entry = (
+                w.hive.to_string(),
+                w.key.clone(),
+                w.value.clone(),
+                w.val.clone(),
+            );
+            if !entries.iter().any(|(h, k, v, _)| {
+                h.eq_ignore_ascii_case(&entry.0)
+                    && k.eq_ignore_ascii_case(&entry.1)
+                    && v.eq_ignore_ascii_case(&entry.2)
+            }) {
+                entries.push(entry);
+            }
+        }
+        validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "11111111-2222-3333-4444-555555555555",
+            &[],
+            &entries,
+            60,
+        )
+        .unwrap_or_else(|e| panic!("own writes rejected by snapshot validation: {e}"));
     }
 
     #[test]
@@ -6968,7 +14688,7 @@ mod tests {
         ];
         // Busiest engine of the busiest adapter (Copy 90), never the
         // cross-adapter 3D sum (95).
-        assert_eq!(gpu_load_from_instances(&instances), Some(90.0));
+        assert_eq!(gpu_loads_from_instances(&instances, &[]).2, Some(90.0));
     }
 
     #[test]
@@ -7030,6 +14750,1233 @@ mod tests {
         let text = diagnostic(&hw, &cfg, Some(&report), &[], "2026-01-01 00:00");
         assert!(text.contains("## Problems found"));
         assert!(text.contains("[ERROR] Display refresh"));
+    }
+
+    #[test]
+    fn battery_runtime_estimate_is_bounded_and_labelled() {
+        // 80% of 50 Wh = 40 Wh at 10 W = 4 h exactly.
+        assert_eq!(
+            battery_runtime_minutes(Some(80), Some(50_000), Some(10.0)),
+            Some(240)
+        );
+        assert_eq!(
+            battery_runtime_label(240),
+            "about 4 h left at current drain"
+        );
+        assert_eq!(
+            battery_runtime_label(200),
+            "about 3 h 20 min left at current drain"
+        );
+        assert_eq!(battery_runtime_short_label(200), "~3 h 20 min left");
+        assert_eq!(
+            battery_runtime_label(45),
+            "about 45 min left at current drain"
+        );
+        // Missing or implausible inputs stay unknown, never invented.
+        for args in [
+            (None, Some(50_000), Some(10.0)),
+            (Some(0), Some(50_000), Some(10.0)),
+            (Some(101), Some(50_000), Some(10.0)),
+            (Some(80), None, Some(10.0)),
+            (Some(80), Some(0), Some(10.0)),
+            (Some(80), Some(999_000), Some(10.0)),
+            (Some(80), Some(50_000), None),
+            (Some(80), Some(50_000), Some(0.0)),
+            (Some(80), Some(50_000), Some(f32::NAN)),
+            // Near-zero drain would claim days: not shown.
+            (Some(100), Some(100_000), Some(0.5)),
+        ] {
+            assert_eq!(battery_runtime_minutes(args.0, args.1, args.2), None);
+        }
+        // Summary line carries the estimate only on battery.
+        let mut hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(80),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(10.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("about 4 h left at current drain")));
+        hw.on_ac = Some(true);
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .all(|l| !l.contains("left at current drain")));
+    }
+
+    #[test]
+    fn battery_charge_estimate_is_bounded_and_labelled() {
+        // 50 Wh pack at 60%, charging at 20 W: 20 Wh missing = 60 min.
+        assert_eq!(
+            battery_charge_minutes(Some(60), Some(50_000), Some(20.0)),
+            Some(60)
+        );
+        assert_eq!(
+            battery_charge_label(80),
+            "about 1 h 20 min to full at current charge rate"
+        );
+        assert_eq!(battery_charge_short_label(80), "~1 h 20 min to full");
+        assert_eq!(
+            battery_charge_label(35),
+            "about 35 min to full at current charge rate"
+        );
+        // Full, missing or implausible inputs stay unknown.
+        for args in [
+            (None, Some(50_000), Some(20.0)),
+            (Some(100), Some(50_000), Some(20.0)),
+            (Some(101), Some(50_000), Some(20.0)),
+            (Some(60), None, Some(20.0)),
+            (Some(60), Some(0), Some(20.0)),
+            (Some(60), Some(999_000), Some(20.0)),
+            (Some(60), Some(50_000), None),
+            (Some(60), Some(50_000), Some(0.0)),
+            (Some(60), Some(50_000), Some(f32::NAN)),
+            // Trickle rate on a near-empty large pack would claim
+            // days: not shown.
+            (Some(0), Some(100_000), Some(0.5)),
+        ] {
+            assert_eq!(battery_charge_minutes(args.0, args.1, args.2), None);
+        }
+        // Summary line carries the estimate only plugged in.
+        let mut hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(60),
+            battery_full_mwh: Some(50_000),
+            charge_watts: Some(20.0),
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W")
+                && l.contains("about 1 h to full at current charge rate")));
+        hw.on_ac = Some(false);
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .all(|l| !l.contains("to full at current charge rate")));
+    }
+
+    #[test]
+    fn diagnose_tiers_worn_battery_health_only_on_portables() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            battery_design_mwh: Some(50000),
+            battery_cycles: Some(900),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread or healthy: never flagged.
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        hw.battery_health = Some(80);
+        hw.battery_full_mwh = Some(40000);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // 60-79: info only.
+        hw.battery_health = Some(79);
+        hw.battery_full_mwh = Some(39500);
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery health");
+        assert_eq!(p[0].severity, Severity::Info);
+        // 40-59 and below 40: warn, with capacity evidence and the
+        // physical swelling check capacity numbers cannot make.
+        for (h, full) in [(59, 29500), (39, 19500)] {
+            hw.battery_health = Some(h);
+            hw.battery_full_mwh = Some(full);
+            let p = diagnose(&hw, &cfg, None, None, &[]);
+            assert_eq!(p.len(), 1);
+            assert_eq!(p[0].severity, Severity::Warn);
+            assert!(p[0].evidence.contains(&format!("{full} mWh of 50000 mWh")));
+            assert!(p[0].evidence.contains("900 cycles"));
+            assert!(p[0].fix.contains("bulges or lifts"));
+            assert!(p[0].fix.contains("cannot detect swelling"));
+        }
+        // Desktop UPS reading: never flagged.
+        hw.chassis_kind = ChassisKind::Desktop;
+        assert!(diagnose(&hw, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery health"));
+    }
+
+    #[test]
+    fn battery_temperature_conversion_and_tiers() {
+        // Driver tenths of Kelvin: 3047 = 31.5 C; placeholders and
+        // absurd answers stay unknown.
+        assert_eq!(battery_temperature_tenths_c(3047), Some(315));
+        assert_eq!(battery_temperature_tenths_c(2732), Some(0));
+        assert_eq!(battery_temperature_tenths_c(0), None);
+        assert_eq!(battery_temperature_tenths_c(4000), None);
+        assert_eq!(battery_temperature_label(315), "31.5 \u{00b0}C");
+        assert_eq!(battery_temperature_label(-20), "-2.0 \u{00b0}C");
+
+        let cfg = Config::default();
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            on_ac: Some(false),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        // Unread and ordinary warmth: never flagged.
+        for t in [None, Some(449), Some(0)] {
+            hw.battery_temperature_tenths_c = t;
+            assert!(diagnose(&hw, &cfg, None, None, &[])
+                .iter()
+                .all(|p| p.area != "Battery temperature"));
+        }
+        // 45.0 info, 50.0 warn, below freezing info.
+        for (t, severity) in [
+            (450, Severity::Info),
+            (500, Severity::Warn),
+            (-1, Severity::Info),
+        ] {
+            hw.battery_temperature_tenths_c = Some(t);
+            let p = diagnose(&hw, &cfg, None, None, &[]);
+            let found: Vec<_> = p
+                .iter()
+                .filter(|p| p.area == "Battery temperature")
+                .collect();
+            assert_eq!(found.len(), 1, "t={t}");
+            assert_eq!(found[0].severity, severity, "t={t}");
+            assert!(found[0].evidence.contains("model-specific"), "t={t}");
+        }
+        // Desktop UPS reading: never flagged.
+        hw.chassis_kind = ChassisKind::Desktop;
+        hw.battery_temperature_tenths_c = Some(550);
+        assert!(diagnose(&hw, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery temperature"));
+    }
+
+    #[test]
+    fn diagnose_names_charge_care_only_full_on_ac_portable() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(94),
+            on_ac: Some(true),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Below the high-charge point, on battery, or unread AC
+        // state: no advice, a snapshot proves none of it.
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        hw.battery_percent = Some(100);
+        hw.on_ac = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        hw.on_ac = None;
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // Full on AC: info only, conditional wording, maker control.
+        hw.on_ac = Some(true);
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery care");
+        assert_eq!(p[0].severity, Severity::Info);
+        assert!(p[0].finding.contains("If this machine lives plugged in"));
+        assert!(p[0].evidence.contains("cannot show how long"));
+        assert!(p[0].fix.contains("about 80%"));
+        assert!(p[0].fix.contains("below 50%"));
+        assert!(p[0].fix.contains("never sets a charge limit"));
+        // Desktop UPS at full charge: never flagged.
+        hw.chassis_kind = ChassisKind::Desktop;
+        assert!(diagnose(&hw, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery care"));
+    }
+
+    #[test]
+    fn diagnose_tiers_low_free_space_by_update_need() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            storage_capacity_gb: Some(512),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread, and at or above the feature-update top end: never
+        // flagged, and the summary says unknown instead of guessing.
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("free space unknown")));
+        hw.storage_free_bytes = Some(11_000_000_000);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("11.0 GB free")));
+        // 6-11 GB: info only. 3-6 and under 3: warn, with the
+        // manual-review fix and no deletion by this app.
+        for (free, severity, needle) in [
+            (8_500_000_000u64, Severity::Info, "may still ask for more"),
+            (5_999_999_999, Severity::Warn, "cannot start"),
+            (2_990_000_000, Severity::Warn, "may not install"),
+        ] {
+            hw.storage_free_bytes = Some(free);
+            let p = diagnose(&hw, &cfg, None, None, &[]);
+            assert_eq!(p.len(), 1, "{free}");
+            assert_eq!(p[0].area, "Storage space");
+            assert_eq!(p[0].severity, severity, "{free}");
+            assert!(p[0].finding.contains(needle), "{}", p[0].finding);
+            assert!(p[0].evidence.contains("512 GB system volume"));
+            assert!(p[0].fix.contains("Cleanup recommendations"));
+            assert!(p[0].fix.contains("never deletes files"));
+        }
+        // Labels truncate below 20 GB: just under a threshold never
+        // reads as at or above it.
+        assert_eq!(storage_free_label(2_990_000_000), "2.9 GB");
+        assert_eq!(storage_free_label(420_000_000_000), "420 GB");
+        assert_eq!(storage_free_label(0), "0.0 GB");
+    }
+
+    #[test]
+    fn diagnose_tiers_pending_restart_markers() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread markers, then read-and-none: never flagged, and
+        // the summary tells unknown apart from none found.
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Restart pending: unknown"));
+        hw.restart_pending_reasons = Some(vec![]);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Restart pending: no restart markers found"));
+        // File renames alone: info only, manual restart, markers
+        // never deleted by hand or by this app.
+        hw.restart_pending_reasons = Some(vec!["pending-file-rename".into()]);
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Restart pending");
+        assert_eq!(p[0].severity, Severity::Info);
+        assert!(p[0].evidence.contains("pending file rename operations"));
+        assert!(p[0].fix.contains("choose Restart (not Shut Down"));
+        assert!(p[0].fix.contains("never restarts Windows"));
+        assert!(p[0].fix.contains("do not delete them by hand"));
+        // Windows Update or servicing markers warn, even beside a
+        // file-rename marker, and every marker is named.
+        for code in ["windows-update", "component-servicing"] {
+            hw.restart_pending_reasons = Some(vec![code.into(), "pending-file-rename".into()]);
+            let p = diagnose(&hw, &cfg, None, None, &[]);
+            assert_eq!(p.len(), 1, "{code}");
+            assert_eq!(p[0].severity, Severity::Warn, "{code}");
+            assert!(p[0].finding.contains("half finished"), "{code}");
+            assert!(p[0].fix.contains("Applying now is not blocked"), "{code}");
+        }
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Restart pending: yes (Windows component servicing, pending file rename operations)"
+        }));
+    }
+
+    #[test]
+    fn uptime_label_is_plain_and_long_uptime_is_never_flagged() {
+        assert_eq!(uptime_label(0), "under 1 min");
+        assert_eq!(uptime_label(59), "under 1 min");
+        assert_eq!(uptime_label(42 * 60), "42 min");
+        assert_eq!(uptime_label(3 * 3600 + 12 * 60), "3 h 12 min");
+        assert_eq!(
+            uptime_label(2 * 86_400 + 4 * 3600 + 9 * 60),
+            "2 d 4 h 9 min"
+        );
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread: unknown, never flagged.
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Windows uptime: unknown"));
+        // Weeks up with Fast Startup on: named with both caveats,
+        // still not a problem on its own.
+        hw.uptime_seconds = Some(21 * 86_400);
+        hw.fast_startup_enabled = Some(true);
+        hw.hibernate_enabled = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Windows uptime: 21 d 0 h 0 min since Windows started (includes sleep and hibernation, not awake time; with Fast Startup on, Shut Down does not reset it, Restart does)"
+        }));
+        // Fast Startup off: no shutdown caveat claimed.
+        hw.fast_startup_enabled = Some(false);
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Windows uptime: 21 d 0 h 0 min since Windows started (includes sleep and hibernation, not awake time)"
+        }));
+    }
+
+    #[test]
+    fn diagnose_flags_only_explicitly_disabled_hibernate() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent or unreadable: unknown, never a proven problem.
+        assert_eq!(hw.hibernate_enabled, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| l == "Hibernate: unknown"));
+        hw.hibernate_enabled = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // Explicitly disabled: hybrid sleep, the hibernate timer and
+        // the critical-battery hibernate all rely on it.
+        hw.hibernate_enabled = Some(false);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        let p = problems.iter().find(|p| p.area == "Hibernate").unwrap();
+        assert_eq!(p.severity, Severity::Warn);
+        assert!(p.evidence.contains("HibernateEnabled is 0"));
+        assert!(p.fix.contains("powercfg /hibernate on"));
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Hibernate: disabled in Windows"));
+        // Reduced hiberfile: Fast Startup only, so the same protections
+        // cannot work even though hibernate looks enabled; a full file
+        // and an unknown type are never flagged, and the disabled
+        // warning above is not doubled.
+        hw.hibernate_enabled = Some(true);
+        hw.hiberfile_reduced = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        let p = problems.iter().find(|p| p.area == "Hibernate").unwrap();
+        assert_eq!(p.severity, Severity::Warn);
+        assert!(p.evidence.contains("HiberFileType is 1"));
+        assert!(p.fix.contains("powercfg /hibernate /type full"));
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Hibernate: reduced file (Fast Startup only)"));
+        hw.hiberfile_reduced = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Hibernate: enabled (full file)"));
+        hw.hiberfile_reduced = None;
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        hw.hibernate_enabled = Some(false);
+        hw.hiberfile_reduced = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.iter().filter(|p| p.area == "Hibernate").count(), 1);
+        // Fast Startup: neither state is a problem, so it is only
+        // reported; with hibernate disabled it cannot work whatever
+        // the toggle says, and unknown stays unknown.
+        hw.hibernate_enabled = Some(true);
+        hw.hiberfile_reduced = Some(false);
+        assert_eq!(hw.fast_startup_enabled, None);
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Fast Startup: unknown"));
+        hw.fast_startup_enabled = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Fast Startup: on (Shut Down hibernates the kernel; Restart is the full cycle)"
+        }));
+        hw.fast_startup_enabled = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Fast Startup: off (Shut Down is a full power-off)"));
+        hw.hibernate_enabled = Some(false);
+        hw.fast_startup_enabled = Some(true);
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Fast Startup: unavailable (hibernate disabled)"));
+    }
+
+    #[test]
+    fn diagnose_flags_only_explicitly_disabled_power_throttling() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent or unreadable: unknown, never a proven problem.
+        assert_eq!(hw.power_throttling_off, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Power throttling: unknown"));
+        // Explicit 0: not forced off, never flagged.
+        hw.power_throttling_off = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Power throttling: not forced off"));
+        // Explicit 1: background work is not held to efficient
+        // modes, so Efficient on battery saves less than it looks.
+        hw.power_throttling_off = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        let p = problems
+            .iter()
+            .find(|p| p.area == "Power throttling")
+            .unwrap();
+        assert_eq!(p.severity, Severity::Warn);
+        assert!(p.evidence.contains("PowerThrottlingOff is 1"));
+        assert!(p.fix.contains("Not Configured"));
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Power throttling: disabled system-wide (background work is not held to efficient modes)"
+        }));
+    }
+
+    #[test]
+    fn gpu_scheduling_state_is_shown_and_never_flagged() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent: Windows/driver default, shown unknown, never flagged.
+        assert_eq!(hw.gpu_scheduling, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "GPU scheduling: unknown (no explicit setting; Windows/driver default)"
+        }));
+        // Explicit off and on are both legitimate: results vary by
+        // GPU and driver, so neither is a problem.
+        hw.gpu_scheduling = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "GPU scheduling: off (CPU schedules GPU work)"));
+        hw.gpu_scheduling = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "GPU scheduling: on (supported GPU schedules its own work; a change needs a restart)"
+        }));
+        // The app never writes HwSchMode in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes.iter().any(|x| x.value == "HwSchMode"));
+        }
+    }
+
+    #[test]
+    fn memory_integrity_state_is_shown_and_never_flagged() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent: Windows may still enable it by default on eligible
+        // machines, so it stays unknown and is never flagged.
+        assert_eq!(hw.memory_integrity, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Memory integrity: unknown (no explicit setting; Windows may still enable it by default)"
+        }));
+        // Configured off and on are both shown, never diagnosed: it
+        // is a security protection, and turning it off for speed is
+        // never suggested.
+        hw.memory_integrity = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Memory integrity: configured off (kernel code checks run in the normal kernel)"
+        }));
+        hw.memory_integrity = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Memory integrity: configured on (kernel code checks run in the hypervisor; a change needs a restart)"
+        }));
+        // The app never writes the DeviceGuard value in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes
+                .iter()
+                .any(|x| x.key.contains("HypervisorEnforcedCodeIntegrity")));
+        }
+    }
+
+    #[test]
+    fn secure_boot_off_warns_and_unknown_never_flags() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent: legacy boot or unsupported firmware cannot be
+        // told from off, so it stays unknown and is never flagged.
+        assert_eq!(hw.secure_boot, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Secure Boot: unknown"));
+        // Reported on: shown, never flagged.
+        hw.secure_boot = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Secure Boot: on as Windows reports it (startup software is checked against trusted signatures)"
+        }));
+        // Reported off: one warning, manual firmware steps only,
+        // recovery key named before any change, and editing the
+        // reporting value is never presented as a fix.
+        hw.secure_boot = Some(false);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert_eq!(problems[0].area, "Secure Boot");
+        assert!(problems[0].evidence.contains("UEFISecureBootEnabled is 0"));
+        assert!(problems[0].fix.contains("recovery key"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0].fix.contains("never changes firmware"));
+        assert!(problems[0].fix.contains("do not edit the registry value"));
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Secure Boot: off as Windows reports it (startup software is not checked against trusted signatures)"
+        }));
+        // The app never writes the Secure Boot value in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes.iter().any(|x| x.value == "UEFISecureBootEnabled"));
+            assert!(!writes.iter().any(|x| x.key.contains("SecureBoot")));
+        }
+    }
+
+    #[test]
+    fn uac_off_and_never_notify_warn_and_unknown_never_flags() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent: unknown, never flagged, default not claimed,
+        // even with a Never notify prompt value beside it.
+        assert_eq!(hw.uac_enabled, None);
+        hw.uac_never_notify = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "User Account Control: unknown"));
+        // On with a prompting behaviour: shown, never flagged.
+        hw.uac_enabled = Some(true);
+        hw.uac_never_notify = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "User Account Control: on (administrator approval mode is enabled, so apps must ask before administrator changes)"
+        }));
+        // On but Never notify: one warning, manual slider steps,
+        // intentional case named, no restart claimed.
+        hw.uac_never_notify = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert_eq!(problems[0].area, "User Account Control");
+        assert!(problems[0]
+            .evidence
+            .contains("ConsentPromptBehaviorAdmin is 0"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0].fix.contains("no restart is needed"));
+        assert!(problems[0].fix.contains("never changes security settings"));
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "User Account Control: on but set to Never notify (administrator elevation is approved without a prompt)"
+        }));
+        // Off entirely: one warning whichever prompt value sits
+        // beside it, restart named, policy path named.
+        hw.uac_enabled = Some(false);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert!(problems[0].evidence.contains("EnableLUA is 0"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0].fix.contains("restart Windows"));
+        assert!(problems[0].fix.contains("Admin Approval Mode"));
+        assert!(problems[0].fix.contains("never changes security settings"));
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "User Account Control: off (administrators run with full rights and apps are not asked before system changes; turning it back on needs a restart)"
+        }));
+        // The app never writes either UAC value in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes.iter().any(|x| x.value == "EnableLUA"));
+            assert!(!writes
+                .iter()
+                .any(|x| x.value == "ConsentPromptBehaviorAdmin"));
+            assert!(!writes.iter().any(|x| x.key.ends_with(r"Policies\System")));
+        }
+    }
+
+    #[test]
+    fn remote_desktop_allowed_warns_and_unknown_never_flags() {
+        assert_eq!(resolve_remote_desktop(Some(0), Some(1), true), Some(false));
+        assert_eq!(resolve_remote_desktop(Some(1), Some(0), true), Some(false));
+        assert_eq!(resolve_remote_desktop(Some(0), None, true), Some(true));
+        assert_eq!(resolve_remote_desktop(Some(0), Some(0), true), Some(true));
+        assert_eq!(resolve_remote_desktop(Some(0), None, false), None);
+        assert_eq!(resolve_remote_desktop(None, None, true), None);
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        assert_eq!(hw.remote_desktop_allowed, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Remote Desktop incoming: unknown"));
+        hw.remote_desktop_allowed = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Remote Desktop incoming: not allowed"));
+        hw.remote_desktop_allowed = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert_eq!(problems[0].area, "Remote Desktop");
+        assert!(problems[0].evidence.contains("fDenyTSConnections is 0"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0]
+            .fix
+            .contains("Settings > System > Remote Desktop"));
+        assert!(problems[0]
+            .fix
+            .contains("never changes Remote Desktop or security settings"));
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes.iter().any(|x| x.value == "fDenyTSConnections"));
+            assert!(!writes.iter().any(|x| x.key.contains("Terminal Server")));
+            assert!(!writes.iter().any(|x| x.key.contains("Terminal Services")));
+        }
+    }
+
+    #[test]
+    fn firewall_profile_off_warns_and_unknown_never_flags() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread: unknown, never flagged, default not claimed.
+        assert_eq!(hw.firewall_off_profiles, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Windows firewall: unknown"));
+        // Every profile read and on: shown, never flagged.
+        hw.firewall_off_profiles = Some(vec![]);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| { l == "Windows firewall: on for the domain, private and public profiles" }));
+        // Private and public explicitly off: one warning naming
+        // both profiles and their registry nodes, the managed
+        // cases first, manual Windows Security steps only.
+        hw.firewall_off_profiles = Some(vec!["private".into(), "public".into()]);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert_eq!(problems[0].area, "Windows firewall");
+        assert!(problems[0].finding.contains("private, public profiles"));
+        assert!(problems[0].evidence.contains("EnableFirewall is 0"));
+        assert!(problems[0].evidence.contains("StandardProfile"));
+        assert!(problems[0].evidence.contains("PublicProfile"));
+        assert!(problems[0].fix.contains("another firewall provider"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0]
+            .fix
+            .contains("Windows Security > Firewall & network protection"));
+        assert!(problems[0].fix.contains("allow that app"));
+        assert!(problems[0].fix.contains("never changes firewall"));
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Windows firewall: off for the private, public profiles (unsolicited network connections on that kind of network are not filtered by Windows)"
+        }));
+        // An unknown profile code stays named as unknown instead
+        // of being dropped or guessed at.
+        hw.firewall_off_profiles = Some(vec!["future".into()]);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].finding.contains("an unknown profile profile"));
+        // The app never writes a firewall value in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes.iter().any(|x| x.value == "EnableFirewall"));
+            assert!(!writes.iter().any(|x| x.key.contains("FirewallPolicy")));
+        }
+    }
+
+    #[test]
+    fn automatic_updates_disabled_warns_and_unknown_never_flags() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent: unknown, never flagged, enabled not claimed.
+        assert_eq!(hw.automatic_updates_disabled, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Automatic Windows updates: unknown (no explicit policy value read)"
+        }));
+        // Explicit enabled: shown with its limit, never flagged.
+        hw.automatic_updates_disabled = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| { l.starts_with("Automatic Windows updates: enabled by policy") }));
+        // Explicit disabled: one warning naming the value, the
+        // managed cases first, manual policy steps only.
+        hw.automatic_updates_disabled = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert_eq!(problems[0].area, "Windows updates");
+        assert!(problems[0].finding.contains("disabled by policy"));
+        assert!(problems[0].evidence.contains("NoAutoUpdate is 1"));
+        assert!(problems[0].evidence.contains("WindowsUpdate"));
+        assert!(problems[0].fix.contains("another servicing route"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0]
+            .fix
+            .contains("Configure Automatic Updates to Not Configured"));
+        assert!(problems[0].fix.contains("Settings > Windows Update"));
+        assert!(problems[0].fix.contains("never changes update"));
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| { l.starts_with("Automatic Windows updates: disabled by policy") }));
+        // The app never writes the update policy in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes.iter().any(|x| x.value == "NoAutoUpdate"));
+            assert!(!writes.iter().any(|x| x.key.contains("WindowsUpdate")));
+        }
+    }
+
+    #[test]
+    fn trim_off_warns_only_on_confirmed_ssd_and_unknown_never_flags() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            storage: StorageKind::Nvme,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Absent: unknown, never flagged, default not claimed.
+        assert_eq!(hw.delete_notify_policy_disabled, None);
+        assert_eq!(hw.ntfs_delete_notify_disabled, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "SSD TRIM (delete notifications): unknown (no explicit Windows setting read)"
+        }));
+        // Explicit on: shown with its limit, never flagged.
+        hw.ntfs_delete_notify_disabled = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "SSD TRIM (delete notifications): on in Windows (Windows sends them; whether the drive and controller pass them on is not proven by this)"
+        }));
+        // Explicit NTFS off on an NVMe SSD: one warning, manual
+        // fsutil steps, intentional-off ignore path named.
+        hw.ntfs_delete_notify_disabled = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].severity, Severity::Warn);
+        assert_eq!(problems[0].area, "Storage TRIM");
+        assert!(problems[0]
+            .evidence
+            .contains("NtfsDisableDeleteNotify is 1"));
+        assert!(problems[0].fix.contains("ignore this"));
+        assert!(problems[0]
+            .fix
+            .contains("fsutil behavior set DisableDeleteNotify 0"));
+        assert!(problems[0].fix.contains("never runs fsutil"));
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "SSD TRIM (delete notifications): off for NTFS in Windows (an SSD is not told which blocks deletes freed)"
+        }));
+        // Same value on a hard disk or unread drive kind is not
+        // called a problem: TRIM does not apply the same way.
+        hw.storage = StorageKind::Hdd;
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        hw.storage = StorageKind::Unknown;
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // Policy off on a SATA SSD warns too, naming the policy.
+        hw.storage = StorageKind::Sata;
+        hw.ntfs_delete_notify_disabled = None;
+        hw.delete_notify_policy_disabled = Some(true);
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0]
+            .evidence
+            .contains("DisableDeleteNotification is 1"));
+        assert!(problems[0].fix.contains("Not Configured"));
+        // The app never writes either value in either mode.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(!writes
+                .iter()
+                .any(|x| x.value == "DisableDeleteNotification"));
+            assert!(!writes.iter().any(|x| x.value == "NtfsDisableDeleteNotify"));
+        }
+    }
+
+    #[test]
+    fn energy_saver_now_is_shown_and_never_flagged() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread: unknown, never flagged.
+        assert_eq!(hw.energy_saver_on, None);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Battery/Energy Saver now: unknown"));
+        // Off and on are both shown plainly; on explains the
+        // dimmer screen instead of being called a problem,
+        // because saver on by hand or by level is a choice.
+        hw.energy_saver_on = Some(false);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Battery/Energy Saver now: off"));
+        hw.energy_saver_on = Some(true);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Battery/Energy Saver now: on (Windows is saving energy now: expect a dimmer screen and held-back background work until it turns off)"
+        }));
+        // A desktop with no battery says not applicable, even
+        // when the flag itself could not be read.
+        hw.chassis_kind = ChassisKind::Desktop;
+        hw.has_battery = false;
+        hw.energy_saver_on = None;
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Battery/Energy Saver now: not applicable (no battery)"));
+    }
+
+    #[test]
+    fn display_count_is_shown_and_never_flagged() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread and zero both read unknown: zero visible
+        // displays is not a real desktop, so it is never claimed.
+        assert_eq!(hw.display_count, None);
+        assert_eq!(display_count_label(None, true), "unknown");
+        assert_eq!(display_count_label(Some(0), true), "unknown");
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Displays in use: unknown"));
+        // One display is plain, with no battery clause.
+        hw.display_count = Some(1);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Displays in use: 1 visible display"));
+        // An extra display on a battery machine names the
+        // possible graphics cost as a can, not a does, because
+        // port wiring decides it; it is context, never a problem.
+        hw.display_count = Some(2);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Displays in use: 2 visible displays (an extra display can keep a graphics processor awake, depending on how its port is wired, so battery use can stay higher even for light work)"
+        }));
+        // Without a battery there is no battery clause.
+        hw.has_battery = false;
+        hw.chassis_kind = ChassisKind::Desktop;
+        assert_eq!(display_count_label(Some(3), false), "3 visible displays");
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Displays in use: 2 visible displays"));
+    }
+
+    #[test]
+    fn memory_commit_is_shown_and_never_flagged() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Example Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Unread, half-read and a zero limit all read unknown:
+        // a commit figure is never invented from RAM alone.
+        assert_eq!(memory_commit_label(None, None, None), "unknown");
+        assert_eq!(memory_commit_label(Some(1), None, None), "unknown");
+        assert_eq!(memory_commit_label(None, Some(2), None), "unknown");
+        assert_eq!(memory_commit_label(Some(1), Some(0), None), "unknown");
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l == "Memory commit: unknown"));
+        // Measured values name the share and the peak since
+        // Windows started, with the soft-limit caveat; even a
+        // peak above today's limit is context, never a problem
+        // on one snapshot, because the limit can grow.
+        let gib = 1_073_741_824u64;
+        hw.commit_used_bytes = Some(24 * gib);
+        hw.commit_limit_bytes = Some(48 * gib);
+        hw.commit_peak_bytes = Some(52 * gib);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        assert!(hw.summary_lines().iter().any(|l| {
+            l == "Memory commit: 24.0 GB of 48.0 GB limit now (50%), peak 52.0 GB since Windows started, backed by RAM plus paging files; the limit can grow when Windows manages the paging file, and programs can fail to get memory as commit nears it even while RAM looks free"
+        }));
+        // No peak read, no peak clause.
+        hw.commit_peak_bytes = None;
+        assert!(
+            memory_commit_label(hw.commit_used_bytes, hw.commit_limit_bytes, None)
+                .starts_with("24.0 GB of 48.0 GB limit now (50%), backed by")
+        );
+        // Neither mode writes paging-file settings.
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let writes = registry_plan(mode, &cfg, Some(120), BrowserPresence::default());
+            assert!(writes.iter().all(|w| {
+                !w.key.to_ascii_lowercase().contains("paging")
+                    && !w.value.to_ascii_lowercase().contains("paging")
+            }));
+        }
     }
 
     #[test]

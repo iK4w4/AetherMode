@@ -93,17 +93,96 @@ pub fn config_path() -> PathBuf {
     home_dir().join(config_file_name())
 }
 
-/// Write via temp file + fsync + rename, so a crash or power cut mid-write
-/// can never leave a half-written config, state or backup behind.
+/// Write via a unique temp file + flush + write-through rename, so a
+/// crash or power cut can never leave a half-written config, state or
+/// backup behind, and a save that reported success is not quietly
+/// undone by the rename still sitting in cache. The temp name carries
+/// the process id and a counter: one shared name meant two overlapping
+/// copies (or threads) writing the same file truncated each other's
+/// temp and could publish a mix. The temp handle is closed before the
+/// rename, a failed write or rename removes its temp, and the original
+/// file stays untouched until the rename lands.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(format!(".tmp-{}-{n}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| -> Result<(), String> {
+        {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        publish_file(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    result
+}
+
+/// Transient Windows publish failures worth a short bounded retry: an
+/// antivirus or indexer briefly holding the file open reports sharing
+/// violation (32) or access denied (5), and one instant failure used
+/// to abort a config save or the whole apply's backup.
+#[cfg(any(windows, test))]
+fn publish_retryable(code: i32) -> bool {
+    code == 5 || code == 32
+}
+
+/// Rename the flushed temp over the destination. On Windows this is
+/// MoveFileExW with REPLACE_EXISTING | WRITE_THROUGH, which does not
+/// return until the move is performed on disk; a plain rename can
+/// return while the new name is still only in cache, so a power cut
+/// right after a reported save could bring the old file back (or lose
+/// a fresh backup's pointer). Elsewhere rename plus a parent-folder
+/// flush gives the same ordering.
+#[cfg(windows)]
+fn publish_file(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide =
+        |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(tmp), wide(path));
+    // Bounded: at most ~200 ms, and only while Windows reports a
+    // transient lock; every other error fails at once, original kept.
+    for attempt in 0..10 {
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let retryable = err.raw_os_error().is_some_and(publish_retryable);
+        if !retryable || attempt == 9 {
+            return Err(err.to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    unreachable!("the retry loop always returns")
+}
+
+#[cfg(not(windows))]
+fn publish_file(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    std::fs::rename(tmp, path).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+        dir.sync_all().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Load config with self-healing. A missing file gets defaults written.
@@ -111,6 +190,15 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
 /// original is left untouched. Other read errors never overwrite the file.
 pub fn load_config() -> (Config, Vec<String>) {
     let path = config_path();
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        return (
+            Config::default(),
+            vec![
+                "Config file is implausibly large and was not read; defaults are in use for this session and the file was left untouched."
+                    .into(),
+            ],
+        );
+    }
     match std::fs::read_to_string(&path) {
         Ok(text) => match Config::from_toml(&text) {
             Ok((cfg, notes)) => (cfg, notes),
@@ -204,6 +292,17 @@ pub struct AppState {
     /// True once the first-launch scan has been shown and dismissed.
     /// Existing installs without the field see the scan once.
     pub scan_seen: bool,
+    /// True once the three-step first-apply guide has done its job:
+    /// a mode was applied and verified, or the user hid the guide.
+    /// Until then it stays on Scan and Dashboard, so quitting before
+    /// the first apply resumes the guide next launch instead of
+    /// losing it. Existing installs with a mode already applied
+    /// never see it; the field only records the hide.
+    pub guide_done: bool,
+    /// Live dashboard update speed label ("normal" / "low" / "paused").
+    /// A display preference like the theme, not a mode setting: it
+    /// applies at once and never waits for Save or Apply.
+    pub live_update_speed: String,
 }
 
 impl Default for AppState {
@@ -215,6 +314,8 @@ impl Default for AppState {
             theme: "dark".into(),
             tab: "dashboard".into(),
             scan_seen: false,
+            guide_done: false,
+            live_update_speed: "normal".into(),
         }
     }
 }
@@ -223,16 +324,161 @@ fn state_path() -> PathBuf {
     backup_dir().join("state.json")
 }
 
-pub fn load_state() -> AppState {
-    // Stable location first, legacy beside-the-exe state as migration.
-    for dir in backup_dirs() {
-        if let Ok(text) = std::fs::read_to_string(dir.join("state.json")) {
-            if let Ok(state) = serde_json::from_str(&text) {
-                return state;
+/// Parse saved state, salvaging field by field. One field with the
+/// wrong type (a hand edit, an older or newer copy writing a shape
+/// this build does not know) used to fail the whole parse, so the
+/// last applied mode, theme and guide progress all reset silently
+/// and the next save overwrote the file, destroying the evidence.
+/// Now every readable field survives, each unreadable one falls back
+/// to its default and is named, and only text that is not a JSON
+/// object at all is unsalvageable.
+fn parse_state(text: &str) -> Option<(AppState, Vec<&'static str>)> {
+    if let Ok(state) = serde_json::from_str::<AppState>(text) {
+        // Well-typed is not enough: an unknown mode name still goes
+        // through salvage below so it is named and dropped alone.
+        let mode_known = state
+            .last_mode
+            .as_deref()
+            .is_none_or(|mode| mode == "Maximum" || mode == "Efficient");
+        if mode_known {
+            return Some((state, Vec::new()));
+        }
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    let mut state = AppState::default();
+    let mut bad = Vec::new();
+    macro_rules! salvage {
+        ($field:ident) => {
+            if let Some(raw) = object.get(stringify!($field)) {
+                match serde_json::from_value(raw.clone()) {
+                    Ok(parsed) => state.$field = parsed,
+                    Err(_) => bad.push(stringify!($field)),
+                }
+            }
+        };
+    }
+    salvage!(last_mode);
+    salvage!(last_apply_time);
+    salvage!(verify_ok);
+    salvage!(theme);
+    salvage!(tab);
+    salvage!(scan_seen);
+    salvage!(guide_done);
+    salvage!(live_update_speed);
+    // A mode name this build does not know must not be shown as the
+    // last applied mode; it is one bad field, not a lost state.
+    if let Some(mode) = &state.last_mode {
+        if mode != "Maximum" && mode != "Efficient" {
+            state.last_mode = None;
+            bad.push("last_mode");
+        }
+    }
+    Some((state, bad))
+}
+
+/// First free `.bad` name beside a file, full name kept
+/// (`state.json.bad`, then `state.json.bad2`): an earlier broken
+/// copy is never overwritten by a later one.
+fn unique_sibling_bad(path: &std::path::Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let first = path.with_file_name(format!("{name}.bad"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let candidate = path.with_file_name(format!("{name}.bad{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Load state with self-healing, mirroring the config: a broken file
+/// is copied aside first (renaming aside is reversible, deleting is
+/// not), readable fields are salvaged, the healed state is written
+/// back only when that copy succeeded, and every step is named in
+/// the returned notes for the log. An unsalvageable file in the
+/// stable folder still falls through to a readable legacy copy.
+fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
+    let mut notes = Vec::new();
+    for dir in dirs {
+        let path = dir.join("state.json");
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+            notes.push(format!(
+                "Saved state at {} is implausibly large and was not read; file left untouched.",
+                path.display()
+            ));
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                notes.push(format!(
+                    "Saved state at {} could not be read ({e}); file left untouched.",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        match parse_state(&text) {
+            Some((state, bad)) if bad.is_empty() => return (state, notes),
+            Some((state, bad)) => {
+                let bad_path = unique_sibling_bad(&path);
+                match std::fs::copy(&path, &bad_path) {
+                    Ok(_) => {
+                        let healed = serde_json::to_string_pretty(&state)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| write_atomic(&path, &text));
+                        notes.push(match healed {
+                            Ok(()) => format!(
+                                "Saved state had unreadable field(s) ({}); the rest was kept, the original was backed up to {} and the file was repaired.",
+                                bad.join(", "),
+                                bad_path.display()
+                            ),
+                            Err(w) => format!(
+                                "Saved state had unreadable field(s) ({}); the rest was kept for this session and the original was backed up to {}, but repairing the file failed: {w}",
+                                bad.join(", "),
+                                bad_path.display()
+                            ),
+                        });
+                    }
+                    Err(copy_err) => notes.push(format!(
+                        "Saved state had unreadable field(s) ({}); the rest was kept for this session, but backing the original up to {} failed ({copy_err}).",
+                        bad.join(", "),
+                        bad_path.display()
+                    )),
+                }
+                return (state, notes);
+            }
+            None => {
+                let bad_path = unique_sibling_bad(&path);
+                match std::fs::copy(&path, &bad_path) {
+                    Ok(_) => notes.push(format!(
+                        "Saved state at {} was unreadable; backed up to {} and left in place while any older copy is tried.",
+                        path.display(),
+                        bad_path.display()
+                    )),
+                    Err(copy_err) => notes.push(format!(
+                        "Saved state at {} was unreadable and backing it up to {} failed ({copy_err}); original left untouched.",
+                        path.display(),
+                        bad_path.display()
+                    )),
+                }
             }
         }
     }
-    AppState::default()
+    (AppState::default(), notes)
+}
+
+pub fn load_state() -> (AppState, Vec<String>) {
+    // Stable location first, legacy beside-the-exe state as migration.
+    load_state_from(&backup_dirs())
 }
 
 pub fn save_state(state: &AppState) {
@@ -467,6 +713,23 @@ pub fn init_window(_hwnd: isize) -> isize {
 #[cfg(not(windows))]
 pub fn set_titlebar_theme(_hwnd: isize, _dark: bool) {}
 
+/// The Windows app mode for this user: Some(true) when apps use the
+/// light theme, Some(false) for dark, None when it cannot be read.
+/// Read-only: this app never writes the Windows theme values.
+#[cfg(not(windows))]
+pub fn system_apps_use_light_theme() -> Option<bool> {
+    None
+}
+
+/// The Windows Animation effects switch for this user: Some(true)
+/// when client-area animations are enabled, Some(false) when the
+/// user turned them off, None when it cannot be read. Read-only:
+/// this app never writes the Windows accessibility values.
+#[cfg(not(windows))]
+pub fn system_animations_enabled() -> Option<bool> {
+    None
+}
+
 // ============================ Windows ============================
 #[cfg(windows)]
 mod win {
@@ -479,6 +742,7 @@ mod win {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::LibraryLoader::*;
     use windows_sys::Win32::System::Power::*;
+    use windows_sys::Win32::System::ProcessStatus::*;
     use windows_sys::Win32::System::Registry::*;
     use windows_sys::Win32::System::SystemInformation::*;
     use windows_sys::Win32::System::Threading::*;
@@ -647,6 +911,10 @@ mod win {
                 RegCloseKey(h);
                 return Err(rc);
             }
+            if len > 1_048_576 {
+                RegCloseKey(h);
+                return Err(ERROR_MORE_DATA);
+            }
             // Grow-retry once: the value may have grown between calls.
             let mut buf = vec![0u8; len as usize];
             let mut rc = RegQueryValueExW(
@@ -658,6 +926,10 @@ mod win {
                 &mut len,
             );
             if rc == ERROR_MORE_DATA {
+                if len > 1_048_576 {
+                    RegCloseKey(h);
+                    return Err(ERROR_MORE_DATA);
+                }
                 buf = vec![0u8; len as usize];
                 rc = RegQueryValueExW(
                     h,
@@ -728,6 +1000,77 @@ mod win {
             Some(RegVal::Dword(d)) => Some(d.to_string()),
             Some(RegVal::Qword(q)) => Some(q.to_string()),
             _ => None,
+        }
+    }
+
+    /// Whether a registry key exists: Some(true) present,
+    /// Some(false) absent, None unreadable. Some Windows states
+    /// are signalled by a key existing, with no value to read.
+    pub fn reg_key_state(hive_name: &str, key: &str) -> Option<bool> {
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            let rc = RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h);
+            match rc {
+                0 => {
+                    RegCloseKey(h);
+                    Some(true)
+                }
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Some(false),
+                _ => None,
+            }
+        }
+    }
+
+    /// Pending-restart markers, read-only. Windows Update and
+    /// component servicing signal with a key that exists; pending
+    /// file renames are a multi-string value under Session
+    /// Manager (the second value counts too). A found marker is
+    /// reported even if another marker is unreadable; no marker
+    /// found plus an unreadable one stays unknown (None), never
+    /// a guessed "no restart pending".
+    pub fn restart_pending_reasons() -> Option<Vec<String>> {
+        let mut reasons = Vec::new();
+        let mut unknown = false;
+        for (key, code) in [
+            (
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+                "windows-update",
+            ),
+            (
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+                "component-servicing",
+            ),
+        ] {
+            match reg_key_state("HKLM", key) {
+                Some(true) => reasons.push(code.to_string()),
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        let mut rename_queued = false;
+        for value in [
+            "PendingFileRenameOperations",
+            "PendingFileRenameOperations2",
+        ] {
+            match reg_read_ex(
+                "HKLM",
+                r"SYSTEM\CurrentControlSet\Control\Session Manager",
+                value,
+            ) {
+                Ok(Some(RegVal::MultiStr(parts))) if !parts.is_empty() => {
+                    rename_queued = true;
+                }
+                Ok(Some(RegVal::MultiStr(_))) | Ok(None) => {}
+                Ok(Some(_)) | Err(_) => unknown = true,
+            }
+        }
+        if rename_queued {
+            reasons.push("pending-file-rename".to_string());
+        }
+        if reasons.is_empty() && unknown {
+            None
+        } else {
+            Some(reasons)
         }
     }
 
@@ -1448,7 +1791,7 @@ mod win {
         };
         let (hz, rates, display_width, display_height, display_mode_count) = display_info();
         let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-        let (battery, ac) = unsafe {
+        let (battery, ac, energy_saver_on) = unsafe {
             if GetSystemPowerStatus(&mut sps) != 0 {
                 let b = if sps.BatteryLifePercent == 255 {
                     None
@@ -1460,9 +1803,16 @@ mod win {
                     0 => Some(false),
                     _ => None,
                 };
-                (b, a)
+                // SystemStatusFlag: 1 = battery saver on, 0 = off.
+                // Any other value stays unknown, never guessed.
+                let saver = match sps.SystemStatusFlag {
+                    1 => Some(true),
+                    0 => Some(false),
+                    _ => None,
+                };
+                (b, a, saver)
             } else {
-                (None, None)
+                (None, None, None)
             }
         };
         let nt = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -1488,6 +1838,283 @@ mod win {
             .or_else(|| reg_read_string("HKLM", bios, "SystemBiosVersion"))
             .unwrap_or_default();
         let bios_date = reg_read_string("HKLM", bios, "BIOSReleaseDate").unwrap_or_default();
+        // Explicit HibernateEnabled only: 0 disables hibernate outright
+        // (hybrid sleep, hibernate timer and critical-battery hibernate
+        // then cannot work); absent or unreadable stays unknown.
+        let hibernate_enabled = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\Power",
+            "HibernateEnabled",
+        ) {
+            Some(RegVal::Dword(d)) => Some(d != 0),
+            Some(RegVal::Qword(q)) => Some(q != 0),
+            _ => None,
+        };
+        // Explicit HiberFileType only: 1 is the reduced file, which
+        // supports Fast Startup only, never hibernate or hybrid sleep;
+        // 2 is the full file. A custom HiberFileSizePercent of 40 or
+        // more counts as a full file even when the type says reduced.
+        // Anything else stays unknown.
+        let hiberfile_reduced = {
+            let size_percent = match reg_read(
+                "HKLM",
+                r"SYSTEM\CurrentControlSet\Control\Power",
+                "HiberFileSizePercent",
+            ) {
+                Some(RegVal::Dword(d)) => Some(u64::from(d)),
+                Some(RegVal::Qword(q)) => Some(q),
+                _ => None,
+            };
+            if size_percent.is_some_and(|p| p >= 40) {
+                Some(false)
+            } else {
+                match reg_read(
+                    "HKLM",
+                    r"SYSTEM\CurrentControlSet\Control\Power",
+                    "HiberFileType",
+                ) {
+                    Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+                    Some(RegVal::Dword(2)) | Some(RegVal::Qword(2)) => Some(false),
+                    _ => None,
+                }
+            }
+        };
+        // Explicit HiberbootEnabled only: 1 means Shut Down hibernates
+        // the kernel session (Fast Startup), 0 a full power-off;
+        // absent or unreadable stays unknown. Read-only: neither
+        // state is a problem and the app never changes it.
+        let fast_startup_enabled = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+            "HiberbootEnabled",
+        ) {
+            Some(RegVal::Dword(d)) => Some(d != 0),
+            Some(RegVal::Qword(q)) => Some(q != 0),
+            _ => None,
+        };
+        // Sleep model from GetPwrCapabilities: AoAc means the S0 low
+        // power idle model (Modern Standby), SystemS3 means the OS
+        // supports traditional S3 sleep. A failed query stays unknown.
+        // Read-only: neither model is a problem and the app never
+        // changes it or suggests a registry override.
+        let (modern_standby, s3_sleep) = {
+            let mut caps: SYSTEM_POWER_CAPABILITIES = unsafe { std::mem::zeroed() };
+            if unsafe { GetPwrCapabilities(&mut caps) } {
+                (Some(caps.AoAc), Some(caps.SystemS3))
+            } else {
+                (None, None)
+            }
+        };
+        // Explicit PowerThrottlingOff only: 1 turns Windows Power
+        // Throttling off system-wide (background work no longer held
+        // to the most energy-efficient modes), 0 is an explicit not
+        // forced off; absent, unreadable or another value stays
+        // unknown. Read-only: the app never writes this value.
+        let power_throttling_off = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+            "PowerThrottlingOff",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        // Explicit HwSchMode only: 2 turns hardware-accelerated GPU
+        // scheduling on (supported GPU schedules its own work), 1
+        // turns it off; absent, unreadable or another value stays
+        // unknown, where Windows and the driver use their default.
+        // Read-only: results vary by GPU and driver and a change
+        // needs a restart, so the app never writes this value.
+        let gpu_scheduling = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "HwSchMode",
+        ) {
+            Some(RegVal::Dword(2)) | Some(RegVal::Qword(2)) => Some(true),
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(false),
+            _ => None,
+        };
+        // Explicit memory integrity Enabled only: 1 configures
+        // kernel mode code integrity in the hypervisor-protected
+        // environment, 0 configures it off; absent, unreadable or
+        // another value stays unknown, where Windows may still
+        // enable it by default on eligible machines. Read-only:
+        // neither state is a problem, turning it off is never
+        // suggested, and the app never writes this value.
+        let memory_integrity = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+            "Enabled",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        // Explicit UEFISecureBootEnabled only: 1 means Windows
+        // reports Secure Boot enabled, 0 means it reports it off;
+        // absent, unreadable or another value stays unknown
+        // (legacy boot or unsupported firmware is not proof of
+        // off). Read-only: the value reports firmware state and
+        // editing it enables nothing, so the app never writes it.
+        let secure_boot = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+            "UEFISecureBootEnabled",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        // Explicit User Account Control values only, from the
+        // Policies\System key: EnableLUA 1 is Admin Approval
+        // Mode on (the default), 0 is UAC off entirely;
+        // ConsentPromptBehaviorAdmin 0 is "elevate without
+        // prompting" (Never notify), 1-5 are the prompting
+        // behaviours. Absent, unreadable or another value stays
+        // unknown. Read-only: UAC is a security choice and
+        // changing EnableLUA needs a restart, so neither value
+        // is ever written.
+        let uac_enabled = match reg_read(
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            "EnableLUA",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        let uac_never_notify = match reg_read(
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            "ConsentPromptBehaviorAdmin",
+        ) {
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(true),
+            Some(RegVal::Dword(1..=5)) | Some(RegVal::Qword(1..=5)) => Some(false),
+            _ => None,
+        };
+        // Explicit delete-notification switches only: the
+        // all-volumes policy value (1 disables for all volumes,
+        // 0 is the documented enabling default) and the NTFS
+        // value behind fsutil behavior DisableDeleteNotify
+        // (1 off, 0 on). Absent, unreadable or another value
+        // stays unknown. Read-only: neither value is ever
+        // written and fsutil is never run.
+        let delete_notify_policy_disabled = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Policies",
+            "DisableDeleteNotification",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        let ntfs_delete_notify_disabled = match reg_read(
+            "HKLM",
+            r"SYSTEM\CurrentControlSet\Control\FileSystem",
+            "NtfsDisableDeleteNotify",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        // Explicit Windows firewall profile states only:
+        // EnableFirewall 0 is off and 1 is on under each profile
+        // node of SharedAccess FirewallPolicy (StandardProfile is
+        // the private profile). A profile found off is named even
+        // if another could not be read; no off profile plus an
+        // unread one stays unknown instead of claiming all on.
+        // Read-only: no firewall value is ever written.
+        let firewall_off_profiles = {
+            let mut off: Vec<String> = Vec::new();
+            let mut all_read = true;
+            for (code, node) in [
+                ("domain", "DomainProfile"),
+                ("private", "StandardProfile"),
+                ("public", "PublicProfile"),
+            ] {
+                match reg_read(
+                    "HKLM",
+                    &format!(
+                        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\{node}"
+                    ),
+                    "EnableFirewall",
+                ) {
+                    Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => off.push(code.to_string()),
+                    Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => {}
+                    _ => all_read = false,
+                }
+            }
+            if off.is_empty() && !all_read {
+                None
+            } else {
+                Some(off)
+            }
+        };
+        // Explicit automatic-update policy only: NoAutoUpdate 1
+        // disables Automatic Updates so available updates must
+        // be downloaded and installed manually, 0 enables them.
+        // Absent, unreadable or another value stays unknown,
+        // because no policy value does not prove the Settings
+        // pause state or another servicing route. Read-only:
+        // the value is never written.
+        let automatic_updates_disabled = match reg_read(
+            "HKLM",
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+            "NoAutoUpdate",
+        ) {
+            Some(RegVal::Dword(1)) | Some(RegVal::Qword(1)) => Some(true),
+            Some(RegVal::Dword(0)) | Some(RegVal::Qword(0)) => Some(false),
+            _ => None,
+        };
+        // Incoming Remote Desktop, resolved from the explicit
+        // fDenyTSConnections values: local switch 0 allows and
+        // 1 denies, a policy 1 blocks whatever the local switch
+        // says. reg_read_ex tells an absent policy (readable,
+        // not blocking) from an unreadable one (unknown beside
+        // a local allow). Read-only: neither value is written.
+        let remote_desktop_allowed = {
+            let read_deny = |key: &str| match reg_read_ex("HKLM", key, "fDenyTSConnections") {
+                Ok(Some(RegVal::Dword(v @ 0..=1))) => (Some(v), true),
+                Ok(Some(RegVal::Qword(v @ 0..=1))) => (Some(v as u32), true),
+                Ok(None) => (None, true),
+                _ => (None, false),
+            };
+            let (local, _) = read_deny(r"SYSTEM\CurrentControlSet\Control\Terminal Server");
+            let (policy, policy_readable) =
+                read_deny(r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services");
+            resolve_remote_desktop(local, policy, policy_readable)
+        };
+        // Pending-restart markers only: read, never cleared, and
+        // Windows is never restarted by this app.
+        let restart_pending_reasons = restart_pending_reasons();
+        // Milliseconds since Windows started. Includes sleep and
+        // hibernation; labelled as such wherever it is shown.
+        let uptime_seconds = Some(unsafe { GetTickCount64() } / 1000);
+        // Visible display monitors only (SM_CMONITORS); zero or
+        // less is not a real desktop, so it stays unknown.
+        let display_count = match unsafe { GetSystemMetrics(SM_CMONITORS) } {
+            n if n > 0 => Some(n as u32),
+            _ => None,
+        };
+        // Memory commit from GetPerformanceInfo: CommitTotal,
+        // CommitLimit and CommitPeak are page counts, so each
+        // is scaled by PageSize with checked arithmetic; any
+        // failure leaves that value unknown. Read-only: the
+        // paging file itself is never touched.
+        let (commit_used_bytes, commit_limit_bytes, commit_peak_bytes) = {
+            let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+            info.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+            if unsafe { GetPerformanceInfo(&mut info, info.cb) } != 0 && info.PageSize > 0 {
+                let bytes = |pages: usize| (pages as u64).checked_mul(info.PageSize as u64);
+                (
+                    bytes(info.CommitTotal),
+                    bytes(info.CommitLimit),
+                    bytes(info.CommitPeak),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
         let _ = cfg;
         let mut notes = Vec::new();
         // Battery presence: a reported percentage or a battery device both
@@ -1500,7 +2127,8 @@ mod win {
             BatteryDetail::default()
         };
         let battery_health = battery_detail.health_percent;
-        let (storage, storage_model, storage_capacity_gb, storage_bus) = system_drive_storage();
+        let (storage, storage_model, storage_capacity_gb, storage_bus, storage_free_bytes) =
+            system_drive_storage();
         let schemes = list_schemes();
         let power_plans: Vec<String> = schemes.iter().map(|(_, n)| n.clone()).collect();
         let active_plan = active_scheme()
@@ -1512,12 +2140,13 @@ mod win {
             })
             .unwrap_or_default();
         let discovered_apps = discover_all_apps();
-        // Discharge watts only while on battery: read from the battery driver
-        // (IOCTL_BATTERY), which never touches the discrete GPU.
-        let discharge_watts = if ac == Some(false) {
-            battery_discharge_watts()
-        } else {
-            None
+        // Battery rate from the battery driver (IOCTL_BATTERY), which
+        // never touches the discrete GPU: discharge watts on battery,
+        // charge watts plugged in, never both.
+        let (discharge_watts, charge_watts) = match ac {
+            Some(false) => (battery_rate_watts().0, None),
+            Some(true) => (None, battery_rate_watts().1),
+            None => (None, None),
         };
         match kind {
             ChassisKind::Desktop => notes.push(
@@ -1558,13 +2187,38 @@ mod win {
             storage_model,
             storage_capacity_gb,
             storage_bus,
+            storage_free_bytes,
             battery_design_mwh: battery_detail.design_mwh,
             battery_full_mwh: battery_detail.full_mwh,
             battery_cycles: battery_detail.cycles,
+            battery_temperature_tenths_c: battery_detail.temperature_tenths_c,
             os_edition,
             bios_version,
             bios_date,
             active_plan,
+            hibernate_enabled,
+            hiberfile_reduced,
+            fast_startup_enabled,
+            modern_standby,
+            s3_sleep,
+            power_throttling_off,
+            gpu_scheduling,
+            memory_integrity,
+            secure_boot,
+            uac_enabled,
+            uac_never_notify,
+            delete_notify_policy_disabled,
+            ntfs_delete_notify_disabled,
+            firewall_off_profiles,
+            automatic_updates_disabled,
+            restart_pending_reasons,
+            uptime_seconds,
+            energy_saver_on,
+            display_count,
+            remote_desktop_allowed,
+            commit_used_bytes,
+            commit_limit_bytes,
+            commit_peak_bytes,
             battery_percent: battery,
             on_ac: ac,
             os_build,
@@ -1579,6 +2233,7 @@ mod win {
             power_plans,
             discovered_apps,
             discharge_watts,
+            charge_watts,
             notes,
         }
     }
@@ -1618,9 +2273,11 @@ mod win {
         design_mwh: Option<u32>,
         full_mwh: Option<u32>,
         cycles: Option<u32>,
+        temperature_tenths_c: Option<i32>,
     }
 
-    /// Battery health, design/full capacity and cycle count from the battery
+    /// Battery health, design/full capacity, cycle count and pack
+    /// temperature from the battery
     /// driver. Relative-capacity batteries report none of these honestly.
     fn battery_detail() -> BatteryDetail {
         use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
@@ -1662,7 +2319,7 @@ mod win {
                 if needed == 0 || needed > 4096 {
                     continue;
                 }
-                let mut raw = vec![0u8; needed as usize];
+                let mut raw = vec![0u32; (needed as usize).div_ceil(4)];
                 let detail = raw.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
                 (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
                 if SetupDiGetDeviceInterfaceDetailW(
@@ -1720,7 +2377,34 @@ mod win {
                     &mut got,
                     std::ptr::null_mut(),
                 );
+                // Pack temperature is optional in the battery API:
+                // many drivers answer ERROR_INVALID_FUNCTION, then it
+                // stays unknown instead of borrowing another sensor.
+                let mut temperature: u32 = 0;
+                let mut tq = BATTERY_QUERY_INFORMATION {
+                    BatteryTag: tag,
+                    InformationLevel: BatteryTemperature,
+                    AtRate: 0,
+                };
+                let tok = DeviceIoControl(
+                    h,
+                    IOCTL_BATTERY_QUERY_INFORMATION,
+                    &mut tq as *mut _ as *const _,
+                    std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                    &mut temperature as *mut u32 as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                );
+                let temperature_tenths_c = if tok != 0 && got >= std::mem::size_of::<u32>() as u32 {
+                    battery_temperature_tenths_c(temperature)
+                } else {
+                    None
+                };
                 CloseHandle(h);
+                if result.temperature_tenths_c.is_none() {
+                    result.temperature_tenths_c = temperature_tenths_c;
+                }
                 if ok == 0 || (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
                     continue;
                 }
@@ -1736,6 +2420,7 @@ mod win {
                         } else {
                             None
                         },
+                        temperature_tenths_c: temperature_tenths_c.or(result.temperature_tenths_c),
                     };
                     break;
                 }
@@ -1749,7 +2434,7 @@ mod win {
     /// volume only: model, bus and capacity. The registry driver-service
     /// check is only a fallback for the bus class. Unknown stays unknown;
     /// a model name is never used to guess a bus.
-    fn system_drive_storage() -> (StorageKind, String, Option<u64>, String) {
+    fn system_drive_storage() -> (StorageKind, String, Option<u64>, String, Option<u64>) {
         use windows_sys::Win32::Storage::FileSystem::*;
         use windows_sys::Win32::System::IO::DeviceIoControl;
         const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
@@ -1760,6 +2445,29 @@ mod win {
         let mut bus = String::new();
         let mut kind = StorageKind::Unknown;
         let mut capacity_gb: Option<u64> = None;
+        // Free space available to the caller on the system volume
+        // (quota-aware), read-only. Implausible answers (no total, or
+        // more free than total) stay unknown instead of diagnosed.
+        let root = if system_drive.ends_with('\\') {
+            system_drive.clone()
+        } else {
+            format!(r"{system_drive}\")
+        };
+        let mut free_bytes: Option<u64> = None;
+        unsafe {
+            let mut free_caller: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut total_free: u64 = 0;
+            let ok = GetDiskFreeSpaceExW(
+                wide(&root).as_ptr(),
+                &mut free_caller,
+                &mut total_bytes,
+                &mut total_free,
+            );
+            if ok != 0 && total_bytes > 0 && free_caller <= total_bytes {
+                free_bytes = Some(free_caller);
+            }
+        }
         unsafe {
             let h = CreateFileW(
                 wide(&volume).as_ptr(),
@@ -1891,7 +2599,7 @@ mod win {
             // With several disks, another drive's service must never
             // label the system drive. One entry only, or unknown.
             if entries.len() != 1 {
-                return (kind, model, capacity_gb, bus);
+                return (kind, model, capacity_gb, bus, free_bytes);
             }
             let mut saw_sata = false;
             let mut saw_hdd = false;
@@ -1924,14 +2632,18 @@ mod win {
                 }
             }
         }
-        (kind, model, capacity_gb, bus)
+        (kind, model, capacity_gb, bus, free_bytes)
     }
 
-    /// Battery discharge power in watts, from IOCTL_BATTERY_QUERY_STATUS.
+    /// Battery rate in watts as (discharge, charge), from
+    /// IOCTL_BATTERY_QUERY_STATUS: Rate is mW, negative while
+    /// discharging, positive while charging, with the matching
+    /// BATTERY_DISCHARGING / BATTERY_CHARGING power-state flag.
     /// Talks to the battery driver only: no GPU contact, no NVML, no
-    /// nvidia-smi. Returns None when the battery does not report a rate or
-    /// uses relative-capacity units (where the rate is not mW).
-    fn battery_discharge_watts() -> Option<f32> {
+    /// nvidia-smi. Each side stays None when the battery does not
+    /// report that rate (some report only discharging rates) or uses
+    /// relative-capacity units (where the rate is not mW).
+    fn battery_rate_watts() -> (Option<f32>, Option<f32>) {
         use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
         use windows_sys::Win32::Storage::FileSystem::*;
         use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -1943,9 +2655,9 @@ mod win {
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
             );
             if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
-                return None;
+                return (None, None);
             }
-            let mut result = None;
+            let mut result = (None, None);
             for index in 0..16u32 {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -1972,7 +2684,7 @@ mod win {
                 if needed == 0 || needed > 4096 {
                     continue;
                 }
-                let mut raw = vec![0u8; needed as usize];
+                let mut raw = vec![0u32; (needed as usize).div_ceil(4)];
                 let detail = raw.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
                 // cbSize is the fixed header size, not the whole buffer.
                 (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
@@ -2062,9 +2774,15 @@ mod win {
                 if rate == BATTERY_UNKNOWN_RATE {
                     continue;
                 }
-                // Rate is mW: negative while discharging.
+                // Rate is mW: negative while discharging, positive
+                // while charging. The flag must agree with the sign,
+                // so a stray rate never reads as the wrong direction.
                 if status.PowerState & BATTERY_DISCHARGING != 0 && status.Rate < 0 {
-                    result = Some((-status.Rate as f32) / 1000.0);
+                    result = (Some((-status.Rate as f32) / 1000.0), None);
+                    break;
+                }
+                if status.PowerState & BATTERY_CHARGING != 0 && status.Rate > 0 {
+                    result = (None, Some(status.Rate as f32 / 1000.0));
                     break;
                 }
             }
@@ -2098,7 +2816,7 @@ mod win {
                 buf.as_mut_ptr(),
                 &mut len,
             );
-            if rc == ERROR_MORE_DATA && len as usize > buf.len() {
+            if rc == ERROR_MORE_DATA && len as usize > buf.len() && len <= 8192 {
                 buf = vec![0u8; len as usize];
                 rc = PowerReadFriendlyName(
                     std::ptr::null_mut(),
@@ -2184,7 +2902,14 @@ mod win {
     fn set_power_mode_vote(mode: Mode) -> Result<(), String> {
         // Windows 11 Power Mode API, resolved dynamically: absent on Win10.
         unsafe {
-            let dll = LoadLibraryW(wide("powrprof.dll").as_ptr());
+            // System32 only: a portable exe must never load a planted
+            // powrprof.dll from its own folder, elevated or not.
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+            let dll = LoadLibraryExW(
+                wide("powrprof.dll").as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if dll.is_null() {
                 return Err("powrprof.dll load failed".into());
             }
@@ -2230,7 +2955,7 @@ mod win {
             .iter()
             .all(|s| match read_power(scheme, s) {
                 Some((ac, dc)) => ac == s.ac && dc == s.dc,
-                None => s.class1, // absent P-core copies do not count as drift
+                None => optional_absent(s), // absent optional rows do not count as drift
             })
     }
 
@@ -2301,11 +3026,12 @@ mod win {
             &snap.mode,
             &snap.prev_active_guid,
             &snap.created_plan_guid,
+            &snap.created_plan_guids,
             &snap.registry,
             snap.display_hz,
         )
         .map_err(|e| format!("Backup snapshot rejected: {e}. Nothing was rolled back."))?;
-        if snap.overlay.len() > 64 || snap.created_plan_guids.len() > 16 {
+        if snap.overlay.len() > overlay_snapshot_cap() || snap.created_plan_guids.len() > 16 {
             return Err(
                 "Backup snapshot rejected: it holds too many entries. Nothing was rolled back."
                     .into(),
@@ -2319,7 +3045,18 @@ mod win {
             .filter(|setting| setting.subgroup == SUB_PROCESSOR_GUID)
             .map(|setting| setting.setting)
             .collect();
-        for (overlay_guid, subgroup, setting, _) in &snap.overlay {
+        for (overlay_guid, subgroup, setting, previous) in &snap.overlay {
+            // Processor-setting values are percents, counts or
+            // micro/milliseconds; anything past ten million is not a
+            // value this app captured and is never written back.
+            if let Some((ac, dc)) = previous {
+                if *ac > 10_000_000 || *dc > 10_000_000 {
+                    return Err(
+                        "Backup snapshot rejected: overlay value out of range. Nothing was rolled back."
+                            .into(),
+                    );
+                }
+            }
             let overlay_ok = overlay_guid.eq_ignore_ascii_case(POWER_MODE_BEST_PERFORMANCE)
                 || overlay_guid.eq_ignore_ascii_case(POWER_MODE_BEST_EFFICIENCY);
             if !overlay_ok
@@ -2386,7 +3123,9 @@ mod win {
             }
             // Legacy single backup from an older version, same folder.
             let legacy = dir.join("last-backup.json");
-            if let Ok(text) = std::fs::read_to_string(&legacy) {
+            if std::fs::metadata(&legacy).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+                errors.push("Legacy backup snapshot is implausibly large and was rejected.".into());
+            } else if let Ok(text) = std::fs::read_to_string(&legacy) {
                 match parse_snapshot(&text) {
                     Ok(snap) => return Ok((snap, legacy)),
                     Err(e) => errors.push(e),
@@ -2502,9 +3241,15 @@ mod win {
             }
             for guid_text in &created_guids {
                 let created = Guid::parse(guid_text);
-                if active_scheme() != Some(created)
-                    && list_schemes().iter().any(|(g, _)| *g == created)
-                {
+                // Delete-time name check, same as apply: a snapshot is
+                // untrusted data, so a listed GUID is only ever deleted
+                // when the plan it names is a mode plan.
+                let is_mode_plan = list_schemes().iter().any(|(g, name)| {
+                    *g == created
+                        && (name == &Mode::Maximum.plan_name()
+                            || name == &Mode::Efficient.plan_name())
+                });
+                if active_scheme() != Some(created) && is_mode_plan {
                     let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &created) };
                     if rc != 0 {
                         notes.push(format!("delete created mode plan error {rc}"));
@@ -2564,13 +3309,33 @@ mod win {
     /// discrete GPU in both modes. Nothing is hardcoded to one person's apps:
     /// an entry is written only for an app that was actually found, and the
     /// user's own lists in the config are honoured on top.
+    /// The global DirectX string holds several independent flags,
+    /// so the planned one-flag value is merged into whatever is
+    /// stored now before it is written or compared. Without this,
+    /// applying a mode would erase the Auto HDR and variable
+    /// refresh rate choices sharing the string, and drift would
+    /// report a false mismatch forever after.
+    fn resolve_directx_write(writes: &mut [RegWrite]) {
+        for w in writes.iter_mut() {
+            if w.value == DIRECTX_GLOBAL_VALUE {
+                let current = match reg_read(w.hive, &w.key, &w.value) {
+                    Some(RegVal::Str(s)) | Some(RegVal::ExpandStr(s)) => Some(s),
+                    _ => None,
+                };
+                w.val = Some(RegVal::Str(merge_directx_global_settings(
+                    current.as_deref(),
+                )));
+            }
+        }
+    }
+
     fn gpu_pref_writes(mode: Mode, cfg: &Config, hw: &Hardware) -> (Vec<RegWrite>, Vec<String>) {
         if !cfg.apply_gpu_preferences || !hw.has_discrete_gpu() {
             // One adapter: a per-app preference has nothing to choose
             // between, so nothing is written (as the scan promises).
             return (Vec::new(), Vec::new());
         }
-        let key = r"Software\Microsoft\DirectX\UserGpuPreferences";
+        let key = GPU_PREF_KEY;
         let mut w: Vec<RegWrite> = Vec::new();
         let mut warnings = Vec::new();
         let discovered = discover_all_apps();
@@ -2789,7 +3554,9 @@ mod win {
         report.prev_plan_name = prev_name.clone();
         report.prev_plan_guid = prev.to_string();
         let (edge_major, edge_detail) = edge_info();
-        let reg_plan = registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        let mut reg_plan =
+            registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        resolve_directx_write(&mut reg_plan);
         let startup = startup_writes(mode, cfg, &|hive_name, run, app| {
             reg_read(hive_name, run, app).is_some()
         });
@@ -2848,7 +3615,9 @@ mod win {
                 // their current values are still the pre-apply values.
                 for w in reg_plan.iter().chain(startup.iter()).chain(gpu.iter()) {
                     let known = original.registry.iter().any(|(h, k, v, _)| {
-                        h == w.hive && k.eq_ignore_ascii_case(&w.key) && v == &w.value
+                        h == w.hive
+                            && k.eq_ignore_ascii_case(&w.key)
+                            && v.eq_ignore_ascii_case(&w.value)
                     });
                     if !known {
                         match reg_read_ex(w.hive, &w.key, &w.value) {
@@ -3164,10 +3933,16 @@ mod win {
         }
         let total = settings.len().max(1) as f32;
         let mut skipped_class1 = 0;
+        let mut skipped_class2 = 0;
+        let mut skipped_optional = 0;
         for (i, s) in settings.iter().enumerate() {
-            if s.class1 && read_power(&plan, s).is_none() {
-                skipped_class1 += 1;
-                if hw.hybrid_cpu_hint {
+            if (s.class1 || s.class2) && read_power(&plan, s).is_none() {
+                if s.class2 {
+                    skipped_class2 += 1;
+                } else {
+                    skipped_class1 += 1;
+                }
+                if s.class1 && hw.hybrid_cpu_hint {
                     report.verify.push(format!(
                         "{}: unreadable on a hybrid CPU (expected present); skipped this write",
                         s.name
@@ -3176,7 +3951,15 @@ mod win {
                 continue;
             }
             if let Err(e) = write_power(&plan, s) {
-                step(&mut report, &format!("Power: {}", s.name), false, e);
+                if optional_absent(s) && read_power(&plan, s).is_none() {
+                    // Optional row this machine does not expose: the
+                    // write was attempted (it creates the value on
+                    // systems that allow it) and absence is a skip,
+                    // never an apply error re-applying cannot fix.
+                    skipped_optional += 1;
+                } else {
+                    step(&mut report, &format!("Power: {}", s.name), false, e);
+                }
             }
             progress(
                 format!("Writing power values ({}/{})", i + 1, settings.len()),
@@ -3186,6 +3969,16 @@ mod win {
         if skipped_class1 > 0 {
             step(&mut report, "P-core copies", true, format!(
                 "{skipped_class1} class-1 settings absent on this CPU (non-hybrid): skipped, not a failure."
+            ));
+        }
+        if skipped_optional > 0 {
+            step(&mut report, "Optional settings", true, format!(
+                "{skipped_optional} optional settings absent on this system: skipped, not a failure."
+            ));
+        }
+        if skipped_class2 > 0 {
+            step(&mut report, "Class-2 copies", true, format!(
+                "{skipped_class2} class-2 settings absent on this system (Windows 10): skipped, not a failure."
             ));
         }
 
@@ -3231,7 +4024,7 @@ mod win {
             let mut clamped = 0;
             let mut mismatched = 0;
             for s in settings.iter().filter(|s| s.subgroup == SUB_PROCESSOR_GUID) {
-                if s.class1 && read_power(&overlay, s).is_none() {
+                if (s.class1 || s.class2) && read_power(&overlay, s).is_none() {
                     continue;
                 }
                 match write_power(&overlay, s) {
@@ -3256,10 +4049,18 @@ mod win {
                                     s.name, s.ac, s.dc, ac, dc
                                 ));
                             }
-                            None => mismatched += 1,
+                            None => {
+                                if !optional_absent(s) {
+                                    mismatched += 1;
+                                }
+                            }
                         }
                     }
-                    Err(_) => mirror_failed += 1,
+                    Err(_) => {
+                        if !(optional_absent(s) && read_power(&overlay, s).is_none()) {
+                            mirror_failed += 1;
+                        }
+                    }
                 }
             }
             report.overlay_mismatches = mismatched + mirror_failed;
@@ -3408,11 +4209,7 @@ mod win {
         //    display APIs only.
         let brand = hw.brand();
         let target_hz = choose_refresh(mode, cfg, &hw.display_rates_hz);
-        let brightness = if mode == Mode::Maximum {
-            cfg.maximum_brightness
-        } else {
-            cfg.efficient_brightness
-        };
+        let brightness = live_brightness(mode, cfg, hw.on_ac);
         let kind = hw.machine_kind();
         if !cfg.show_vendor_guidance {
             step(
@@ -3525,10 +4322,10 @@ mod win {
                     }
                 }
                 None => {
-                    if s.class1 {
+                    if optional_absent(s) {
                         report
                             .verify
-                            .push(format!("{}: absent on this CPU, skipped", s.name));
+                            .push(format!("{}: absent on this system, skipped", s.name));
                     } else {
                         checked += 1;
                         to_correct.push(s);
@@ -3567,7 +4364,7 @@ mod win {
                         ));
                     }
                     None => {
-                        if !s.class1 {
+                        if !optional_absent(s) {
                             mismatches.push(s.name.to_string());
                         }
                         report
@@ -3588,7 +4385,7 @@ mod win {
                     "{ok_count} of {checked} power values read back correct{}",
                     if checked < settings.len() {
                         format!(
-                            "; {} class-1 (P-core) copies absent on this CPU, skipped",
+                            "; {} core-class copies absent on this system, skipped",
                             settings.len() - checked
                         )
                     } else {
@@ -3687,7 +4484,10 @@ mod win {
         static PREV: OnceLock<PrevTimes> = OnceLock::new();
         let cell = PREV.get_or_init(|| Mutex::new(None));
         let now = system_times()?;
-        let mut guard = cell.lock().ok()?;
+        let mut guard = match cell.lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
         let fresh = match *guard {
             Some((at, prev)) if at.elapsed() <= std::time::Duration::from_secs(15) => {
                 cpu_load_from_times(prev, now)
@@ -3721,10 +4521,55 @@ mod win {
         }
     }
 
-    /// GPU engine load from the Windows GPU Engine performance counters
-    /// (the same source Task Manager uses). Callers must gate this with
-    /// gpu_load_poll_allowed: desktop only, discrete GPU already
-    /// awake and driving the display. Never called on a portable.
+    /// LUIDs of adapters driving an active display, from
+    /// QueryDisplayConfig: passive OS display state, opens no GPU
+    /// device, cannot wake a sleeping discrete GPU.
+    fn display_adapter_luids() -> Vec<(i32, u32)> {
+        use windows_sys::Win32::Devices::Display::*;
+        unsafe {
+            let mut paths: u32 = 0;
+            let mut modes: u32 = 0;
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != 0
+                || paths == 0
+                || paths > 64
+            {
+                return Vec::new();
+            }
+            let mut path_buf: Vec<DISPLAYCONFIG_PATH_INFO> =
+                vec![std::mem::zeroed(); paths as usize];
+            let mut mode_buf: Vec<DISPLAYCONFIG_MODE_INFO> =
+                vec![std::mem::zeroed(); modes as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut paths,
+                path_buf.as_mut_ptr(),
+                &mut modes,
+                mode_buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return Vec::new();
+            }
+            let mut out: Vec<(i32, u32)> = Vec::new();
+            for path in path_buf.iter().take(paths as usize) {
+                let luid = (
+                    path.sourceInfo.adapterId.HighPart,
+                    path.sourceInfo.adapterId.LowPart,
+                );
+                if !out.contains(&luid) {
+                    out.push(luid);
+                }
+            }
+            out
+        }
+    }
+
+    /// GPU engine loads from the Windows GPU Engine performance counters
+    /// (the same passive source Task Manager uses for both adapters).
+    /// PDH reads dxgkrnl accounting; no device is opened and no vendor
+    /// library is called, so a sleeping discrete GPU stays asleep and
+    /// simply has no instances. Split by display LUID so integrated and
+    /// discrete are counted separately on hybrid laptops.
     ///
     /// The PDH query is persistent: utilisation is a rate between two
     /// collections, so keeping one query open and collecting once per
@@ -3733,12 +4578,13 @@ mod win {
     /// poll, which delayed every sample and made the dashboard lag.
     /// Reads are throttled to 1 s (a rate over a longer interval is
     /// steadier); between reads the last real value is returned.
-    fn gpu_load_percent() -> Option<f32> {
+    fn gpu_loads() -> GpuLoads {
         use std::sync::{Mutex, OnceLock};
         use windows_sys::Win32::System::Performance::*;
         // (query, counter, primed) as usize so the static is Send.
         type PdhState = Mutex<Option<(usize, usize, bool)>>;
-        type GpuCache = Mutex<Option<(std::time::Instant, Option<f32>)>>;
+        type GpuCache =
+            Mutex<Option<(std::time::Instant, (Option<f32>, Option<f32>, Option<f32>))>>;
         static PDH: OnceLock<PdhState> = OnceLock::new();
         static CACHE: OnceLock<GpuCache> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(None));
@@ -3750,13 +4596,16 @@ mod win {
             }
         }
         let cell = PDH.get_or_init(|| Mutex::new(None));
-        let mut guard = cell.lock().ok()?;
+        let mut guard = match cell.lock() {
+            Ok(g) => g,
+            Err(_) => return (None, None, None),
+        };
         let (query, counter, primed) = match *guard {
             Some(state) => state,
             None => unsafe {
                 let mut query: PDH_HQUERY = std::ptr::null_mut();
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
-                    return None;
+                    return (None, None, None);
                 }
                 let path = wide("\\GPU Engine(*)\\Utilization Percentage");
                 let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
@@ -3764,7 +4613,7 @@ mod win {
                     || counter.is_null()
                 {
                     PdhCloseQuery(query);
-                    return None;
+                    return (None, None, None);
                 }
                 let state = (query as usize, counter as usize, false);
                 *guard = Some(state);
@@ -3778,13 +4627,13 @@ mod win {
                 // Broken query: drop it so the next poll reopens clean.
                 PdhCloseQuery(query);
                 *guard = None;
-                return None;
+                return (None, None, None);
             }
             if !primed {
                 // First collection only primes the rate; the next poll
                 // (1 s later) returns the first real value. No sleep.
                 *guard = Some((query as usize, counter as usize, true));
-                None
+                (None, None, None)
             } else {
                 let mut size: u32 = 0;
                 let mut count: u32 = 0;
@@ -3796,9 +4645,9 @@ mod win {
                     std::ptr::null_mut(),
                 );
                 if rc != PDH_MORE_DATA || size == 0 || count == 0 || size > 16 * 1024 * 1024 {
-                    None
+                    (None, None, None)
                 } else {
-                    let mut buf = vec![0u8; size as usize];
+                    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
                     let rc = PdhGetFormattedCounterArrayW(
                         counter,
                         PDH_FMT_DOUBLE,
@@ -3806,8 +4655,12 @@ mod win {
                         &mut count,
                         buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
                     );
-                    if rc != 0 || count == 0 {
-                        None
+                    if rc != 0
+                        || count == 0
+                        || count as usize
+                            > size as usize / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+                    {
+                        (None, None, None)
                     } else {
                         let items = std::slice::from_raw_parts(
                             buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -3822,8 +4675,18 @@ mod win {
                             if item.szName.is_null() {
                                 continue;
                             }
+                            // Bound the name scan to the buffer the
+                            // OS filled, never past its end.
+                            let buf_start = buf.as_ptr() as usize;
+                            let buf_end = buf_start + size as usize;
+                            let name_start = item.szName as usize;
+                            let max_len = if name_start >= buf_start && name_start < buf_end {
+                                ((buf_end - name_start) / 2).min(512)
+                            } else {
+                                0
+                            };
                             let mut len = 0usize;
-                            while len < 512 && *item.szName.add(len) != 0 {
+                            while len < max_len && *item.szName.add(len) != 0 {
                                 len += 1;
                             }
                             let name = String::from_utf16_lossy(std::slice::from_raw_parts(
@@ -3832,7 +4695,7 @@ mod win {
                             ));
                             instances.push((name, item.FmtValue.Anonymous.doubleValue));
                         }
-                        gpu_load_from_instances(&instances)
+                        gpu_loads_from_instances(&instances, &display_adapter_luids())
                     }
                 }
             }
@@ -3844,12 +4707,12 @@ mod win {
         value
     }
 
-    /// Battery discharge, throttled: the battery driver IOCTL is the
-    /// heaviest sensor read and discharge moves slowly, so it is read
+    /// Battery rate, throttled: the battery driver IOCTL is the
+    /// heaviest sensor read and the rate moves slowly, so it is read
     /// at most every 2 s and the last real value is returned between.
-    fn discharge_watts_cached() -> Option<f32> {
+    fn battery_rate_cached() -> (Option<f32>, Option<f32>) {
         use std::sync::{Mutex, OnceLock};
-        type Cache = Mutex<Option<(std::time::Instant, Option<f32>)>>;
+        type Cache = Mutex<Option<(std::time::Instant, (Option<f32>, Option<f32>))>>;
         static CACHE: OnceLock<Cache> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock() {
@@ -3859,7 +4722,7 @@ mod win {
                 }
             }
         }
-        let value = battery_discharge_watts();
+        let value = battery_rate_watts();
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((std::time::Instant::now(), value));
         }
@@ -3867,10 +4730,8 @@ mod win {
     }
 
     /// Live sensors: battery from the power status + battery driver, CPU
-    /// load from system times, RAM from GlobalMemoryStatusEx, GPU
-    /// engine counters are read only on a desktop whose discrete GPU is
-    /// already awake and driving the display (gpu_load_poll_allowed);
-    /// on a portable nothing here can wake the discrete GPU. No
+    /// load from system times, RAM from GlobalMemoryStatusEx, GPU loads
+    /// from passive PDH counters split integrated/discrete. No
     /// nvidia-smi, no NVML, ever. A missing source leaves fields empty.
     pub fn read_sensors(gpu_poll: bool) -> Sensors {
         let mut s = Sensors::default();
@@ -3887,13 +4748,18 @@ mod win {
                 _ => None,
             };
         }
-        if s.on_ac == Some(false) {
-            s.discharge_watts = discharge_watts_cached();
+        match s.on_ac {
+            Some(false) => s.discharge_watts = battery_rate_cached().0,
+            Some(true) => s.charge_watts = battery_rate_cached().1,
+            None => {}
         }
         s.cpu_load_percent = cpu_load_percent();
         ram_reading(&mut s);
         if gpu_poll {
-            s.gpu_load_percent = gpu_load_percent();
+            let (display, discrete, busiest) = gpu_loads();
+            s.gpu_display_percent = display;
+            s.gpu_discrete_percent = discrete;
+            s.gpu_load_percent = busiest;
         }
         s
     }
@@ -3930,6 +4796,7 @@ mod win {
         let (edge_major, _) = edge_info();
         let mut writes =
             registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        resolve_directx_write(&mut writes);
         writes.extend(startup_writes(mode, cfg, &|hive_name, run, app| {
             reg_read(hive_name, run, app).is_some()
         }));
@@ -4024,7 +4891,7 @@ mod win {
     /// through, because the old window is still closing when it starts.
     pub fn already_running() -> bool {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let elevated_launch = is_elevated_launch_arg(&args);
+        let elevated_launch = is_elevated_launch_arg(&args) && is_elevated();
         unsafe {
             let name = wide(&format!("Local\\{APP_NAME}-single-instance"));
             // The elevated copy starts while the old window is closing, so
@@ -4072,6 +4939,43 @@ mod win {
     }
 
     /// Match the native title bar to the app theme.
+    pub fn system_apps_use_light_theme() -> Option<bool> {
+        // HKCU ...\Themes\Personalize, AppsUseLightTheme: 1 = light
+        // app mode, 0 = dark. Anything else (absent, wrong type, other
+        // value) stays unknown instead of being guessed.
+        match reg_read(
+            "HKCU",
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        ) {
+            Some(RegVal::Dword(1)) => Some(true),
+            Some(RegVal::Dword(0)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Windows Animation effects (Settings > Accessibility > Visual
+    /// effects), read through the documented accessibility parameter
+    /// SPI_GETCLIENTAREAANIMATION: pvParam receives TRUE when
+    /// animations are enabled, FALSE when the user turned them off.
+    /// A failed read stays unknown instead of being guessed.
+    pub fn system_animations_enabled() -> Option<bool> {
+        let mut enabled: i32 = 0;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                &mut enabled as *mut i32 as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        if ok != 0 {
+            Some(enabled != 0)
+        } else {
+            None
+        }
+    }
+
     pub fn set_titlebar_theme(hwnd: isize, dark: bool) {
         use windows_sys::Win32::Graphics::Dwm::*;
         if hwnd == 0 {
@@ -4092,5 +4996,147 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     already_running, apply, current_mode, detect_with_config, drift_check, init_window,
-    read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme,
+    read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme, system_animations_enabled,
+    system_apps_use_light_theme,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-atomic-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = scratch("replace");
+        let path = dir.join("state.json");
+        write_atomic(&path, "first").unwrap();
+        write_atomic(&path, "second, longer").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second, longer");
+        assert_eq!(leftovers(&dir), ["state.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_concurrent_writers_never_mix() {
+        // Overlapping copies share one destination; with one shared temp
+        // name they truncated each other and could publish a mix. The
+        // survivor must be exactly one whole payload, with no temps.
+        let dir = scratch("concurrent");
+        let path = dir.join("backup-maximum.json");
+        let payloads: Vec<String> = (0..8)
+            .map(|i| (b'a' + i) as char)
+            .map(|c| c.to_string().repeat(4096))
+            .collect();
+        let handles: Vec<_> = payloads
+            .iter()
+            .map(|payload| {
+                let (path, payload) = (path.clone(), payload.clone());
+                std::thread::spawn(move || write_atomic(&path, &payload).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            payloads.contains(&final_text),
+            "final file is a mix of writers"
+        );
+        assert_eq!(leftovers(&dir), ["backup-maximum.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_failed_publish_cleans_temp_and_keeps_original() {
+        // Destination is an existing folder: the publish must fail, the
+        // folder stays, and no temp file is left beside it.
+        let dir = scratch("failed");
+        let path = dir.join("config.toml");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, "never lands").is_err());
+        assert!(path.is_dir());
+        assert_eq!(leftovers(&dir), ["config.toml"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_retry_only_on_transient_locks() {
+        assert!(publish_retryable(5));
+        assert!(publish_retryable(32));
+        assert!(!publish_retryable(2));
+        assert!(!publish_retryable(3));
+        assert!(!publish_retryable(112));
+    }
+
+    #[test]
+    fn state_salvage_keeps_readable_fields_and_names_bad_ones() {
+        // One wrong-typed field must not reset the whole state.
+        let (state, bad) =
+            parse_state(r#"{"last_mode":"Efficient","verify_ok":true,"theme":7,"scan_seen":true}"#)
+                .unwrap();
+        assert_eq!(state.last_mode.as_deref(), Some("Efficient"));
+        assert!(state.verify_ok);
+        assert!(state.scan_seen);
+        assert_eq!(state.theme, "dark");
+        assert_eq!(bad, ["theme"]);
+        // An unknown mode name is one bad field, not a lost state.
+        let (state, bad) = parse_state(r#"{"last_mode":"Turbo","theme":"light"}"#).unwrap();
+        assert_eq!(state.last_mode, None);
+        assert_eq!(state.theme, "light");
+        assert_eq!(bad, ["last_mode"]);
+        // Truncated or non-object text is unsalvageable, never guessed.
+        assert!(parse_state(r#"{"last_mode":"Max"#).is_none());
+        assert!(parse_state("[1,2]").is_none());
+        assert!(parse_state("").is_none());
+    }
+
+    #[test]
+    fn broken_state_is_backed_up_healed_and_legacy_still_tried() {
+        let dir = scratch("state-heal");
+        let path = dir.join("state.json");
+        std::fs::write(&path, r#"{"last_mode":"Maximum","theme":7}"#).unwrap();
+        let (state, notes) = load_state_from(std::slice::from_ref(&dir));
+        assert_eq!(state.last_mode.as_deref(), Some("Maximum"));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("theme"), "{}", notes[0]);
+        // Original preserved aside, file itself repaired and clean.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state.json.bad")).unwrap(),
+            r#"{"last_mode":"Maximum","theme":7}"#
+        );
+        let (again, notes) = load_state_from(std::slice::from_ref(&dir));
+        assert_eq!(again.last_mode.as_deref(), Some("Maximum"));
+        assert!(notes.is_empty());
+        // Unsalvageable stable copy falls through to a readable legacy.
+        let legacy = scratch("state-legacy");
+        std::fs::write(&path, "not json").unwrap();
+        std::fs::write(
+            legacy.join("state.json"),
+            r#"{"last_mode":"Efficient","scan_seen":true}"#,
+        )
+        .unwrap();
+        let (state, notes) = load_state_from(&[dir.clone(), legacy.clone()]);
+        assert_eq!(state.last_mode.as_deref(), Some("Efficient"));
+        assert!(state.scan_seen);
+        assert_eq!(notes.len(), 1);
+        assert!(dir.join("state.json.bad2").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+}
