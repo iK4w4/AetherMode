@@ -23,8 +23,19 @@ pub struct ReleaseAsset {
 pub struct Release {
     pub version: String,
     pub notes: String,
-    pub asset: ReleaseAsset,
+    /// Release page on GitHub, for the View release button. Only a
+    /// github.com URL from the API is kept; anything else is empty
+    /// and the button falls back to the releases index.
+    pub html_url: String,
+    /// Installable exe asset, when the release carries one. A
+    /// release without it can still be reported (up to date, or
+    /// newer with a View release link) instead of erroring the
+    /// whole check.
+    pub asset: Option<ReleaseAsset>,
 }
+
+/// Where View release goes when the API gave no usable page URL.
+pub const RELEASES_PAGE: &str = "https://github.com/iK4w4/AetherMode/releases";
 
 /// Parse "v1.2.3" / "1.2" / "1.2.3-beta" into comparable parts.
 /// A pre-release suffix sorts before the plain release.
@@ -114,7 +125,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
         .unwrap_or("")
         .trim()
         .chars()
-        .take(4000)
+        .take(12000)
         .collect::<String>();
     let mut assets = Vec::new();
     if let Some(list) = v.get("assets").and_then(|a| a.as_array()) {
@@ -142,13 +153,211 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             });
         }
     }
-    let asset = pick_asset(&assets)
-        .ok_or("release has no AetherMode.exe asset to install (attach the exe to the release)")?;
+    // Version first: a missing exe asset must not fail the check
+    // when this copy is already up to date, and a newer release
+    // without one is still worth announcing with its page link.
+    let asset = pick_asset(&assets);
+    let html_url = v
+        .get("html_url")
+        .and_then(|u| u.as_str())
+        .filter(|u| u.starts_with("https://github.com/"))
+        .unwrap_or(RELEASES_PAGE)
+        .to_string();
     Ok(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         notes,
+        html_url,
         asset,
     })
+}
+
+// --- Release notes: markdown subset -> styled blocks ---
+// Release notes are markdown. Dumping them raw put "##" and "**" on
+// screen; parsing the small subset GitHub notes actually use
+// (headings, bullets, bold, code, links) lets the About card render
+// them as styled text. Anything unrecognised degrades to plain text,
+// never to visible markup.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteSpan {
+    pub text: String,
+    pub bold: bool,
+    pub code: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoteBlock {
+    /// "# ..." / "## ..." line, e.g. "What's different since 0.2.0".
+    Heading(String),
+    /// "### ..." line, e.g. Added / Changed / Fixed.
+    Section(String),
+    Bullet(Vec<NoteSpan>),
+    Para(Vec<NoteSpan>),
+}
+
+/// Inline markup: **bold**, `code`, [text](url) -> text, *italic*
+/// and _italic_ -> plain. Unclosed markers stay literal text.
+pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
+    let mut spans: Vec<NoteSpan> = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut consumed = false;
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**").filter(|&e| e > 0) {
+                if !plain.is_empty() {
+                    spans.push(NoteSpan {
+                        text: std::mem::take(&mut plain),
+                        bold: false,
+                        code: false,
+                    });
+                }
+                spans.push(NoteSpan {
+                    text: after[..end].to_string(),
+                    bold: true,
+                    code: false,
+                });
+                rest = &after[end + 2..];
+                consumed = true;
+            }
+        } else if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`').filter(|&e| e > 0) {
+                if !plain.is_empty() {
+                    spans.push(NoteSpan {
+                        text: std::mem::take(&mut plain),
+                        bold: false,
+                        code: false,
+                    });
+                }
+                spans.push(NoteSpan {
+                    text: after[..end].to_string(),
+                    bold: false,
+                    code: true,
+                });
+                rest = &after[end + 1..];
+                consumed = true;
+            }
+        } else if rest.starts_with('[') {
+            if let Some(close) = rest.find("](") {
+                if let Some(end) = rest[close + 2..].find(')') {
+                    plain.push_str(&rest[1..close]);
+                    rest = &rest[close + 2 + end + 1..];
+                    consumed = true;
+                }
+            }
+        } else if rest.starts_with('*') || rest.starts_with('_') {
+            let mark = rest.chars().next().unwrap();
+            let after = &rest[mark.len_utf8()..];
+            if !after.starts_with(mark) {
+                if let Some(end) = after.find(mark).filter(|&e| e > 0) {
+                    let inner = &after[..end];
+                    if !inner.contains(char::is_whitespace) {
+                        plain.push_str(inner);
+                        rest = &after[end + mark.len_utf8()..];
+                        consumed = true;
+                    }
+                }
+            }
+        }
+        if !consumed {
+            let ch = rest.chars().next().unwrap();
+            plain.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    if !plain.is_empty() {
+        spans.push(NoteSpan {
+            text: plain,
+            bold: false,
+            code: false,
+        });
+    }
+    spans
+}
+
+/// Whole notes -> blocks. Wrapped continuation lines join the bullet
+/// or paragraph above them; blank lines, rules and HTML comments are
+/// dropped. Heading text is plain (markup stripped).
+pub fn parse_notes(notes: &str) -> Vec<NoteBlock> {
+    let mut blocks: Vec<NoteBlock> = Vec::new();
+    for raw in notes.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line == "---" || line == "***" || line.starts_with("<!--") {
+            continue;
+        }
+        let plain_of = |t: &str| {
+            parse_note_spans(t)
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        };
+        if let Some(t) = line.strip_prefix("### ") {
+            blocks.push(NoteBlock::Section(plain_of(t)));
+        } else if let Some(t) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
+            blocks.push(NoteBlock::Heading(plain_of(t)));
+        } else if let Some(t) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            blocks.push(NoteBlock::Bullet(parse_note_spans(t.trim())));
+        } else if let Some(last) = blocks.last_mut() {
+            // Continuation of the block above (wrapped bullet/para).
+            let extra = parse_note_spans(line);
+            match last {
+                NoteBlock::Bullet(spans) | NoteBlock::Para(spans) => {
+                    spans.push(NoteSpan {
+                        text: " ".into(),
+                        bold: false,
+                        code: false,
+                    });
+                    spans.extend(extra);
+                }
+                _ => blocks.push(NoteBlock::Para(extra)),
+            }
+        } else {
+            blocks.push(NoteBlock::Para(parse_note_spans(line)));
+        }
+    }
+    blocks
+}
+
+// --- Notification policy ---
+// Ask once per version with a banner; after Later, that version only
+// keeps the quiet About badge. A newer version banners again. With
+// update checks off there is no nag at all, unless the user just
+// asked by hand (manual check), which always answers.
+
+pub fn update_banner_visible(
+    release_version: Option<&str>,
+    dismissed_version: &str,
+    checks_enabled: bool,
+    found_manually: bool,
+) -> bool {
+    let Some(version) = release_version else {
+        return false;
+    };
+    if version == dismissed_version {
+        return false;
+    }
+    checks_enabled || found_manually
+}
+
+/// The About badge stays while any newer release is waiting,
+/// dismissed or not, so the update is findable without nagging.
+pub fn update_badge_visible(release_version: Option<&str>) -> bool {
+    release_version.is_some()
+}
+
+/// Download/install phases the UI reports, in order. Progress is
+/// real bytes read over the asset size from the release data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UpdateProgress {
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Installing,
 }
 
 // --- SHA-256 (small, self-contained; verified against known vectors) ---
@@ -248,6 +457,45 @@ pub fn verify_download(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), String>
     Ok(())
 }
 
+/// Read a small marker/pointer file with a hard cap and BOM
+/// tolerance: an unbounded read of a planted huge file, or a BOM
+/// from a text editor, must not break or hang the update flow.
+pub fn read_small_text(path: &Path, cap: usize) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > cap {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// Write a marker file without following a pre-planted symlink:
+/// a link at the marker path is removed first, then the file is
+/// created exclusively or truncated only when it is a regular file.
+fn write_marker(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("could not replace marker link {}: {e}", path.display()))?;
+        } else if !meta.is_file() {
+            return Err(format!("marker path {} is not a file", path.display()));
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("could not write marker {}: {e}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("could not write marker {}: {e}", path.display()))
+}
+
 pub fn old_exe_path(exe: &Path) -> PathBuf {
     let mut s = exe.as_os_str().to_os_string();
     s.push(".old");
@@ -260,28 +508,59 @@ pub fn old_exe_path(exe: &Path) -> PathBuf {
 /// until then, so it cannot be deleted now).
 pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
     let old = old_exe_path(exe);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|e| format!("could not move current exe aside: {e}"))?;
+    let marker = old_marker_path(exe);
+    let marker_ours =
+        read_small_text(&marker, 1024).is_some_and(|text| text.trim() == "aethermode update");
+    // An unmarked .old file is not ours to delete: it may be the
+    // user's own copy. Stop before touching anything and name it.
+    if old.exists() && !marker_ours {
+        return Err(format!(
+            "{} already exists and was not left by an update; move or delete it, then retry. Nothing was changed",
+            old.display()
+        ));
+    }
+    if old.exists() {
+        std::fs::remove_file(&old).map_err(|e| {
+            format!(
+                "could not remove previous update copy {}: {e}",
+                old.display()
+            )
+        })?;
+    }
+    // Marker first, so a crash after the rename still proves the
+    // .old file is ours; a marker failure aborts before the exe
+    // moves, never after.
+    write_marker(&marker, "aethermode update")?;
+    if let Err(e) = std::fs::rename(exe, &old) {
+        if !marker_ours {
+            let _ = std::fs::remove_file(&marker);
+        }
+        return Err(format!("could not move current exe aside: {e}"));
+    }
     match std::fs::rename(new_exe, exe).or_else(|_| {
         std::fs::copy(new_exe, exe)
             .map(|_| ())
             .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
     }) {
-        Ok(()) => {
-            // Marker proves the .old file is ours, so the next launch
-            // may delete it. Best-effort: a missing marker only leaves
-            // the old exe behind, never a broken install.
-            let _ = std::fs::write(old_marker_path(exe), b"aethermode update");
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(e) => {
+            // Restore, and say plainly if the restore itself failed
+            // instead of claiming the original is back.
             let _ = std::fs::remove_file(exe);
-            let _ = std::fs::rename(&old, exe);
-            Err(format!("could not install new exe, original restored: {e}"))
+            match std::fs::rename(&old, exe) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&marker);
+                    Err(format!("could not install new exe, original restored: {e}"))
+                }
+                Err(restore) => Err(format!(
+                    "could not install new exe ({e}) and could not restore the original ({restore}); the previous exe is at {} - rename it back to {}",
+                    old.display(),
+                    exe.display()
+                )),
+            }
         }
     }
 }
-
 fn old_marker_path(exe: &Path) -> PathBuf {
     let mut s = exe.as_os_str().to_os_string();
     s.push(".old.marker");
@@ -293,25 +572,192 @@ fn old_marker_path(exe: &Path) -> PathBuf {
 /// .old name is never deleted.
 pub fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
-        let marker = old_marker_path(&exe);
-        if marker.exists() {
-            let _ = std::fs::remove_file(old_exe_path(&exe));
-            let _ = std::fs::remove_file(marker);
+        cleanup_old_exe_at(&exe);
+    }
+}
+
+fn cleanup_old_exe_at(exe: &Path) {
+    let marker = old_marker_path(exe);
+    let ours =
+        read_small_text(&marker, 1024).is_some_and(|text| text.trim() == "aethermode update");
+    if !ours {
+        return;
+    }
+    let old = old_exe_path(exe);
+    // The marker goes only when the old exe is actually gone:
+    // removing it after a failed delete orphaned the .old file
+    // forever, with no proof left that it was ours.
+    if !old.exists() || std::fs::remove_file(&old).is_ok() {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+// --- Update relaunch: pending marker + rollback ---
+// Sequence: old copy downloads, verifies, swaps exe (old -> .old,
+// new -> exe), writes this marker, spawns the new exe with
+// UPDATED_ARG, then closes cleanly. The new copy waits for the
+// single-instance mutex (platform::already_running), starts, and on
+// its first rendered frame clears the marker and deletes .old. If
+// the new exe cannot start, the marker survives: each launch bumps
+// its attempt count, and after MAX_UPDATE_ATTEMPTS launches that
+// never reached a first frame, the launch rolls back to .old and
+// spawns that instead. Never an "already open" dead end, never a
+// silently broken install.
+
+pub const MAX_UPDATE_ATTEMPTS: u32 = 3;
+
+fn pending_marker_path(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_os_string();
+    s.push(".update-pending");
+    PathBuf::from(s)
+}
+
+/// Marker content: our prefix, target version, launch attempts,
+/// and an optional "confirmed" line once the new copy rendered a
+/// frame. Anything else at that path is not ours and is never
+/// acted on.
+pub fn write_pending_marker(exe: &Path, version: &str) -> Result<(), String> {
+    write_marker(
+        &pending_marker_path(exe),
+        &format!("aethermode update pending\n{version}\n0\n"),
+    )
+}
+
+fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
+    let text = read_small_text(&pending_marker_path(exe), 1024)?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "aethermode update pending" {
+        return None;
+    }
+    let version = lines.next()?.trim().to_string();
+    let attempts = lines.next()?.trim().parse::<u32>().ok()?;
+    let confirmed = lines.next().is_some_and(|l| l.trim() == "confirmed");
+    Some((version, attempts, confirmed))
+}
+
+/// Called once per launch before the UI starts. Returns true when
+/// this launch rolled back to the previous exe (caller spawns the
+/// restored exe with UPDATED_ARG and exits without opening a window).
+pub fn update_launch_attempt(exe: &Path) -> bool {
+    let Some((version, attempts, confirmed)) = read_pending_marker(exe) else {
+        return false;
+    };
+    if confirmed {
+        // A previous launch reached its first frame but could not
+        // delete the marker: the update works, never roll it back.
+        let _ = std::fs::remove_file(pending_marker_path(exe));
+        return false;
+    }
+    let attempts = attempts + 1;
+    if attempts > MAX_UPDATE_ATTEMPTS && !old_exe_path(exe).exists() {
+        // Nothing left to roll back to: clear the stale marker
+        // instead of bumping it forever.
+        let _ = std::fs::remove_file(pending_marker_path(exe));
+        return false;
+    }
+    if attempts <= MAX_UPDATE_ATTEMPTS {
+        let _ = write_marker(
+            &pending_marker_path(exe),
+            &format!("aethermode update pending\n{version}\n{attempts}\n"),
+        );
+        return false;
+    }
+    rollback_to_old(exe)
+}
+
+/// Restore .old as the exe. The failed new exe is kept beside it as
+/// .failed (never deleted blind), the marker is cleared.
+pub fn rollback_to_old(exe: &Path) -> bool {
+    let old = old_exe_path(exe);
+    if !old.exists() {
+        return false;
+    }
+    // Keep the failed exe beside the restored one, under the first
+    // free .failed name: an existing .failed file is never deleted
+    // blind, it may be the user's own copy.
+    let failed = {
+        let mut candidate = exe.as_os_str().to_os_string();
+        candidate.push(".failed");
+        let mut path = PathBuf::from(candidate);
+        let mut n = 2u32;
+        while path.exists() && n < 1000 {
+            let mut candidate = exe.as_os_str().to_os_string();
+            candidate.push(format!(".failed{n}"));
+            path = PathBuf::from(candidate);
+            n += 1;
+        }
+        path
+    };
+    if std::fs::rename(exe, &failed).is_err() {
+        return false;
+    }
+    if std::fs::rename(&old, exe).is_err() {
+        // Put the new exe back rather than leave no exe at all.
+        let _ = std::fs::rename(&failed, exe);
+        return false;
+    }
+    let _ = std::fs::remove_file(pending_marker_path(exe));
+    let _ = std::fs::remove_file(old_marker_path(exe));
+    true
+}
+
+/// First frame rendered after an update: the new version works, so
+/// the pending marker and the previous exe can go.
+pub fn confirm_update_started() {
+    if let Ok(exe) = std::env::current_exe() {
+        confirm_update_started_at(&exe);
+    }
+    cleanup_old_exe();
+}
+
+fn confirm_update_started_at(exe: &Path) {
+    let marker = pending_marker_path(exe);
+    if std::fs::remove_file(&marker).is_err() {
+        // Marker stuck (locked file): record confirmation inside
+        // it, so later launches never roll back a working update
+        // just because the marker could not be deleted.
+        if let Some((version, attempts, _)) = read_pending_marker(exe) {
+            let _ = write_marker(
+                &marker,
+                &format!("aethermode update pending\n{version}\n{attempts}\nconfirmed\n"),
+            );
         }
     }
 }
 
+/// Spawn the freshly installed exe. UPDATED_ARG tells it to wait for
+/// this copy to close and free the single-instance mutex.
+pub fn relaunch_updated(exe: &Path) -> Result<(), String> {
+    std::process::Command::new(exe)
+        .arg(crate::core::UPDATED_ARG)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not reopen the updated app: {e}"))
+}
+
 pub fn check_latest() -> Result<Release, String> {
-    let body = https_get(RELEASES_API, 2 * 1024 * 1024)?;
+    let body = https_get(RELEASES_API, 2 * 1024 * 1024, 0, &mut |_, _| {})?;
     let text = String::from_utf8(body).map_err(|_| "release data is not text".to_string())?;
     parse_release_json(&text)
 }
 
-/// Download + verify + install. Returns the installed exe path; the
-/// caller spawns it and exits. Never called without a user click.
-pub fn download_and_install(release: &Release) -> Result<PathBuf, String> {
-    let bytes = https_get(&release.asset.url, 64 * 1024 * 1024)?;
-    verify_download(&bytes, &release.asset)?;
+/// Download + verify + install, reporting real phases: bytes downloaded over the asset size,
+/// then verifying, then installing. The UI shows these instead of a
+/// dead "Downloading..." label with no end in sight.
+pub fn download_and_install_progress(
+    release: &Release,
+    progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<PathBuf, String> {
+    let asset = release.asset.as_ref().ok_or(
+        "this release has no AetherMode.exe asset to install; use View release to download it by hand",
+    )?;
+    let total = asset.size;
+    progress(UpdateProgress::Downloading { done: 0, total });
+    let bytes = https_get(&asset.url, 64 * 1024 * 1024, total, &mut |done, total| {
+        progress(UpdateProgress::Downloading { done, total });
+    })?;
+    progress(UpdateProgress::Verifying);
+    verify_download(&bytes, asset)?;
     let exe = std::env::current_exe().map_err(|e| format!("own exe path unknown: {e}"))?;
     let dir = exe
         .parent()
@@ -345,17 +791,31 @@ pub fn download_and_install(release: &Release) -> Result<PathBuf, String> {
     // Re-verify the staged file from disk, not just the bytes in
     // memory, so what gets installed is what was checked.
     let staged_bytes = std::fs::read(&staged).map_err(|e| format!("read staged update: {e}"))?;
-    if let Err(e) = verify_download(&staged_bytes, &release.asset) {
+    if let Err(e) = verify_download(&staged_bytes, asset) {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
     }
+    progress(UpdateProgress::Installing);
     replace_exe(&exe, &staged)?;
+    // The pending marker is what rolls back a new exe that cannot
+    // start: if it cannot be written, say the update IS installed
+    // but unguarded, never that nothing changed.
+    write_pending_marker(&exe, &release.version).map_err(|e| {
+        format!(
+            "the update is installed, but its rollback marker could not be written ({e}); reopen AetherMode to use it"
+        )
+    })?;
     let _ = std::fs::remove_dir(&dir);
     Ok(exe)
 }
 
 #[cfg(windows)]
-fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn https_get(
+    url: &str,
+    max_bytes: usize,
+    expected_total: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     if !update_url_allowed(url) {
         return Err("update URL host is not allowed".into());
@@ -447,6 +907,7 @@ fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                     break;
                 }
                 out.extend_from_slice(&buf[..read as usize]);
+                progress(out.len() as u64, expected_total);
                 if out.len() > max_bytes {
                     return Err("download larger than allowed".into());
                 }
@@ -461,7 +922,12 @@ fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn https_get(_url: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
+fn https_get(
+    _url: &str,
+    _max_bytes: usize,
+    _expected_total: u64,
+    _progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
     Err("update check runs on Windows only".into())
 }
 
@@ -499,7 +965,10 @@ mod tests {
           {"name":"AetherMode.exe","browser_download_url":"https://github.com/iK4w4/AetherMode/releases/download/v0.2.0/AetherMode.exe","size":3,"digest":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#;
         let r = parse_release_json(text).unwrap();
         assert_eq!(r.version, "0.2.0");
-        assert_eq!(r.asset.sha256.as_deref(), Some(&"a".repeat(64)[..]));
+        assert_eq!(
+            r.asset.unwrap().sha256.as_deref(),
+            Some(&"a".repeat(64)[..])
+        );
     }
 
     #[test]
@@ -539,6 +1008,79 @@ mod tests {
     }
 
     #[test]
+    fn notes_render_without_raw_markdown() {
+        let notes = "## What's different since 0.2.0\n\n### Added\n\n- **152 settings** — each with a reason,\n  wrapped onto a second line.\n- See [Releases](https://github.com/x) and `code` and *plain*.\n\n### Fixed\n\n- **GPU counted** — in game.\n";
+        let blocks = parse_notes(notes);
+        assert_eq!(
+            blocks[0],
+            NoteBlock::Heading("What's different since 0.2.0".into())
+        );
+        assert_eq!(blocks[1], NoteBlock::Section("Added".into()));
+        let NoteBlock::Bullet(spans) = &blocks[2] else {
+            panic!("bullet")
+        };
+        assert_eq!(spans[0].text, "152 settings");
+        assert!(spans[0].bold);
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(joined.contains("wrapped onto a second line"), "{joined}");
+        assert!(!joined.contains("**"));
+        let NoteBlock::Bullet(spans) = &blocks[3] else {
+            panic!("bullet")
+        };
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "See Releases and code and plain.");
+        assert!(spans.iter().any(|s| s.code && s.text == "code"));
+        assert_eq!(blocks[4], NoteBlock::Section("Fixed".into()));
+        // No block anywhere carries visible markup.
+        for block in &blocks {
+            let text = format!("{block:?}");
+            assert!(!text.contains("##") && !text.contains("**"), "{text}");
+        }
+    }
+
+    #[test]
+    fn banner_asks_once_per_version_badge_stays() {
+        // New version, checks on: banner.
+        assert!(update_banner_visible(Some("0.3.1"), "", true, false));
+        // Dismissed that version: no banner, badge stays.
+        assert!(!update_banner_visible(Some("0.3.1"), "0.3.1", true, false));
+        assert!(update_badge_visible(Some("0.3.1")));
+        // Newer than dismissed: banner again.
+        assert!(update_banner_visible(Some("0.3.2"), "0.3.1", true, false));
+        // Checks off: no nag; manual find still answers.
+        assert!(!update_banner_visible(Some("0.3.1"), "", false, false));
+        assert!(update_banner_visible(Some("0.3.1"), "", false, true));
+        assert!(!update_banner_visible(None, "", true, true));
+        assert!(!update_badge_visible(None));
+    }
+
+    #[test]
+    fn pending_update_rolls_back_after_failed_starts() {
+        let dir = std::env::temp_dir().join(format!("aethermode-pend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        write_pending_marker(&exe, "0.3.1").unwrap();
+        // Launches that never confirm: first MAX attempts pass.
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            assert!(!update_launch_attempt(&exe));
+        }
+        // Next launch rolls back: old exe restored, new kept aside.
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(
+            std::fs::read(dir.join("AetherMode.exe.failed")).unwrap(),
+            b"MZ-new"
+        );
+        assert!(!pending_marker_path(&exe).exists());
+        // No marker: ordinary launch, nothing touched.
+        assert!(!update_launch_attempt(&exe));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replace_and_rollback() {
         let dir = std::env::temp_dir().join(format!("aethermode-upd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -553,6 +1095,72 @@ mod tests {
         // Missing staged file: original must come back.
         assert!(replace_exe(&exe, &dir.join("missing.exe")).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_without_exe_asset_still_parses() {
+        // Up to date (or newer) with no exe attached: the check
+        // answers with the version instead of failing outright.
+        let text = r#"{"tag_name":"v0.3.1","body":"notes","assets":[]}"#;
+        let r = parse_release_json(text).unwrap();
+        assert_eq!(r.version, "0.3.1");
+        assert!(r.asset.is_none());
+        assert!(!is_newer(&r.version, "0.3.1"));
+    }
+
+    #[test]
+    fn unmarked_old_and_failed_files_are_never_deleted() {
+        let dir = std::env::temp_dir().join(format!("aethermode-unmarked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        let new = dir.join("new.exe");
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        std::fs::write(&new, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"user copy").unwrap();
+        // Unmarked .old blocks the install and survives untouched.
+        assert!(replace_exe(&exe, &new).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"user copy");
+        // Rollback keeps an existing .failed and uses .failed2.
+        std::fs::write(dir.join("AetherMode.exe.failed"), b"user failed").unwrap();
+        assert!(rollback_to_old(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"user copy");
+        assert_eq!(
+            std::fs::read(dir.join("AetherMode.exe.failed")).unwrap(),
+            b"user failed"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("AetherMode.exe.failed2")).unwrap(),
+            b"MZ-old"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmed_marker_never_rolls_back_and_bom_is_tolerated() {
+        let dir = std::env::temp_dir().join(format!("aethermode-confirmed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        // BOM + attempts past the limit, but confirmed: no rollback.
+        std::fs::write(
+            pending_marker_path(&exe),
+            "\u{feff}aethermode update pending\n0.3.1\n9\nconfirmed\n",
+        )
+        .unwrap();
+        assert!(!update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        // Cleanup keeps the marker when the old exe cannot go:
+        // a directory at the .old path cannot be removed as a file.
+        std::fs::remove_file(old_exe_path(&exe)).unwrap();
+        std::fs::create_dir(old_exe_path(&exe)).unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
+        cleanup_old_exe_at(&exe);
+        assert!(old_marker_path(&exe).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

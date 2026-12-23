@@ -134,17 +134,54 @@ enum CloseAction {
     Allow,
     AskBusy,
     AskUnsaved,
+    /// An update is installing or reopening: closing is refused
+    /// outright, with no "close anyway", until it finishes.
+    BlockUpdate,
 }
 
-fn close_action(busy: bool, dirty: bool, confirmed: bool) -> CloseAction {
+fn close_action(
+    busy: bool,
+    dirty: bool,
+    confirmed: bool,
+    update_busy: bool,
+    update_installing: bool,
+) -> CloseAction {
     if confirmed {
         CloseAction::Allow
-    } else if busy {
+    } else if update_installing {
+        CloseAction::BlockUpdate
+    } else if busy || update_busy {
         CloseAction::AskBusy
     } else if dirty {
         CloseAction::AskUnsaved
     } else {
         CloseAction::Allow
+    }
+}
+
+/// Next modal button for Tab / Shift+Tab, trapped inside the
+/// dialog. egui's own Tab focus movement is consumed before any
+/// widget sees it, so this is the only mover and every button
+/// stays reachable in both directions.
+fn modal_tab_target(focused: Option<usize>, count: usize, shift: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    match focused {
+        Some(i) if i < count => {
+            if shift {
+                (i + count - 1) % count
+            } else {
+                (i + 1) % count
+            }
+        }
+        _ => {
+            if shift {
+                count - 1
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -300,6 +337,75 @@ struct Toast {
     until: Instant,
 }
 
+/// Update flow state, one place: the banner, badge, status line and
+/// About card all read this, so they can never disagree. Download
+/// progress is real bytes; failure keeps its reason and a retry.
+#[derive(Clone, Debug, PartialEq)]
+enum UpdatePhase {
+    Idle,
+    Checking,
+    Available,
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Installing,
+    Restarting,
+    UpToDate,
+    Failed(String),
+}
+
+impl UpdatePhase {
+    fn busy(&self) -> bool {
+        matches!(
+            self,
+            UpdatePhase::Checking
+                | UpdatePhase::Downloading { .. }
+                | UpdatePhase::Verifying
+                | UpdatePhase::Installing
+                | UpdatePhase::Restarting
+        )
+    }
+    /// Installing or reopening: the exe on disk is mid-swap, so
+    /// closing and every mutating action wait.
+    fn installing(&self) -> bool {
+        matches!(self, UpdatePhase::Installing | UpdatePhase::Restarting)
+    }
+    fn label(&self, version: Option<&str>) -> String {
+        match self {
+            UpdatePhase::Idle => format!("You are on version {APP_VERSION}."),
+            UpdatePhase::Checking => "Checking GitHub...".into(),
+            UpdatePhase::Available => format!(
+                "{} is available \u{b7} you have {APP_VERSION}.",
+                version.unwrap_or("An update")
+            ),
+            UpdatePhase::Downloading { done, total } => {
+                if *total > 0 {
+                    format!(
+                        "Downloading {} \u{b7} {:.1} of {:.1} MB ({:.0}%)",
+                        version.unwrap_or("update"),
+                        *done as f64 / 1_048_576.0,
+                        *total as f64 / 1_048_576.0,
+                        (*done as f64 / *total as f64 * 100.0).clamp(0.0, 100.0)
+                    )
+                } else {
+                    format!(
+                        "Downloading {} \u{b7} {:.1} MB",
+                        version.unwrap_or("update"),
+                        *done as f64 / 1_048_576.0
+                    )
+                }
+            }
+            UpdatePhase::Verifying => "Verifying the download (SHA-256)...".into(),
+            UpdatePhase::Installing => "Installing...".into(),
+            UpdatePhase::Restarting => "Installed. Reopening the updated app...".into(),
+            UpdatePhase::UpToDate => format!("You are on the latest version ({APP_VERSION})."),
+            // No blanket "nothing was changed": a reopen or marker
+            // failure happens after the install landed, and the
+            // error text itself says what state things are in.
+            UpdatePhase::Failed(e) => format!("Update failed: {e}."),
+        }
+    }
+}
+
 /// One rendered Live log row: a collapsible section header, or a line.
 /// Live log geometry: elapsed column, level chip, header and line
 /// heights. One source, so height math and painting cannot drift.
@@ -411,12 +517,17 @@ struct App {
     sensors: Sensors,
     sensor_rx: Option<Receiver<Sensors>>,
     sensor_inflight: bool,
+    /// A real sensor sample has landed at least once. Before that,
+    /// diagnostics must not invent counter warnings from defaults.
+    sensors_ever_polled: bool,
     sensor_started: Option<Instant>,
     last_sensor_poll: Option<Instant>,
     /// When the vendor status source last answered. Older readings are
     /// labelled stale instead of being presented as live.
     /// Modal that already received its initial focus.
     modal_focused: Option<Modal>,
+    /// Tab press consumed for the modal this frame: Some(shift).
+    modal_tab: Option<bool>,
     /// Busy job description and whether its long-running warning fired.
     busy_job: &'static str,
     busy_warned: bool,
@@ -440,12 +551,23 @@ struct App {
     /// Debug demo seed active: sensor polling must not overwrite it.
     /// Only the debug-only seed sets this; release builds never do.
     demo_seed: bool,
-    update_status: String,
+    update_phase: UpdatePhase,
     update_release: Option<update::Release>,
+    /// Parsed release notes, cached with the release so the About
+    /// card never re-parses markdown per frame.
+    update_notes: Vec<update::NoteBlock>,
     update_rx: Option<Receiver<Result<update::Release, String>>>,
     update_manual: bool,
-    update_installing: bool,
-    update_install_rx: Option<Receiver<Result<(), String>>>,
+    /// This release was found by a manual check: banner shows even
+    /// when automatic checks are off, because the user just asked.
+    update_found_manually: bool,
+    update_install_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    update_progress_rx: Option<Receiver<update::UpdateProgress>>,
+    /// Installed exe waiting to be reopened (spawn failed once:
+    /// retry reopens, never re-downloads).
+    update_ready_exe: Option<std::path::PathBuf>,
+    /// First frame after an update confirms the new version works.
+    update_confirmed: bool,
     /// App logo texture (the shipped icon, embedded as raw RGBA).
     logo: egui::TextureHandle,
     /// Debug harness only: frames rendered and sensor samples landed, so a
@@ -482,7 +604,14 @@ fn text_list_matches(text: &str, saved: &[String]) -> bool {
 
 impl App {
     fn new(ctx: egui::Context, already_running: bool, hwnd: isize) -> Self {
-        let (state, state_notes) = platform::load_state();
+        // The already-running copy shows a minimal window only: it
+        // must not load/heal/write config or state under the first
+        // instance (last writer won against its saves).
+        let (state, state_notes) = if already_running {
+            (platform::AppState::default(), Vec::new())
+        } else {
+            platform::load_state()
+        };
         let theme_pref = ThemePreference::from_label(&state.theme);
         let live_speed = LiveUpdateSpeed::from_label(&state.live_update_speed);
         let theme_kind = theme_pref.resolve(platform::system_apps_use_light_theme());
@@ -498,7 +627,11 @@ impl App {
             ),
             egui::TextureOptions::LINEAR,
         );
-        let (cfg, notes) = platform::load_config();
+        let (cfg, notes) = if already_running {
+            (Config::default(), Vec::new())
+        } else {
+            platform::load_config()
+        };
         let mut app = App {
             ctx,
             hw: None,
@@ -555,9 +688,11 @@ impl App {
             sensors: Sensors::default(),
             sensor_rx: None,
             sensor_inflight: false,
+            sensors_ever_polled: false,
             sensor_started: None,
             last_sensor_poll: None,
             modal_focused: None,
+            modal_tab: None,
             busy_job: "",
             busy_warned: false,
             started: Instant::now(),
@@ -571,19 +706,24 @@ impl App {
             has_backup_cache: None,
             verify_expanded: false,
             demo_seed: false,
-            update_status: String::new(),
+            update_phase: UpdatePhase::Idle,
             update_release: None,
+            update_notes: Vec::new(),
             update_rx: None,
             update_manual: false,
-            update_installing: false,
+            update_found_manually: false,
             update_install_rx: None,
+            update_progress_rx: None,
+            update_ready_exe: None,
+            update_confirmed: false,
             logo,
             #[cfg(debug_assertions)]
             frame_count: 0,
             #[cfg(debug_assertions)]
             sample_count: 0,
         };
-        update::cleanup_old_exe();
+        // .old cleanup waits for the first rendered frame
+        // (confirm_update_started): until then it is the rollback.
         app.push_log(format!("{APP_NAME} {APP_VERSION} started."), LogLevel::Info);
         if app.reduced_motion {
             app.push_log(
@@ -660,6 +800,31 @@ impl App {
                 100
             };
             self.modal = Modal::CloseUnsaved;
+        }
+        // Proof render of the update banner / About card on request:
+        // generic notes in the real release format, phase selectable.
+        if std::env::var("AETHERMODE_DEMO_UPDATE").as_deref() == Ok("1") {
+            let notes = "## What's different since 0.3.1\n\n### Added\n\n- **Update banner** \u{2014} a new version is announced on the Dashboard with Update now, What's new and Later.\n- **Rendered release notes** \u{2014} headings, sections and bold leads, never raw markdown.\n\n### Changed\n\n- **Download progress** \u{2014} real megabytes and percent while the update downloads, then verifying and reopening.\n\n### Fixed\n\n- **Update reopen** \u{2014} the updated copy waits for the old window to close instead of landing on already running.\n";
+            self.update_notes = update::parse_notes(notes);
+            self.update_release = Some(update::Release {
+                version: "0.3.2".into(),
+                notes: notes.into(),
+                html_url: update::RELEASES_PAGE.into(),
+                asset: Some(update::ReleaseAsset {
+                    name: "AetherMode.exe".into(),
+                    url: "https://github.com/iK4w4/AetherMode/releases".into(),
+                    size: 7_200_000,
+                    sha256: None,
+                }),
+            });
+            self.update_phase = match std::env::var("AETHERMODE_DEMO_UPDATE_PHASE").as_deref() {
+                Ok("downloading") => UpdatePhase::Downloading {
+                    done: 4_400_000,
+                    total: 7_200_000,
+                },
+                Ok("failed") => UpdatePhase::Failed("no answer from GitHub (offline?)".into()),
+                _ => UpdatePhase::Available,
+            };
         }
         // Proof renders of the unsaved dot / save bar on request.
         if std::env::var("AETHERMODE_DEMO_DIRTY").as_deref() == Ok("1") {
@@ -764,7 +929,7 @@ impl App {
                 cpu_load_percent: Some(5.0),
                 gpu_load_percent: Some(72.0),
                 gpu_display_percent: Some(9.0),
-                gpu_discrete_percent: Some(72.0),
+                gpu_other_percent: Some(72.0),
                 ram_used_percent: Some(62.0),
                 ram_used_gb: Some(19.9),
                 ram_total_gb: Some(32.0),
@@ -908,7 +1073,7 @@ impl App {
                 cpu_load_percent: Some(18.0),
                 gpu_load_percent: Some(72.0),
                 gpu_display_percent: Some(9.0),
-                gpu_discrete_percent: Some(72.0),
+                gpu_other_percent: Some(72.0),
                 ram_used_percent: Some(44.0),
                 ram_used_gb: Some(14.1),
                 ram_total_gb: Some(32.0),
@@ -1125,15 +1290,15 @@ impl App {
                         self.cpu_load_samples.push(t, l);
                     }
                     self.sensors = sensors;
+                    self.sensors_ever_polled = true;
                     let sensors = &self.sensors;
                     // Keep the header/dashboard battery facts fresh too.
                     if let Some(hw) = &mut self.hw {
-                        if sensors.battery_percent.is_some() {
-                            hw.battery_percent = sensors.battery_percent;
-                        }
-                        if sensors.on_ac.is_some() {
-                            hw.on_ac = sensors.on_ac;
-                        }
+                        // Unconditional: an unknown reading replaces
+                        // the old one instead of leaving a stale
+                        // percent presented as current.
+                        hw.battery_percent = sensors.battery_percent;
+                        hw.on_ac = sensors.on_ac;
                         hw.discharge_watts = sensors.discharge_watts;
                         hw.charge_watts = sensors.charge_watts;
                     }
@@ -1225,6 +1390,9 @@ impl App {
     }
 
     fn reload_settings_from_file(&mut self) {
+        if self.update_phase.busy() {
+            return;
+        }
         let (cfg, notes) = platform::load_config();
         self.cfg = cfg;
         self.saved_cfg = self.cfg.clone();
@@ -1259,6 +1427,14 @@ impl App {
         platform::save_config(&self.cfg)?;
         self.saved_cfg = self.cfg.clone();
         Ok(corrections)
+    }
+
+    fn save_settings_if_dirty(&mut self) -> Result<Vec<String>, String> {
+        if self.settings_dirty() {
+            self.save_settings()
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Save with the same words everywhere: the Settings save bar and
@@ -1302,12 +1478,13 @@ impl App {
     }
 
     fn apply(&mut self, mode: Mode) {
-        if self.busy || self.detecting {
+        if self.busy || self.detecting || self.update_phase.busy() {
             return;
         }
-        // Apply always saves the current settings first, so what is on
-        // screen is what gets applied.
-        match self.save_settings() {
+        // Apply saves dirty settings first, so what is on screen is
+        // what gets applied. Clean settings skip the write: a locked
+        // or read-only config must not block applying valid values.
+        match self.save_settings_if_dirty() {
             Ok(corrections) => {
                 for c in corrections {
                     self.push_log(format!("Settings corrected: {c}"), LogLevel::Warn);
@@ -1346,12 +1523,12 @@ impl App {
     }
 
     fn drift_async(&mut self) {
-        if self.busy || self.detecting {
+        if self.busy || self.detecting || self.update_phase.busy() {
             return;
         }
-        // Same rules as Apply: save first, so drift never reports
-        // against stale or unsaved settings.
-        match self.save_settings() {
+        // Same rules as Apply: save dirty settings first, so drift
+        // never reports against stale or unsaved settings.
+        match self.save_settings_if_dirty() {
             Ok(corrections) => {
                 for c in corrections {
                     self.push_log(format!("Settings corrected: {c}"), LogLevel::Warn);
@@ -1377,7 +1554,7 @@ impl App {
     }
 
     fn rollback_async(&mut self) {
-        if self.busy || self.detecting {
+        if self.busy || self.detecting || self.update_phase.busy() {
             return;
         }
         self.busy = true;
@@ -1394,12 +1571,12 @@ impl App {
     }
 
     fn check_updates(&mut self, manual: bool) {
-        if self.update_rx.is_some() || self.update_installing {
+        if self.update_rx.is_some() || self.update_phase.busy() {
             return;
         }
         self.update_manual = manual;
         if manual {
-            self.update_status = "Checking GitHub...".into();
+            self.update_phase = UpdatePhase::Checking;
         }
         let (tx, rx) = channel();
         self.update_rx = Some(rx);
@@ -1410,17 +1587,77 @@ impl App {
         });
     }
 
-    fn poll_update(&mut self) {
+    /// Banner shows once per version (Later dismisses that version),
+    /// badge stays while a release waits. Checks off = no nag,
+    /// unless the user just checked by hand.
+    fn update_banner_shows(&self) -> bool {
+        update::update_banner_visible(
+            self.update_release.as_ref().map(|r| r.version.as_str()),
+            &self.state.update_dismissed_version,
+            self.cfg.check_updates,
+            self.update_found_manually,
+        ) && !matches!(
+            self.update_phase,
+            UpdatePhase::Restarting | UpdatePhase::Failed(_)
+        )
+    }
+
+    fn dismiss_update(&mut self) {
+        if let Some(version) = self.update_release.as_ref().map(|r| r.version.clone()) {
+            self.state.update_dismissed_version = version;
+            self.save_state_logged();
+            self.push_log(
+                format!(
+                    "Update {} postponed. It stays in About when you want it.",
+                    self.state.update_dismissed_version
+                ),
+                LogLevel::Info,
+            );
+        }
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        // Download progress: drain to the latest, repaint on change.
+        if let Some(rx) = &self.update_progress_rx {
+            let mut latest = None;
+            while let Ok(progress) = rx.try_recv() {
+                latest = Some(progress);
+            }
+            if let Some(progress) = latest {
+                self.update_phase = match progress {
+                    update::UpdateProgress::Downloading { done, total } => {
+                        UpdatePhase::Downloading { done, total }
+                    }
+                    update::UpdateProgress::Verifying => UpdatePhase::Verifying,
+                    update::UpdateProgress::Installing => UpdatePhase::Installing,
+                };
+                ctx.request_repaint();
+            }
+        }
         if let Some(rx) = &self.update_install_rx {
-            if let Ok(Err(e)) = rx.try_recv() {
-                self.update_install_rx = None;
-                self.update_installing = false;
-                self.update_status = format!("Update failed: {e}. Nothing was changed.");
-                self.push_log(
-                    format!("Update failed: {e}. Nothing was changed."),
-                    LogLevel::Error,
-                );
-                self.toast("Update failed. Nothing was changed.".into(), false);
+            match rx.try_recv() {
+                Ok(Ok(exe)) => {
+                    self.update_install_rx = None;
+                    self.update_progress_rx = None;
+                    self.update_ready_exe = Some(exe);
+                    self.reopen_updated(ctx);
+                }
+                Ok(Err(e)) => {
+                    self.update_install_rx = None;
+                    self.update_progress_rx = None;
+                    self.update_phase = UpdatePhase::Failed(e.clone());
+                    self.push_log(format!("Update failed: {e}."), LogLevel::Error);
+                    self.toast("Update failed. See About for the reason.".into(), false);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_install_rx = None;
+                    self.update_progress_rx = None;
+                    if self.update_phase.busy() {
+                        self.update_phase =
+                            UpdatePhase::Failed("the update task stopped unexpectedly".into());
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
         let Some(rx) = &self.update_rx else { return };
@@ -1428,19 +1665,30 @@ impl App {
             Ok(Ok(release)) => {
                 self.update_rx = None;
                 if update::is_newer(&release.version, APP_VERSION) {
-                    self.update_status = format!("Version {} is available.", release.version);
+                    self.update_found_manually = self.update_manual;
+                    self.update_phase = UpdatePhase::Available;
                     self.push_log(
                         format!(
-                            "Update available: {} (you have {}). Open About to install.",
+                            "Update available: {} (you have {}). Banner and About can install it.",
                             release.version, APP_VERSION
                         ),
                         LogLevel::Info,
                     );
-                    self.toast(format!("Update {} available.", release.version), true);
+                    // Notify visibly: toast now, banner on Dashboard,
+                    // badge on About, status line until dismissed.
+                    self.toast(
+                        format!(
+                            "Update {} available. See the banner or About.",
+                            release.version
+                        ),
+                        true,
+                    );
+                    self.update_notes = update::parse_notes(&release.notes);
                     self.update_release = Some(release);
                 } else {
-                    self.update_status = format!("You are on the latest version ({APP_VERSION}).");
+                    self.update_phase = UpdatePhase::UpToDate;
                     self.update_release = None;
+                    self.update_notes.clear();
                     if self.update_manual {
                         self.toast("Already on the latest version.".into(), true);
                     }
@@ -1449,8 +1697,13 @@ impl App {
             Ok(Err(e)) => {
                 self.update_rx = None;
                 // Startup check fails quietly (offline, no release yet):
-                // a log note only, never a Problem. Manual check reports.
-                self.update_status = format!("Update check: {e}.");
+                // a log note only, never a Problem. Manual check reports
+                // with its reason and stays retryable from About.
+                self.update_phase = if self.update_manual {
+                    UpdatePhase::Failed(format!("check failed: {e}"))
+                } else {
+                    UpdatePhase::Idle
+                };
                 self.push_log(format!("Update check: {e}."), LogLevel::Info);
                 if self.update_manual {
                     self.toast(format!("Update check failed: {e}"), false);
@@ -1458,39 +1711,114 @@ impl App {
             }
             Err(TryRecvError::Disconnected) => {
                 self.update_rx = None;
+                if self.update_phase == UpdatePhase::Checking {
+                    self.update_phase = UpdatePhase::Idle;
+                }
             }
             Err(TryRecvError::Empty) => {}
         }
     }
 
+    /// Installed: reopen the new exe, then close this window cleanly
+    /// from the UI thread. The new copy waits for the single-instance
+    /// mutex, so it can never land on "already running". A failed
+    /// spawn keeps this window open with a retry that only reopens.
+    fn reopen_updated(&mut self, ctx: &egui::Context) {
+        let Some(exe) = self.update_ready_exe.clone() else {
+            return;
+        };
+        // Settings edited while the download ran are saved before
+        // this window closes; a failed save keeps it open with a
+        // retry that only reopens.
+        if !self.save_before_exit() {
+            self.update_phase = UpdatePhase::Failed(
+                "the update is installed, but unsaved settings could not be saved; fix that, then retry to reopen".into(),
+            );
+            return;
+        }
+        match update::relaunch_updated(&exe) {
+            Ok(()) => {
+                self.update_phase = UpdatePhase::Restarting;
+                self.push_log(
+                    "Update installed. Reopening the updated app.".into(),
+                    LogLevel::Ok,
+                );
+                self.close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.update_phase = UpdatePhase::Failed(format!(
+                    "{e}. The update is installed on disk; reopen AetherMode to use it"
+                ));
+                self.toast(
+                    "Update installed, reopen failed. Retry in About.".into(),
+                    false,
+                );
+            }
+        }
+    }
+
     fn install_update(&mut self) {
+        // Retry after a failed reopen only reopens; no re-download.
+        if self.update_ready_exe.is_some() {
+            let ctx = self.ctx.clone();
+            self.reopen_updated(&ctx);
+            return;
+        }
         let Some(release) = self.update_release.clone() else {
             return;
         };
-        if self.update_installing || self.busy {
+        if self.update_phase.busy() || self.busy {
             return;
         }
+        let Some(asset) = release.asset.clone() else {
+            self.toast(
+                "This release has no AetherMode.exe to install. Use View release to download it by hand.".into(),
+                false,
+            );
+            return;
+        };
         // Installing restarts the app: save first, never lose edits.
         if !self.save_before_exit() {
             return;
         }
-        self.update_installing = true;
-        self.update_status = format!("Downloading {}...", release.version);
+        self.update_phase = UpdatePhase::Downloading {
+            done: 0,
+            total: asset.size,
+        };
         let (tx, rx) = channel();
         self.update_install_rx = Some(rx);
+        let (ptx, prx) = channel();
+        self.update_progress_rx = Some(prx);
         let ctx = self.ctx.clone();
-        std::thread::spawn(move || match update::download_and_install(&release) {
-            Ok(exe) => {
-                let _ = std::process::Command::new(&exe).spawn();
-                std::process::exit(0);
-            }
-            Err(e) => {
-                let _ = tx.send(Err(e));
-                ctx.request_repaint();
-            }
+        std::thread::spawn(move || {
+            let pctx = ctx.clone();
+            let mut last_pct = u64::MAX;
+            let result = update::download_and_install_progress(&release, &mut |progress| {
+                // Coalesce byte progress to whole percents so the UI
+                // channel never floods on a fast connection.
+                let send = match progress {
+                    update::UpdateProgress::Downloading { done, total } if total > 0 => {
+                        let pct = done.saturating_mul(100) / total;
+                        if pct != last_pct {
+                            last_pct = pct;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                if send {
+                    let _ = ptx.send(progress);
+                    pctx.request_repaint();
+                }
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
         });
         self.push_log(
-            "Update download started. The app restarts when it is installed.".into(),
+            "Update download started. It installs and reopens when verified.".into(),
             LogLevel::Info,
         );
     }
@@ -1571,7 +1899,7 @@ impl App {
                         // good, even after a later rollback.
                         self.state.guide_done = true;
                         self.guide_reshown = false;
-                        platform::save_state(&self.state);
+                        self.save_state_logged();
                     }
                     self.toast(report.headline(), ok);
                     self.verify_expanded = false;
@@ -1635,7 +1963,7 @@ impl App {
                             self.toast("Rollback complete.".into(), true);
                             self.state.last_mode = None;
                             self.state.last_apply_time.clear();
-                            platform::save_state(&self.state);
+                            self.save_state_logged();
                         }
                         Err(e) => {
                             self.push_log(e.clone(), LogLevel::Error);
@@ -1684,7 +2012,7 @@ impl App {
     fn set_theme_pref(&mut self, pref: ThemePreference) {
         self.theme_pref = pref;
         self.state.theme = pref.label().into();
-        platform::save_state(&self.state);
+        self.save_state_logged();
         self.apply_theme_kind(pref.resolve(platform::system_apps_use_light_theme()));
     }
 
@@ -1694,7 +2022,7 @@ impl App {
         }
         self.live_speed = speed;
         self.state.live_update_speed = speed.label().into();
-        platform::save_state(&self.state);
+        self.save_state_logged();
         // Resuming reads at once instead of waiting out the old
         // interval; pausing lets an in-flight reading land, then the
         // poll chain stops arming wake-ups.
@@ -1901,11 +2229,26 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
             if !tile.chips.is_empty() {
                 let mut x = r.left();
                 let y = r.bottom() - theme::H_PILL;
-                for text in &tile.chips {
+                for (ci, text) in tile.chips.iter().enumerate() {
                     let font = theme::font_id(F::Med, 11.5);
                     let tw = theme::text_width(ui, text, font.clone());
                     let w = tw + G3;
-                    if x + w > r.right() {
+                    // Reserve room for a +N chip: overflow is named,
+                    // never silently dropped.
+                    let remaining = tile.chips.len() - ci;
+                    let reserve = if remaining > 1 { 40.0 } else { 0.0 };
+                    if x + w + reserve > r.right() {
+                        let more = format!("+{remaining}");
+                        let mw = theme::text_width(ui, &more, font.clone()) + G3;
+                        if x + mw <= r.right() {
+                            let rect = egui::Rect::from_min_size(
+                                egui::Pos2::new(x, y),
+                                egui::vec2(mw, theme::H_PILL),
+                            );
+                            painter.rect_filled(rect, 12.0, p.raised);
+                            painter.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, p.border));
+                            theme::paint_centered(painter, rect.center(), &more, font, p.dim);
+                        }
                         break;
                     }
                     let rect = egui::Rect::from_min_size(
@@ -2215,10 +2558,43 @@ impl eframe::App for App {
             self.already_running_ui(ctx);
             return;
         }
+        if self.modal != Modal::None {
+            // Arrow keys move focus spatially in egui; behind a
+            // modal that would reach background controls. Modal
+            // buttons need Tab/Enter/Esc only, so arrows stop here.
+            // Tab is consumed too and handed to the modal: egui's
+            // own Tab movement fought the manual trap and made
+            // Confirm/Discard unreachable.
+            self.modal_tab = ctx.input_mut(|i| {
+                for key in [
+                    egui::Key::ArrowUp,
+                    egui::Key::ArrowDown,
+                    egui::Key::ArrowLeft,
+                    egui::Key::ArrowRight,
+                ] {
+                    i.consume_key(egui::Modifiers::NONE, key);
+                }
+                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+                    Some(true)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+        } else {
+            self.modal_tab = None;
+        }
+        if !self.update_confirmed {
+            // First rendered frame: if this copy came from an update,
+            // it works — clear the pending marker and the old exe.
+            self.update_confirmed = true;
+            update::confirm_update_started();
+        }
         self.poll();
         self.follow_reduced_motion(ctx);
         self.follow_system_theme(ctx);
-        self.poll_update();
+        self.poll_update(ctx);
         self.poll_sensors(ctx);
         #[cfg(debug_assertions)]
         {
@@ -2238,7 +2614,13 @@ impl eframe::App for App {
         // settings asks Save / Don't save / Cancel, so neither a
         // half-applied mode nor unsaved work is lost silently.
         if ctx.input(|i| i.viewport().close_requested()) {
-            match close_action(self.busy, self.settings_dirty(), self.close_confirmed) {
+            match close_action(
+                self.busy,
+                self.settings_dirty(),
+                self.close_confirmed,
+                self.update_phase.busy(),
+                self.update_phase.installing(),
+            ) {
                 CloseAction::AskBusy => {
                     self.modal = Modal::CloseBusy;
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2246,6 +2628,13 @@ impl eframe::App for App {
                 CloseAction::AskUnsaved => {
                     self.modal = Modal::CloseUnsaved;
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                CloseAction::BlockUpdate => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.toast(
+                        "Update is installing. Wait for it to finish before closing.".into(),
+                        false,
+                    );
                 }
                 CloseAction::Allow => {}
             }
@@ -2388,6 +2777,15 @@ impl App {
 
     /// Single page-switch path for sidebar clicks and keyboard
     /// shortcuts, so first-run and saved-page state stay identical.
+    fn save_state_logged(&mut self) {
+        if let Err(e) = platform::save_state(&self.state) {
+            self.push_log(
+                format!("Saved state could not be written: {e}"),
+                LogLevel::Warn,
+            );
+        }
+    }
+
     fn go_to_tab(&mut self, tab: Tab) {
         self.tab = tab;
         if tab != Tab::Scan && self.first_run {
@@ -2395,7 +2793,7 @@ impl App {
             self.state.scan_seen = true;
         }
         self.state.tab = tab.id_label().into();
-        platform::save_state(&self.state);
+        self.save_state_logged();
     }
 
     /// One refresh path for F5 and Ctrl+R, matching the Re-scan
@@ -2593,12 +2991,33 @@ impl App {
                         Tab::About => icons::INFO,
                     };
                     let unsaved = tab == Tab::Settings && settings_unsaved;
-                    let resp = theme::nav_row(ui, &p, glyph, tab.title(), self.tab == tab, unsaved)
+                    let update_waiting = tab == Tab::About
+                        && update::update_badge_visible(
+                            self.update_release.as_ref().map(|r| r.version.as_str()),
+                        );
+                    let badge = if unsaved {
+                        Some(p.warning)
+                    } else if update_waiting {
+                        Some(p.accent)
+                    } else {
+                        None
+                    };
+                    let resp = theme::nav_row(ui, &p, glyph, tab.title(), self.tab == tab, badge)
                         .on_hover_text(if unsaved {
                             format!(
                                 "{} ({}) \u{b7} unsaved changes \u{b7} Ctrl+S saves",
                                 tab.title(),
                                 tab.shortcut()
+                            )
+                        } else if update_waiting {
+                            format!(
+                                "{} ({}) \u{b7} update {} available",
+                                tab.title(),
+                                tab.shortcut(),
+                                self.update_release
+                                    .as_ref()
+                                    .map(|r| r.version.as_str())
+                                    .unwrap_or("")
                             )
                         } else {
                             format!("{} ({})", tab.title(), tab.shortcut())
@@ -2879,6 +3298,31 @@ impl App {
                 );
                 let (dot, text) = if self.busy {
                     (p.accent, self.progress_label.clone())
+                } else if self.update_phase.busy() {
+                    (
+                        p.accent,
+                        self.update_phase.label(
+                            self.update_release.as_ref().map(|r| r.version.as_str()),
+                        ),
+                    )
+                } else if matches!(self.update_phase, UpdatePhase::Failed(_)) {
+                    (
+                        p.danger,
+                        self.update_phase.label(
+                            self.update_release.as_ref().map(|r| r.version.as_str()),
+                        ),
+                    )
+                } else if self.update_banner_shows() {
+                    (
+                        p.accent,
+                        format!(
+                            "Update {} available \u{b7} you have {APP_VERSION}. Install from the banner or About.",
+                            self.update_release
+                                .as_ref()
+                                .map(|r| r.version.as_str())
+                                .unwrap_or("")
+                        ),
+                    )
                 } else if let Some(t) = &self.toast {
                     (if t.ok { p.success } else { p.danger }, t.text.clone())
                 } else if self.detecting {
@@ -2972,13 +3416,14 @@ impl App {
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context) {
+        let update_busy = self.update_phase.busy();
         let stale = match self.modal {
             Modal::MaxOnBattery => {
-                self.busy || self.hw.as_ref().map(|h| h.on_ac) != Some(Some(false))
+                self.busy || update_busy || self.hw.as_ref().map(|h| h.on_ac) != Some(Some(false))
             }
-            Modal::Rollback => self.busy || !self.has_backup(),
-            Modal::Reset | Modal::ReloadSettings => self.busy,
-            Modal::CloseBusy => !self.busy,
+            Modal::Rollback => self.busy || update_busy || !self.has_backup(),
+            Modal::Reset | Modal::ReloadSettings => self.busy || update_busy,
+            Modal::CloseBusy => !self.busy && !update_busy,
             Modal::CloseUnsaved => self.busy || !self.settings_dirty(),
             Modal::Shortcuts => false,
             Modal::None => false,
@@ -3026,6 +3471,12 @@ impl App {
                 "Apply Maximum anyway",
                 BtnKind::Primary,
             ),
+            Modal::CloseBusy if !self.busy && self.update_phase.busy() => (
+                "Update still running",
+                "An update is downloading right now. Closing now cancels it; nothing is installed until the download verifies. Wait for it to finish, or close anyway.".to_string(),
+                "Close anyway",
+                BtnKind::DangerFilled,
+            ),
             Modal::CloseBusy => (
                 "Apply still running",
                 "A mode is being applied right now. Closing now can leave settings half-applied. Wait for it to finish, or close anyway.".to_string(),
@@ -3055,6 +3506,7 @@ impl App {
         let mut close_modal = false;
         let mut confirmed = false;
         let mut discard_close = false;
+        let tab_press = self.modal_tab.take();
         // Width is fixed, height follows the body. fixed_size(420, 0) would
         // set max_size.y = 0, and the window's inner rect is clamped to that,
         // clipping the dialog body on its first frame.
@@ -3112,6 +3564,10 @@ impl App {
                         if close.clicked() {
                             close_modal = true;
                         }
+                        // Tab trap: one button, focus stays on it.
+                        if tab_press.is_some() {
+                            close.request_focus();
+                        }
                         return;
                     }
                     if self.modal == Modal::CloseUnsaved {
@@ -3164,22 +3620,20 @@ impl App {
                         if cancel.clicked() {
                             close_modal = true;
                         }
-                        if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            if shift {
-                                if save.has_focus() {
-                                    cancel.request_focus();
-                                } else if discard.has_focus() {
-                                    save.request_focus();
-                                } else {
-                                    discard.request_focus();
-                                }
+                        if let Some(shift) = tab_press {
+                            let focused = if save.has_focus() {
+                                Some(0)
+                            } else if discard.has_focus() {
+                                Some(1)
                             } else if cancel.has_focus() {
-                                save.request_focus();
-                            } else if save.has_focus() {
-                                discard.request_focus();
+                                Some(2)
                             } else {
-                                cancel.request_focus();
+                                None
+                            };
+                            match modal_tab_target(focused, 3, shift) {
+                                0 => save.request_focus(),
+                                1 => discard.request_focus(),
+                                _ => cancel.request_focus(),
                             }
                         }
                         return;
@@ -3203,8 +3657,15 @@ impl App {
                         confirmed = true;
                         close_modal = true;
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
-                        if confirm.has_focus() {
+                    if let Some(shift) = tab_press {
+                        let focused = if cancel.has_focus() {
+                            Some(0)
+                        } else if confirm.has_focus() {
+                            Some(1)
+                        } else {
+                            None
+                        };
+                        if modal_tab_target(focused, 2, shift) == 0 {
                             cancel.request_focus();
                         } else {
                             confirm.request_focus();
@@ -3359,7 +3820,7 @@ impl App {
                     {
                         self.state.guide_done = true;
                         self.guide_reshown = false;
-                        platform::save_state(&self.state);
+                        self.save_state_logged();
                     }
                 });
             });
@@ -3844,7 +4305,8 @@ impl App {
         ui.add_space(G3);
         let max_rows = mode_plan(&hw, &self.cfg, Mode::Maximum);
         let eff_rows = mode_plan(&hw, &self.cfg, Mode::Efficient);
-        let plan_h = PAD_CARD * 2.0 + 52.0 + G3 + max_rows.len() as f32 * 36.0 + G2;
+        let plan_h =
+            PAD_CARD * 2.0 + 52.0 + G3 + max_rows.len().max(eff_rows.len()) as f32 * 36.0 + G2;
         if width >= 980.0 {
             two_card_row(
                 ui,
@@ -3916,7 +4378,7 @@ impl App {
                     &p,
                     icons::LIST_BULLETS,
                     "Power plans",
-                    "New plan per mode. Your old plan stays for rollback.",
+                    "One Maximum, one Efficient. Duplicates are removed on apply.",
                 );
                 ui.add_space(G3);
                 if chips.is_empty() {
@@ -3949,6 +4411,20 @@ impl App {
                             }
                         }
                     });
+                    let duplicate_mode_plans = chips.iter().any(|chip| {
+                        chip.count > 1
+                            && (chip.name == Mode::Maximum.plan_name()
+                                || chip.name == Mode::Efficient.plan_name())
+                    });
+                    if duplicate_mode_plans {
+                        ui.add_space(G2);
+                        ui.label(theme::rt(
+                            "Duplicate mode plans found. Applying a mode removes the extras and keeps one of each.",
+                            F::Med,
+                            12.5,
+                            p.warning,
+                        ));
+                    }
                 }
             } else {
                 theme::card_title(
@@ -4066,11 +4542,8 @@ impl App {
             )
             .clicked()
             {
-                self.tab = Tab::Dashboard;
+                self.go_to_tab(Tab::Dashboard);
                 ui.ctx().request_repaint();
-                self.first_run = false;
-                self.state.scan_seen = true;
-                platform::save_state(&self.state);
             }
             ui.label(theme::rt(
                 "Nothing changes until you press Apply.",
@@ -4079,6 +4552,177 @@ impl App {
                 p.faint,
             ));
         });
+    }
+
+    /// Update banner on the Dashboard: the notification the old
+    /// build never gave. One row, version both ways, Update now /
+    /// What's new / Later. Later dismisses this version only; the
+    /// About badge stays.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.update_banner_shows() {
+            return;
+        }
+        let p = self.pal;
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        let busy = self.update_phase.busy();
+        theme::card(ui, &p, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
+                ui.label(theme::icon_rt(icons::ARROW_CIRCLE_UP, false, 26.0, p.accent_text));
+                ui.vertical(|ui| {
+                    ui.label(theme::rt(
+                        format!("Update {} available", release.version),
+                        F::Sb,
+                        16.0,
+                        p.text,
+                    ));
+                    ui.label(theme::rt(
+                        if release.asset.is_some() {
+                            format!(
+                                "You have {APP_VERSION}. Downloads, verifies, installs and reopens by itself."
+                            )
+                        } else {
+                            format!(
+                                "You have {APP_VERSION}. This release has no AetherMode.exe to install; download it from the release page."
+                            )
+                        },
+                        F::Reg,
+                        12.5,
+                        p.dim,
+                    ));
+                });
+            });
+            if busy {
+                ui.add_space(G3);
+                let frac = match self.update_phase {
+                    UpdatePhase::Downloading { done, total } if total > 0 => {
+                        done as f32 / total as f32
+                    }
+                    _ => 1.0,
+                };
+                theme::progress_bar(ui, &p, frac, p.accent);
+                ui.add_space(G2);
+                ui.label(theme::rt(
+                    self.update_phase.label(Some(&release.version)),
+                    F::Reg,
+                    12.5,
+                    p.dim,
+                ));
+            } else {
+                ui.add_space(G3);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Primary,
+                        Some(icons::DOWNLOAD_SIMPLE),
+                        "Update now",
+                        0.0,
+                        H_CTRL,
+                        !self.busy && release.asset.is_some(),
+                    )
+                    .clicked()
+                    {
+                        self.install_update();
+                    }
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::INFO),
+                        "What's new",
+                        0.0,
+                        H_CTRL,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.go_to_tab(Tab::About);
+                    }
+                    if theme::button(ui, &p, BtnKind::Ghost, "Later", 0.0, H_CTRL, true).clicked() {
+                        self.dismiss_update();
+                    }
+                });
+            }
+        });
+        ui.add_space(G4);
+    }
+
+    /// Release notes rendered as styled text: headings, section
+    /// labels, bullets with bold leads. Raw markdown never reaches
+    /// the screen.
+    /// Notes box height from content, clamped: short notes get no
+    /// dead space, long notes scroll inside 300 px.
+    fn update_notes_height(&self, width: f32) -> f32 {
+        let chars_per_line = (width / 6.6).clamp(40.0, 220.0);
+        let mut h = 0.0f32;
+        for block in &self.update_notes {
+            h += match block {
+                update::NoteBlock::Heading(_) => 30.0,
+                update::NoteBlock::Section(_) => 32.0,
+                update::NoteBlock::Bullet(spans) | update::NoteBlock::Para(spans) => {
+                    let chars: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+                    let lines = (chars as f32 / chars_per_line).ceil().max(1.0);
+                    lines * 19.0 + 6.0
+                }
+            };
+        }
+        h.clamp(90.0, 300.0)
+    }
+
+    fn release_notes_ui(&self, ui: &mut egui::Ui, p: &Palette) {
+        let wrap_w = (ui.available_width() - G5).max(0.0);
+        let span_job = |spans: &[update::NoteSpan], size: f32| {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = wrap_w;
+            for span in spans {
+                let (kind, color) = if span.bold {
+                    (F::Sb, p.text)
+                } else if span.code {
+                    (F::Mono, p.accent_text)
+                } else {
+                    (F::Reg, p.dim)
+                };
+                job.append(
+                    &span.text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: theme::font_id(kind, size),
+                        color,
+                        ..Default::default()
+                    },
+                );
+            }
+            job
+        };
+        for block in &self.update_notes {
+            match block {
+                update::NoteBlock::Heading(text) => {
+                    ui.label(theme::rt(text.clone(), F::Sb, 15.0, p.text));
+                    ui.add_space(G2);
+                }
+                update::NoteBlock::Section(text) => {
+                    ui.add_space(G2);
+                    ui.label(theme::rt(text.to_uppercase(), F::Sb, 11.5, p.accent_text));
+                    ui.add_space(G1);
+                }
+                update::NoteBlock::Bullet(spans) => {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                        ui.label(theme::rt("\u{2022}", F::Reg, 13.0, p.accent_text));
+                        ui.label(span_job(spans, 13.0));
+                    });
+                    ui.add_space(G1);
+                }
+                update::NoteBlock::Para(spans) => {
+                    ui.label(span_job(spans, 13.0));
+                    ui.add_space(G2);
+                }
+            }
+        }
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
@@ -4114,6 +4758,7 @@ impl App {
         let eff_lines = mode_card_lines(Mode::Efficient, desktop, hybrid, eff_hz, &self.cfg);
         let _ = portable;
 
+        self.update_banner(ui);
         self.first_apply_guide(ui);
 
         // ---- Two Mode Cards, side by side or stacked when narrow.
@@ -4262,7 +4907,8 @@ impl App {
         ui.add_space(G4);
 
         // ---- Full-width Apply, progress in place while busy.
-        let apply_enabled = !self.busy && !self.detecting && hw.is_some() && elevated;
+        let apply_enabled =
+            !self.busy && !self.detecting && !self.update_phase.busy() && hw.is_some() && elevated;
         let label = match self.target {
             Mode::Maximum => "Apply Maximum",
             Mode::Efficient => "Apply Efficient",
@@ -4321,7 +4967,7 @@ impl App {
                 btn_label,
                 btn_w,
                 H_CTRL_SM,
-                !self.busy,
+                !self.busy && !self.update_phase.busy(),
             )
             .clicked()
             {
@@ -4411,7 +5057,7 @@ impl App {
                 &format!("Check drift ({})", self.target.label()),
                 0.0,
                 H_CTRL,
-                !self.busy && !self.detecting,
+                !self.busy && !self.detecting && !self.update_phase.busy(),
             )
             .clicked()
             {
@@ -4427,7 +5073,7 @@ impl App {
                 "Roll back",
                 0.0,
                 H_CTRL,
-                !self.busy && !self.detecting && has_backup,
+                !self.busy && !self.detecting && !self.update_phase.busy() && has_backup,
             );
             let resp = if !has_backup {
                 resp.on_hover_text(
@@ -4457,7 +5103,7 @@ impl App {
             )
             .clicked()
             {
-                self.tab = Tab::Scan;
+                self.go_to_tab(Tab::Scan);
                 self.detect_async();
             }
         });
@@ -4562,7 +5208,7 @@ impl App {
                     self.log_filter.clear();
                     self.log_level_filter = None;
                     self.log_follow = false;
-                    self.tab = Tab::Log;
+                    self.go_to_tab(Tab::Log);
                 }
             }
         }
@@ -4629,7 +5275,11 @@ impl App {
                     Tile {
                         glyph: icons::MEMORY,
                         label: "RAM",
-                        value: format!("{} GB", h.ram_total_gb),
+                        value: if h.ram_total_gb > 0 {
+                            format!("{} GB", h.ram_total_gb)
+                        } else {
+                            "Unknown".into()
+                        },
                         detail: format!(
                             "{} sticks{}",
                             h.ram_sticks,
@@ -4685,8 +5335,10 @@ impl App {
                                 Some(false) => "On battery".into(),
                                 None => "Source unknown".into(),
                             }
-                        } else {
+                        } else if h.machine_kind() == ChassisKind::Desktop {
                             "Desktop".into()
+                        } else {
+                            "No battery detected".into()
                         },
                         warn: None,
                         chips: Vec::new(),
@@ -4975,34 +5627,59 @@ impl App {
                         .find(|g| is_integrated_gpu(g))
                         .map(|g| short_gpu_name(g));
                     if real.len() > 1 && discrete_name.is_some() {
-                        // Hybrid: count BOTH adapters. Discrete is the
-                        // headline (games run there); integrated in sub.
-                        // No discrete instances = asleep/idle: dash,
-                        // never a fake 0%.
+                        // Hybrid: count BOTH adapters. The raw split
+                        // is by display attachment, so identity is
+                        // mapped through which adapter drives the
+                        // display; when that cannot name both slots
+                        // the split is unknown and only the busiest
+                        // adapter is shown, never mislabelled.
                         let fmt_pct = |v: Option<f32>| {
                             v.map(|l| format!("{l:.0}%"))
                                 .unwrap_or_else(|| "\u{2014}".into())
                         };
-                        Gauge {
-                            label: "GPU LOAD".into(),
-                            value: format!(
-                                "{} / {}",
-                                fmt_pct(s.gpu_discrete_percent),
-                                fmt_pct(s.gpu_display_percent)
-                            ),
-                            sub: format!(
-                                "discrete {} \u{00b7} integrated {}",
-                                discrete_name.clone().unwrap_or_default(),
-                                integrated_name.clone().unwrap_or_else(|| "display".into())
-                            ),
-                            fraction: s
-                                .gpu_discrete_percent
-                                .map(|l| gauge_fraction(l, 0.0, 100.0)),
-                            color: if s.gpu_discrete_percent.is_some() {
-                                p.accent
-                            } else {
-                                p.faint
-                            },
+                        let (discrete_load, integrated_load, split_known) = gpu_split_presentation(
+                            &hw.as_ref().map(|h| h.gpus.clone()).unwrap_or_default(),
+                            &hw.as_ref()
+                                .map(|h| h.display_gpus.clone())
+                                .unwrap_or_default(),
+                            &s,
+                        );
+                        if split_known {
+                            Gauge {
+                                label: "GPU LOAD".into(),
+                                value: format!(
+                                    "{} / {}",
+                                    fmt_pct(discrete_load),
+                                    fmt_pct(integrated_load)
+                                ),
+                                sub: format!(
+                                    "discrete {} \u{00b7} integrated {}",
+                                    discrete_name.clone().unwrap_or_default(),
+                                    integrated_name.clone().unwrap_or_else(|| "display".into())
+                                ),
+                                fraction: discrete_load.map(|l| gauge_fraction(l, 0.0, 100.0)),
+                                color: if discrete_load.is_some() {
+                                    p.accent
+                                } else {
+                                    p.faint
+                                },
+                            }
+                        } else {
+                            Gauge {
+                                label: "GPU LOAD".into(),
+                                value: fmt_pct(s.gpu_load_percent),
+                                sub: format!(
+                                    "busiest adapter \u{00b7} split unknown ({} + {})",
+                                    discrete_name.clone().unwrap_or_default(),
+                                    integrated_name.clone().unwrap_or_else(|| "display".into())
+                                ),
+                                fraction: s.gpu_load_percent.map(|l| gauge_fraction(l, 0.0, 100.0)),
+                                color: if s.gpu_load_percent.is_some() {
+                                    p.accent
+                                } else {
+                                    p.faint
+                                },
+                            }
                         }
                     } else {
                         let featured = hw
@@ -5029,10 +5706,10 @@ impl App {
                             },
                             None => Gauge {
                                 label: "GPU".into(),
-                                value: "Active".into(),
+                                value: "Not measured".into(),
                                 sub: name,
                                 fraction: None,
-                                color: p.success,
+                                color: p.faint,
                             },
                         }
                     }
@@ -5083,7 +5760,8 @@ impl App {
                         color: match pct {
                             Some(b) if b <= 20 => p.danger,
                             Some(b) if b <= 40 => p.warning,
-                            _ => p.success,
+                            Some(_) => p.success,
+                            None => p.faint,
                         },
                     }
                 }
@@ -5107,7 +5785,7 @@ impl App {
                                 format!("{} \u{00d7} {}", h.display_width, h.display_height)
                             }
                             _ if hz_max > 0 => format!("Panel max {hz_max} Hz"),
-                            _ => "No battery (desktop)".into(),
+                            _ => "Display not reported".into(),
                         },
                         fraction: if hz > 0 && hz_max > 0 {
                             Some(gauge_fraction(hz as f32, 0.0, hz_max as f32))
@@ -5261,12 +5939,9 @@ impl App {
         } else {
             &self.cpu_load_samples
         };
-        let window_max = buffer
-            .points
-            .iter()
-            .filter(|(t, _)| *t >= now - GRAPH_WINDOW_SECS && *t <= now)
-            .map(|(_, v)| *v)
-            .fold(0.0f32, f32::max);
+        // Includes the interpolated left edge the line draws, so
+        // the axis never clips its own first segment.
+        let window_max = graph_window_max(buffer, now, GRAPH_WINDOW_SECS);
         let real_in_window = buffer
             .points
             .iter()
@@ -5278,11 +5953,35 @@ impl App {
             self.graph_scale_cpu.update(window_max, dt)
         };
         let graph_pts = if real_in_window >= 2 {
-            smooth_series(&graph_points(buffer, now, GRAPH_WINDOW_SECS, axis_hi), 240)
+            smooth_series(
+                &graph_points_hold(
+                    buffer,
+                    now,
+                    GRAPH_WINDOW_SECS,
+                    axis_hi,
+                    self.live_speed
+                        .cadence()
+                        .map(|d| d.as_secs_f64() + 0.5)
+                        .unwrap_or(1.0),
+                ),
+                240,
+            )
         } else {
             Vec::new()
         };
         let last_value = buffer.last();
+        // A sample older than two cadences is Last, never Now.
+        let last_stale = buffer
+            .last_point()
+            .map(|(t, _)| {
+                now - t
+                    > self
+                        .live_speed
+                        .cadence()
+                        .map(|d| d.as_secs_f64() * 2.0 + 1.0)
+                        .unwrap_or(3.0)
+            })
+            .unwrap_or(false);
         let graph_h = H_GRAPH_CARD;
 
         // Verified rows from report + drift, cached: at animation
@@ -5393,10 +6092,16 @@ impl App {
             );
             let now_label = match last_value {
                 Some(v) if unit == "%" => {
-                    format!("{} {v:.1}%", if paused { "Last" } else { "Now" })
+                    format!(
+                        "{} {v:.1}%",
+                        if paused || last_stale { "Last" } else { "Now" }
+                    )
                 }
                 Some(v) if !unit.is_empty() => {
-                    format!("{} {v:.1} {unit}", if paused { "Last" } else { "Now" })
+                    format!(
+                        "{} {v:.1} {unit}",
+                        if paused || last_stale { "Last" } else { "Now" }
+                    )
                 }
                 _ if paused => "Paused".to_string(),
                 _ => "Collecting".to_string(),
@@ -5525,17 +6230,22 @@ impl App {
                 p.text,
             );
             // Header badge only when true.
-            let badge_text = match &self.last_report {
-                Some(r) if r.verify_checked > 0 && r.verify_ok == r.verify_checked => Some((
-                    format!("{}/{} passed", r.verify_ok, r.verify_checked),
-                    p.success,
-                )),
-                Some(r) if r.verify_checked > 0 => Some((
-                    format!("{}/{} passed", r.verify_ok, r.verify_checked),
-                    p.warning,
-                )),
-                _ if drift_bad > 0 => Some((format!("{drift_bad} drift"), p.warning)),
-                _ => None,
+            // Drift wins the badge: a green passed count above red
+            // drift rows would be the wrong skim read.
+            let badge_text = if drift_bad > 0 {
+                Some((format!("{drift_bad} drift"), p.warning))
+            } else {
+                match &self.last_report {
+                    Some(r) if r.verify_checked > 0 && r.verify_ok == r.verify_checked => Some((
+                        format!("{}/{} passed", r.verify_ok, r.verify_checked),
+                        p.success,
+                    )),
+                    Some(r) if r.verify_checked > 0 => Some((
+                        format!("{}/{} passed", r.verify_ok, r.verify_checked),
+                        p.warning,
+                    )),
+                    _ => None,
+                }
             };
             if let Some((text, color)) = badge_text {
                 let font = theme::font_id(F::Sb, 11.0);
@@ -5822,8 +6532,13 @@ impl App {
             }
             // Row heights from text length only (mono font): exact
             // enough for wrap counts, zero text layout per rebuild.
-            let char_w = theme::text_width(ui, "MMMMMMMMMM", theme::font_id(F::Mono, 12.0)) / 10.0;
-            let text_w = (inner_w - LOG_TIME_W - LOG_CHIP_W - G2 * 2.0 - G3).max(80.0);
+            // Measure at the rendered size with the exact row
+            // geometry (shrink, time, gap, chip, gap, scrollbar):
+            // under-measuring wrapped lines overlapped the next row.
+            let char_w = theme::text_width(ui, "MMMMMMMMMM", theme::font_id(F::Mono, 12.5)) / 10.0;
+            let text_w =
+                (inner_w - theme::SCROLL_GUTTER - G2 * 2.0 - LOG_TIME_W - G2 - LOG_CHIP_W - G2)
+                    .max(80.0);
             let mut offsets = Vec::with_capacity(rows.len() + 1);
             offsets.push(0.0f32);
             for row in &rows {
@@ -6423,7 +7138,7 @@ impl App {
                     ui,
                     &p,
                     "Maximum refresh",
-                    "0 means display maximum.",
+                    "0 means display maximum, otherwise 24 Hz and up.",
                     &mut cfg.maximum_refresh_hz,
                     0..=480,
                     " Hz",
@@ -6433,14 +7148,19 @@ impl App {
                     ui,
                     &p,
                     "Efficient refresh",
-                    "Lower refresh saves battery.",
+                    "0 means smart, up to 120 Hz. Lower saves battery.",
                     &mut cfg.efficient_refresh_hz,
-                    24..=240,
+                    0..=240,
                     " Hz",
                     !busy,
                 );
             });
         };
+        // 1-23 Hz is never a real panel rate, but it is not snapped
+        // per frame: that trapped arrow keys at 0 and 24 (the step
+        // into 1 or 23 snapped straight back). The value may rest
+        // there while editing; the warning names it and saving
+        // corrects it to 0.
         let timers_card = |ui: &mut egui::Ui, cfg: &mut Config| {
             theme::card(ui, &p, |ui| {
                 theme::card_title(
@@ -6561,7 +7281,7 @@ impl App {
                     &p,
                     "pol-startup",
                     "Startup apps per mode",
-                    "Useful apps run in Maximum, stay off in Efficient. Junk stays off in both.",
+                    "Useful apps stay on in both modes; junk stays off in both. Junk stays off in both.",
                     &mut cfg.apply_startup_apps,
                     !busy,
                     reduced_motion,
@@ -6719,10 +7439,14 @@ impl App {
                             (
                                 "Efficient",
                                 format!(
-                                    "{}% plugged in · {}% battery · {} Hz",
+                                    "{}% plugged in · {}% battery · {}",
                                     self.cfg.efficient_brightness_plugged,
                                     self.cfg.efficient_brightness,
-                                    self.cfg.efficient_refresh_hz
+                                    if self.cfg.efficient_refresh_hz == 0 {
+                                        "smart refresh".to_string()
+                                    } else {
+                                        format!("{} Hz", self.cfg.efficient_refresh_hz)
+                                    }
                                 ),
                             ),
                             (
@@ -6835,7 +7559,7 @@ impl App {
                             ui,
                             &p,
                             "Useful startup apps",
-                            "On in Maximum, off in Efficient.",
+                            "Stays on in both modes.",
                             &mut self.useful_text,
                             !busy,
                         );
@@ -6870,7 +7594,7 @@ impl App {
                     ui,
                     &p,
                     "Useful startup apps",
-                    "On in Maximum, off in Efficient.",
+                    "Stays on in both modes.",
                     &mut self.useful_text,
                     !busy,
                 );
@@ -6929,7 +7653,13 @@ impl App {
             }
         }
 
-        let warnings = self.cfg.warnings();
+        // Warnings read the lists as typed, not as last saved: an
+        // overlap typed a second ago must warn before Save.
+        let mut warn_cfg = self.cfg.clone();
+        warn_cfg.useful_startup_apps = text_to_list(&self.useful_text);
+        warn_cfg.junk_startup_apps = text_to_list(&self.junk_text);
+        warn_cfg.high_performance_gpu_apps = text_to_list(&self.gpu_text);
+        let warnings = warn_cfg.warnings();
         if !warnings.is_empty() {
             ui.add_space(G4);
             theme::card(ui, &p, |ui| {
@@ -7027,7 +7757,7 @@ impl App {
                     "Reload from file",
                     btn_w,
                     H_CTRL,
-                    !busy,
+                    !busy && !self.update_phase.busy(),
                 )
                 .clicked()
                 {
@@ -7045,7 +7775,7 @@ impl App {
                     "Reset to defaults",
                     btn_w,
                     H_CTRL,
-                    !busy,
+                    !busy && !self.update_phase.busy(),
                 )
                 .clicked()
                 {
@@ -7304,9 +8034,23 @@ fn list_editor(
 // ---------------------------------------------------------------- diagnostics
 impl App {
     fn refresh_diag_cache(&mut self) {
-        if !self.diag_dirty {
+        self.rebuild_diag_cache(false);
+    }
+
+    /// Rebuild the diagnostic report. Copy/export force a rebuild
+    /// so they never hand out a stale report; the config section
+    /// carries the list editors' current text and is labelled
+    /// unsaved when it differs from the saved settings.
+    fn rebuild_diag_cache(&mut self, force: bool) {
+        if !force && !self.diag_dirty {
             return;
         }
+        let unsaved = self.settings_dirty();
+        let mut cfg = self.cfg.clone();
+        cfg.useful_startup_apps = text_to_list(&self.useful_text);
+        cfg.junk_startup_apps = text_to_list(&self.junk_text);
+        cfg.high_performance_gpu_apps = text_to_list(&self.gpu_text);
+        let omitted = self.log.first().map(|l| l.seq as usize).unwrap_or(0);
         let fallback;
         let hw = match &self.hw {
             Some(hw) => hw,
@@ -7315,12 +8059,15 @@ impl App {
                 &fallback
             }
         };
-        self.diag_cache = diagnostic(
+        self.diag_cache = diagnostic_full(
             hw,
-            &self.cfg,
+            &cfg,
             self.last_report.as_ref(),
+            self.sensors_ever_polled.then_some(&self.sensors),
             &self.log,
             &platform::now_string(),
+            unsaved,
+            omitted,
         );
         self.diag_dirty = false;
     }
@@ -7400,19 +8147,20 @@ impl App {
                                 &hw_now,
                                 &self.cfg,
                                 self.last_report.as_ref(),
-                                Some(&self.sensors),
+                                self.sensors_ever_polled.then_some(&self.sensors),
                                 &self.log,
                             ),
                             None => Vec::new(),
                         };
                         self.problems_cache = Some((Instant::now(), problems));
                     }
-                    let problems = self
+                    // Borrowed, never cloned per frame.
+                    let problems: &[Problem] = self
                         .problems_cache
                         .as_ref()
-                        .map(|(_, problems)| problems.clone())
-                        .unwrap_or_default();
-                    let (n_errors, n_warnings, n_info) = problem_counts(&problems);
+                        .map(|(_, problems)| problems.as_slice())
+                        .unwrap_or(&[]);
+                    let (n_errors, n_warnings, n_info) = problem_counts(problems);
                     let healthy = self.hw.as_ref().map(healthy_checks).unwrap_or_default();
                     let healthy_open = self.diag_healthy_open;
                     let mut toggle_healthy = false;
@@ -7558,6 +8306,7 @@ impl App {
                     )
                     .clicked()
                     {
+                        self.rebuild_diag_cache(true);
                         ui.ctx().copy_text(self.diag_cache.clone());
                         self.toast("Diagnostic report copied.".into(), true);
                     }
@@ -7573,6 +8322,7 @@ impl App {
                     )
                     .clicked()
                     {
+                        self.rebuild_diag_cache(true);
                         let path = platform::data_dir().join(diagnostic_file_name());
                         match platform::write_atomic(&path, &self.diag_cache) {
                             Ok(()) => {
@@ -7815,7 +8565,9 @@ impl App {
         });
         ui.add_space(G4);
 
-        // Updates card: check-only at startup, install on click only.
+        // Updates card: notify clearly, notes rendered (never raw
+        // markdown), progress in real MB, failure with retry.
+        // Nothing installs without the user's click.
         theme::card(ui, &p, |ui| {
             theme::card_title(
                 ui,
@@ -7825,50 +8577,76 @@ impl App {
                 "From GitHub releases. Nothing installs without your click.",
             );
             ui.add_space(G3);
-            ui.label(theme::rt(
-                if self.update_status.is_empty() {
-                    format!("You are on version {APP_VERSION}.")
-                } else {
-                    self.update_status.clone()
-                },
-                F::Reg,
-                14.0,
-                p.dim,
-            ));
-            if let Some(release) = &self.update_release {
-                if !release.notes.is_empty() {
-                    ui.add_space(G2);
-                    ui.label(theme::rt(release.notes.clone(), F::Reg, 13.0, p.faint));
-                }
+            let version = self.update_release.as_ref().map(|r| r.version.as_str());
+            let (status_color, status_text) = match &self.update_phase {
+                UpdatePhase::Failed(_) => (p.danger, self.update_phase.label(version)),
+                UpdatePhase::Available => (p.accent_text, self.update_phase.label(version)),
+                UpdatePhase::UpToDate => (p.success, self.update_phase.label(version)),
+                _ => (p.dim, self.update_phase.label(version)),
+            };
+            ui.label(theme::rt(status_text, F::Med, 14.0, status_color));
+            if self.update_phase.busy() {
+                ui.add_space(G3);
+                let frac = match self.update_phase {
+                    UpdatePhase::Downloading { done, total } if total > 0 => {
+                        done as f32 / total as f32
+                    }
+                    UpdatePhase::Checking => 0.0,
+                    _ => 1.0,
+                };
+                theme::progress_bar(ui, &p, frac, p.accent);
+            }
+            if self.update_release.is_some() && !self.update_notes.is_empty() {
+                ui.add_space(G3);
+                // Exact height from content: ScrollArea sizing inside
+                // the page scroll collapsed the box to a slit.
+                let notes_h = self.update_notes_height(ui.available_width()) + PAD_INSET * 2.0;
+                let (notes_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), notes_h),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(notes_rect, R_CTRL, p.inset);
+                ui.painter()
+                    .rect_stroke(notes_rect, R_CTRL, Stroke::new(1.0_f32, p.inset_border));
+                let mut notes_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(notes_rect.shrink(PAD_INSET))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("update-notes")
+                    .auto_shrink([false, false])
+                    .show(&mut notes_ui, |ui| {
+                        ui.set_width(ui.available_width() - theme::SCROLL_GUTTER);
+                        self.release_notes_ui(ui, &p);
+                    });
             }
             ui.add_space(G3);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
-                let checking = self.update_rx.is_some();
-                if theme::button_icon(
-                    ui,
-                    &p,
-                    BtnKind::Secondary,
-                    Some(icons::ARROWS_CLOCKWISE),
-                    if checking {
-                        "Checking..."
-                    } else {
-                        "Check for updates"
-                    },
-                    0.0,
-                    H_CTRL,
-                    !checking && !self.update_installing,
-                )
-                .clicked()
-                {
-                    self.check_updates(true);
-                }
+                let busy = self.update_phase.busy();
                 if self.update_release.is_some() {
-                    let label = if self.update_installing {
-                        "Downloading...".to_string()
+                    let failed = matches!(self.update_phase, UpdatePhase::Failed(_));
+                    let has_asset = self
+                        .update_release
+                        .as_ref()
+                        .map(|r| r.asset.is_some())
+                        .unwrap_or(false)
+                        || self.update_ready_exe.is_some();
+                    let label = if busy {
+                        match self.update_phase {
+                            UpdatePhase::Downloading { .. } => "Downloading...".to_string(),
+                            UpdatePhase::Verifying => "Verifying...".to_string(),
+                            UpdatePhase::Restarting => "Reopening...".to_string(),
+                            _ => "Working...".to_string(),
+                        }
+                    } else if !has_asset {
+                        "No exe in this release".to_string()
+                    } else if failed {
+                        "Retry update".to_string()
                     } else {
                         format!(
-                            "Update to {}",
+                            "Update now to {}",
                             self.update_release
                                 .as_ref()
                                 .map(|r| r.version.clone())
@@ -7883,12 +8661,56 @@ impl App {
                         &label,
                         0.0,
                         H_CTRL,
-                        !self.update_installing && !self.busy,
+                        !busy && !self.busy && has_asset,
                     )
                     .clicked()
                     {
                         self.install_update();
                     }
+                    if !busy
+                        && theme::button(ui, &p, BtnKind::Ghost, "Later", 0.0, H_CTRL, true)
+                            .clicked()
+                    {
+                        self.dismiss_update();
+                        self.go_to_tab(Tab::Dashboard);
+                    }
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::ARROW_SQUARE_OUT),
+                        "View release",
+                        0.0,
+                        H_CTRL,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let url = self
+                            .update_release
+                            .as_ref()
+                            .map(|r| r.html_url.clone())
+                            .unwrap_or_else(|| update::RELEASES_PAGE.to_string());
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                if theme::button_icon(
+                    ui,
+                    &p,
+                    BtnKind::Secondary,
+                    Some(icons::ARROWS_CLOCKWISE),
+                    if self.update_phase == UpdatePhase::Checking {
+                        "Checking..."
+                    } else {
+                        "Check for updates"
+                    },
+                    0.0,
+                    H_CTRL,
+                    !busy,
+                )
+                .clicked()
+                {
+                    self.check_updates(true);
                 }
             });
         });
@@ -8058,6 +8880,17 @@ fn window_handle_of(cc: &eframe::CreationContext<'_>) -> isize {
 
 fn main() -> eframe::Result<()> {
     let already_running = platform::already_running();
+    if !already_running {
+        // A pending update that never reached a first frame after
+        // repeated launches rolls back to the previous exe and
+        // reopens that instead of opening a broken window.
+        if let Ok(exe) = std::env::current_exe() {
+            if update::update_launch_attempt(&exe) {
+                let _ = update::relaunch_updated(&exe);
+                return Ok(());
+            }
+        }
+    }
     // Window icon: raw RGBA decoded from the app icon at build-prep time,
     // embedded so no image decoder is needed at runtime.
     let icon = std::sync::Arc::new(egui::IconData {
@@ -8168,12 +9001,55 @@ mod nav_tests {
     fn close_decision_never_loses_unsaved_settings() {
         // Clean close passes, dirty close asks, busy asks its own
         // question first, a confirmed close always passes.
-        assert_eq!(close_action(false, false, false), CloseAction::Allow);
-        assert_eq!(close_action(false, true, false), CloseAction::AskUnsaved);
-        assert_eq!(close_action(true, false, false), CloseAction::AskBusy);
-        assert_eq!(close_action(true, true, false), CloseAction::AskBusy);
-        assert_eq!(close_action(false, true, true), CloseAction::Allow);
-        assert_eq!(close_action(true, true, true), CloseAction::Allow);
+        assert_eq!(
+            close_action(false, false, false, false, false),
+            CloseAction::Allow
+        );
+        assert_eq!(
+            close_action(false, true, false, false, false),
+            CloseAction::AskUnsaved
+        );
+        assert_eq!(
+            close_action(true, false, false, false, false),
+            CloseAction::AskBusy
+        );
+        assert_eq!(
+            close_action(true, true, false, false, false),
+            CloseAction::AskBusy
+        );
+        assert_eq!(
+            close_action(false, true, true, false, false),
+            CloseAction::Allow
+        );
+        assert_eq!(
+            close_action(true, true, true, false, false),
+            CloseAction::Allow
+        );
+        // Update downloading asks; installing blocks outright;
+        // the confirmed reopen close still passes.
+        assert_eq!(
+            close_action(false, false, false, true, false),
+            CloseAction::AskBusy
+        );
+        assert_eq!(
+            close_action(false, false, false, true, true),
+            CloseAction::BlockUpdate
+        );
+        assert_eq!(
+            close_action(false, true, true, true, true),
+            CloseAction::Allow
+        );
+        // Modal Tab trap reaches every button both ways.
+        assert_eq!(modal_tab_target(Some(2), 3, false), 0);
+        assert_eq!(modal_tab_target(Some(0), 3, false), 1);
+        assert_eq!(modal_tab_target(Some(1), 3, false), 2);
+        assert_eq!(modal_tab_target(Some(2), 3, true), 1);
+        assert_eq!(modal_tab_target(Some(0), 3, true), 2);
+        assert_eq!(modal_tab_target(Some(0), 2, false), 1);
+        assert_eq!(modal_tab_target(Some(1), 2, true), 0);
+        assert_eq!(modal_tab_target(Some(0), 1, false), 0);
+        assert_eq!(modal_tab_target(None, 3, false), 0);
+        assert_eq!(modal_tab_target(None, 3, true), 2);
         // Save / Don't save / Cancel fill the dialog exactly.
         assert_eq!(
             CLOSE_UNSAVED_BUTTONS.iter().sum::<f32>() + G2 * 2.0,

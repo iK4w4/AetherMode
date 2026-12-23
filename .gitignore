@@ -7,3 +7,5 @@
 *.exe
 .DS_Store
 Thumbs.db
+*.exe.old
+*.exe.old.marker

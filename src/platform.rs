@@ -23,11 +23,29 @@ fn home_dir() -> PathBuf {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
+        let fallback =
+            std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join(APP_NAME));
+        // Elevation must not change home: an unelevated copy in
+        // Program Files saves to the fallback, then the elevated
+        // copy can write beside the exe and would load defaults
+        // there, ignoring the user's settings. An existing config
+        // pins the home; writability only breaks the tie.
+        let beside_config = beside.join(config_file_name()).is_file();
+        let fallback_config = fallback
+            .as_ref()
+            .map(|f| f.join(config_file_name()).is_file())
+            .unwrap_or(false);
+        if fallback_config && !beside_config {
+            if let Some(fallback) = &fallback {
+                if std::fs::create_dir_all(fallback).is_ok() {
+                    return fallback.clone();
+                }
+            }
+        }
         if dir_writable(&beside) {
             return beside;
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let fallback = PathBuf::from(local).join(APP_NAME);
+        if let Some(fallback) = fallback {
             if std::fs::create_dir_all(&fallback).is_ok() && dir_writable(&fallback) {
                 return fallback;
             }
@@ -38,14 +56,32 @@ fn home_dir() -> PathBuf {
 }
 
 fn dir_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(".aethermode-write-probe");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
+    // Unique name, created exclusively: a pre-planted file or
+    // symlink at a predictable probe path is never truncated
+    // through, and a leftover probe from another copy is not ours.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(
+            ".aethermode-write-probe-{}-{n}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    false
 }
 
 /// True when the portable folder beside the exe was not writable and
@@ -106,19 +142,39 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_default();
-    tmp_name.push(format!(".tmp-{}-{n}", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
-    let result = (|| -> Result<(), String> {
+    // Created exclusively, retrying the next counter value: a
+    // pre-planted symlink at the predictable temp name (pid +
+    // counter from zero) must never be truncated through.
+    let mut tmp = path.to_path_buf();
+    let mut created = None;
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        tmp_name.push(format!(".tmp-{}-{n}", std::process::id()));
+        tmp = path.with_file_name(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
         {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
+            Ok(file) => {
+                created = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
+    }
+    let Some(mut file) = created else {
+        return Err("could not create a unique temp file".into());
+    };
+    let result = (|| -> Result<(), String> {
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
         publish_file(&tmp, path)
     })();
     if result.is_err() {
@@ -258,6 +314,18 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
     // Self-heal must never destroy the preserved original: if the file
     // on disk cannot be read or parsed, back it up uniquely first and
     // abort the save when that backup fails.
+    // Same 1 MB cap as load: a huge replacement file is backed up
+    // unread instead of read fully into memory.
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let bad = unique_bad_path(&path);
+        std::fs::copy(&path, &bad).map_err(|e| {
+            format!(
+                "Existing config is implausibly large and backing it up to {} failed ({e}); save aborted, original untouched.",
+                bad.display()
+            )
+        })?;
+        return write_atomic(&path, &cfg.to_toml());
+    }
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             if Config::from_toml(&text).is_err() {
@@ -303,6 +371,15 @@ pub struct AppState {
     /// A display preference like the theme, not a mode setting: it
     /// applies at once and never waits for Save or Apply.
     pub live_update_speed: String,
+    /// Release version whose update banner the user dismissed with
+    /// Later. That version stops nagging on the Dashboard; the About
+    /// badge stays until it is installed, and a newer version banners
+    /// again.
+    pub update_dismissed_version: String,
+    /// Unknown fields from a newer build, preserved on save like
+    /// config extras instead of silently deleted.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for AppState {
@@ -316,6 +393,8 @@ impl Default for AppState {
             scan_seen: false,
             guide_done: false,
             live_update_speed: "normal".into(),
+            update_dismissed_version: String::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -333,6 +412,8 @@ fn state_path() -> PathBuf {
 /// to its default and is named, and only text that is not a JSON
 /// object at all is unsalvageable.
 fn parse_state(text: &str) -> Option<(AppState, Vec<&'static str>)> {
+    // A BOM from a text editor is not corruption.
+    let text = text.trim_start_matches('\u{feff}');
     if let Ok(state) = serde_json::from_str::<AppState>(text) {
         // Well-typed is not enough: an unknown mode name still goes
         // through salvage below so it is named and dropped alone.
@@ -366,6 +447,23 @@ fn parse_state(text: &str) -> Option<(AppState, Vec<&'static str>)> {
     salvage!(scan_seen);
     salvage!(guide_done);
     salvage!(live_update_speed);
+    salvage!(update_dismissed_version);
+    const KNOWN: [&str; 9] = [
+        "last_mode",
+        "last_apply_time",
+        "verify_ok",
+        "theme",
+        "tab",
+        "scan_seen",
+        "guide_done",
+        "live_update_speed",
+        "update_dismissed_version",
+    ];
+    for (key, raw) in object {
+        if !KNOWN.contains(&key.as_str()) {
+            state.extra.insert(key.clone(), raw.clone());
+        }
+    }
     // A mode name this build does not know must not be shown as the
     // last applied mode; it is one bad field, not a lost state.
     if let Some(mode) = &state.last_mode {
@@ -406,6 +504,7 @@ fn unique_sibling_bad(path: &std::path::Path) -> PathBuf {
 /// stable folder still falls through to a readable legacy copy.
 fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
     let mut notes = Vec::new();
+    let mut heal_target: Option<PathBuf> = None;
     for dir in dirs {
         let path = dir.join("state.json");
         if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
@@ -459,11 +558,18 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
             None => {
                 let bad_path = unique_sibling_bad(&path);
                 match std::fs::copy(&path, &bad_path) {
-                    Ok(_) => notes.push(format!(
-                        "Saved state at {} was unreadable; backed up to {} and left in place while any older copy is tried.",
-                        path.display(),
-                        bad_path.display()
-                    )),
+                    Ok(_) => {
+                        // Heal after any older copy is tried, or a
+                        // new .bad copy piles up every launch.
+                        if heal_target.is_none() {
+                            heal_target = Some(path.clone());
+                        }
+                        notes.push(format!(
+                            "Saved state at {} was unreadable; backed up to {} and left in place while any older copy is tried.",
+                            path.display(),
+                            bad_path.display()
+                        ));
+                    }
                     Err(copy_err) => notes.push(format!(
                         "Saved state at {} was unreadable and backing it up to {} failed ({copy_err}); original left untouched.",
                         path.display(),
@@ -473,7 +579,18 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
             }
         }
     }
-    (AppState::default(), notes)
+    let state = AppState::default();
+    if let Some(path) = heal_target {
+        if let Ok(text) = serde_json::to_string_pretty(&state) {
+            if write_atomic(&path, &text).is_ok() {
+                notes.push(format!(
+                    "Saved state at {} was repaired with defaults; the unreadable original stays backed up beside it.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    (state, notes)
 }
 
 pub fn load_state() -> (AppState, Vec<String>) {
@@ -481,10 +598,48 @@ pub fn load_state() -> (AppState, Vec<String>) {
     load_state_from(&backup_dirs())
 }
 
-pub fn save_state(state: &AppState) {
-    if let Ok(text) = serde_json::to_string_pretty(state) {
-        let _ = write_atomic(&state_path(), &text);
+pub fn save_state(state: &AppState) -> Result<(), String> {
+    save_state_to(&state_path(), state)
+}
+
+/// Save state without destroying a preserved broken file: load
+/// leaves an unreadable state.json in place when its .bad copy
+/// fails (or it is implausibly large), and the next routine save
+/// used to overwrite that only copy. Mirror save_config: back a
+/// broken existing file up uniquely first, abort when that fails.
+fn save_state_to(path: &std::path::Path, state: &AppState) -> Result<(), String> {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let bad = unique_sibling_bad(path);
+        std::fs::copy(path, &bad).map_err(|e| {
+            format!(
+                "Existing saved state is implausibly large and backing it up to {} failed ({e}); save aborted, original untouched.",
+                bad.display()
+            )
+        })?;
+    } else {
+        match crate::update::read_small_text(path, 1_000_000) {
+            Some(text) => {
+                if parse_state(&text).is_none_or(|(_, bad)| !bad.is_empty()) {
+                    let bad = unique_sibling_bad(path);
+                    std::fs::copy(path, &bad).map_err(|e| {
+                        format!(
+                            "Existing saved state is broken and backing it up to {} failed ({e}); save aborted, original untouched.",
+                            bad.display()
+                        )
+                    })?;
+                }
+            }
+            None if !path.exists() => {}
+            None => {
+                return Err(
+                    "Existing saved state could not be read; save aborted, original untouched."
+                        .into(),
+                );
+            }
+        }
     }
+    let text = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    write_atomic(path, &text)
 }
 
 /// True when a rollback snapshot is actually available: the pointer file
@@ -502,7 +657,8 @@ pub fn has_backup() -> bool {
 #[cfg(not(windows))]
 pub fn has_backup() -> bool {
     for dir in backup_dirs() {
-        if let Ok(mode_label) = std::fs::read_to_string(dir.join("last-backup.txt")) {
+        if let Some(mode_label) = crate::update::read_small_text(&dir.join("last-backup.txt"), 1024)
+        {
             let label = mode_label.trim();
             if label == "Maximum" || label == "Efficient" {
                 let path = dir.join(format!("backup-{}.json", label.to_ascii_lowercase()));
@@ -566,6 +722,37 @@ pub fn open_path(_path: &std::path::Path) -> Result<(), String> {
     // Standalone rule: never spawn another program, not even a file
     // opener. The Windows build uses the Shell API on a user click.
     Err("Opening folders needs Windows.".into())
+}
+
+/// Single-instance mutex outcome. Failing to create the mutex at
+/// all (access denied beside a copy running as another admin, for
+/// example) used to fail open and let two copies run and apply at
+/// once; now ownership must be proven, and a wait-launch retries
+/// until its deadline before standing down.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MutexDecision {
+    Own,
+    AlreadyRunning,
+    Retry,
+}
+
+#[cfg(any(windows, test))]
+fn mutex_decision(
+    handle_null: bool,
+    last_error: u32,
+    wait_launch: bool,
+    deadline_passed: bool,
+) -> MutexDecision {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    if !handle_null && last_error != ERROR_ALREADY_EXISTS {
+        return MutexDecision::Own;
+    }
+    if wait_launch && !deadline_passed {
+        MutexDecision::Retry
+    } else {
+        MutexDecision::AlreadyRunning
+    }
 }
 
 // ============================ non-Windows stub ============================
@@ -868,7 +1055,9 @@ mod win {
 
     // ---------- registry helpers ----------
     pub fn hive(name: &str) -> HKEY {
-        if name == "HKLM" {
+        // Case-insensitive like the snapshot validator: a validated
+        // "hklm" entry must restore into HKLM, never HKCU.
+        if name.eq_ignore_ascii_case("HKLM") {
             HKEY_LOCAL_MACHINE
         } else {
             HKEY_CURRENT_USER
@@ -1400,14 +1589,13 @@ mod win {
     /// no external app, no WMI service, no EC writes. Returns Err with a
     /// plain reason when the panel/driver does not support it; the power
     /// plan brightness value still applies in that case.
-    fn set_panel_brightness(percent: u32) -> Result<(), String> {
+    fn set_panel_brightness(ac_percent: u32, dc_percent: u32) -> Result<(), String> {
         use windows_sys::Win32::Storage::FileSystem::*;
         use windows_sys::Win32::System::IO::DeviceIoControl;
         const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_04A8;
         // DISPLAY_BRIGHTNESS: policy byte (1 = AC, 2 = DC, 3 = both),
         // then AC and DC levels 0-100.
-        let level = percent.min(100) as u8;
-        let input: [u8; 3] = [3, level, level];
+        let input: [u8; 3] = [3, ac_percent.min(100) as u8, dc_percent.min(100) as u8];
         unsafe {
             let path = wide(r"\\.\LCD");
             let handle = CreateFileW(
@@ -1553,13 +1741,16 @@ mod win {
             .as_deref()
             .and_then(|v| v.split('.').next())
             .and_then(|n| n.parse::<u32>().ok());
+        // Presence requires the exe: a stale BLBeacon version after
+        // uninstall must not write policies for an absent browser.
+        // The beacon is only a version fallback when the exe exists.
         let detail = match (&version, exe.is_some()) {
-            (Some(v), _) => format!("Microsoft Edge {v}"),
+            (Some(v), true) => format!("Microsoft Edge {v}"),
             (None, true) => "Microsoft Edge installed, version unreadable".into(),
-            (None, false) => "Microsoft Edge not found; Edge policies skipped".into(),
+            (_, false) => "Microsoft Edge not found; Edge policies skipped".into(),
         };
         (
-            if exe.is_some() || version.is_some() {
+            if exe.is_some() {
                 major.or(Some(0))
             } else {
                 None
@@ -1597,9 +1788,11 @@ mod win {
 
     /// Present display devices from SetupAPI (DIGCF_PRESENT), so stale
     /// registry class entries for removed adapters are not reported as
-    /// installed GPUs. Empty when the query does not answer; the caller
-    /// then falls back to the registry class list, placeholder-filtered.
-    fn present_display_devices() -> Vec<String> {
+    /// installed GPUs. None when the query itself fails (the caller
+    /// then falls back to the registry class list); Some(empty) is a
+    /// real answer - no present device - and must not resurrect
+    /// removed adapters from the registry.
+    fn present_display_devices() -> Option<Vec<String>> {
         use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
         // GUID_DEVCLASS_DISPLAY
         let class_guid = windows_sys::core::GUID {
@@ -1617,14 +1810,22 @@ mod win {
                 DIGCF_PRESENT,
             );
             if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
-                return out;
+                return None;
             }
+            let mut enumerated = 0u32;
             for index in 0..64u32 {
                 let mut info: SP_DEVINFO_DATA = std::mem::zeroed();
                 info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
                 if SetupDiEnumDeviceInfo(devs, index, &mut info) == 0 {
+                    // ERROR_NO_MORE_ITEMS (259) is the clean end;
+                    // anything else is a failed query, not an empty one.
+                    if GetLastError() != 259 {
+                        SetupDiDestroyDeviceInfoList(devs);
+                        return None;
+                    }
                     break;
                 }
+                enumerated += 1;
                 for property in [SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME] {
                     let mut buf = [0u16; 256];
                     let mut needed: u32 = 0;
@@ -1652,8 +1853,13 @@ mod win {
                 }
             }
             SetupDiDestroyDeviceInfoList(devs);
+            // Devices present but none nameable: the query did not
+            // really answer, so the registry fallback may speak.
+            if enumerated > 0 && out.is_empty() {
+                return None;
+            }
         }
-        out
+        Some(out)
     }
 
     /// Physical cores and hybrid split from the processor topology query.
@@ -1762,11 +1968,9 @@ mod win {
         }
         // Present devices win over stale registry entries. When SetupAPI
         // does not answer, the placeholder-filtered registry list is used.
-        let present = present_display_devices();
-        let gpus: Vec<String> = if present.is_empty() {
-            registry_gpus.iter().map(|(g, _)| g.clone()).collect()
-        } else {
-            present
+        let gpus: Vec<String> = match present_display_devices() {
+            Some(present) => present,
+            None => registry_gpus.iter().map(|(g, _)| g.clone()).collect(),
         };
         let display_gpus_now = display_adapters();
         let featured_now = featured_gpu_with_display(&gpus, &display_gpus_now);
@@ -1793,11 +1997,7 @@ mod win {
         let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
         let (battery, ac, energy_saver_on) = unsafe {
             if GetSystemPowerStatus(&mut sps) != 0 {
-                let b = if sps.BatteryLifePercent == 255 {
-                    None
-                } else {
-                    Some(sps.BatteryLifePercent as u32)
-                };
+                let b = battery_percent_from_raw(sps.BatteryLifePercent);
                 let a = match sps.ACLineStatus {
                     1 => Some(true),
                     0 => Some(false),
@@ -2293,7 +2493,11 @@ mod win {
             if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
                 return BatteryDetail::default();
             }
-            let mut result = BatteryDetail::default();
+            // Every pack is read and aggregated: stopping at the
+            // first pack mixed one pack's capacity with the
+            // all-packs percent on dual-battery machines.
+            let mut packs: Vec<BatteryPack> = Vec::new();
+            let mut enumerated = 0usize;
             for index in 0..16u32 {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -2307,6 +2511,7 @@ mod win {
                 {
                     break;
                 }
+                enumerated += 1;
                 let mut needed: u32 = 0;
                 SetupDiGetDeviceInterfaceDetailW(
                     devs,
@@ -2402,31 +2607,30 @@ mod win {
                     None
                 };
                 CloseHandle(h);
-                if result.temperature_tenths_c.is_none() {
-                    result.temperature_tenths_c = temperature_tenths_c;
-                }
-                if ok == 0 || (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
-                    continue;
-                }
-                if info.DesignedCapacity > 0 && info.FullChargedCapacity > 0 {
-                    let pct =
-                        (info.FullChargedCapacity as u64 * 100) / info.DesignedCapacity as u64;
-                    result = BatteryDetail {
-                        health_percent: Some(pct.min(100) as u32),
-                        design_mwh: Some(info.DesignedCapacity),
-                        full_mwh: Some(info.FullChargedCapacity),
-                        cycles: if info.CycleCount > 0 {
-                            Some(info.CycleCount)
-                        } else {
-                            None
-                        },
-                        temperature_tenths_c: temperature_tenths_c.or(result.temperature_tenths_c),
-                    };
-                    break;
-                }
+                let readable = ok != 0 && (info.Capabilities & BATTERY_CAPACITY_RELATIVE) == 0;
+                packs.push(BatteryPack {
+                    design_mwh: (readable && info.DesignedCapacity > 0)
+                        .then_some(info.DesignedCapacity),
+                    full_mwh: (readable && info.FullChargedCapacity > 0)
+                        .then_some(info.FullChargedCapacity),
+                    cycles: (readable && info.CycleCount > 0).then_some(info.CycleCount),
+                    temperature_tenths_c,
+                });
             }
             SetupDiDestroyDeviceInfoList(devs);
-            result
+            // A pack that could not be opened at all still counts:
+            // totals over the readable subset would be partial.
+            while packs.len() < enumerated {
+                packs.push(BatteryPack::default());
+            }
+            let agg = aggregate_battery_packs(&packs);
+            BatteryDetail {
+                health_percent: battery_health_percent(&agg),
+                design_mwh: agg.design_mwh,
+                full_mwh: agg.full_mwh,
+                cycles: agg.cycles,
+                temperature_tenths_c: agg.temperature_tenths_c,
+            }
         }
     }
 
@@ -2657,7 +2861,10 @@ mod win {
             if devs == 0 || devs == INVALID_HANDLE_VALUE as isize {
                 return (None, None);
             }
-            let mut result = (None, None);
+            // Rates sum across packs; one unreadable pack makes the
+            // total unknown instead of silently partial.
+            let mut packs: Vec<(Option<f32>, Option<f32>, bool)> = Vec::new();
+            let mut enumerated = 0usize;
             for index in 0..16u32 {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -2671,6 +2878,7 @@ mod win {
                 {
                     break;
                 }
+                enumerated += 1;
                 // Two-call sizing for the device interface path.
                 let mut needed: u32 = 0;
                 SetupDiGetDeviceInterfaceDetailW(
@@ -2770,24 +2978,26 @@ mod win {
                 if ok == 0 {
                     continue;
                 }
-                let rate = status.Rate as u32;
-                if rate == BATTERY_UNKNOWN_RATE {
+                if status.Rate as u32 == BATTERY_UNKNOWN_RATE {
+                    packs.push((None, None, false));
                     continue;
                 }
                 // Rate is mW: negative while discharging, positive
-                // while charging. The flag must agree with the sign,
-                // so a stray rate never reads as the wrong direction.
-                if status.PowerState & BATTERY_DISCHARGING != 0 && status.Rate < 0 {
-                    result = (Some((-status.Rate as f32) / 1000.0), None);
-                    break;
-                }
-                if status.PowerState & BATTERY_CHARGING != 0 && status.Rate > 0 {
-                    result = (None, Some(status.Rate as f32 / 1000.0));
-                    break;
-                }
+                // while charging. Sign, flag and a plausibility bound
+                // must all agree (battery_rate_from_raw), so a stray
+                // or corrupt rate never reads as a real one. A zero
+                // rate with no flag is an idle pack, read fine.
+                let discharging = status.PowerState & BATTERY_DISCHARGING != 0;
+                let charging = status.PowerState & BATTERY_CHARGING != 0;
+                let (d, c) = battery_rate_from_raw(status.Rate, discharging, charging);
+                let readable = d.is_some() || c.is_some() || status.Rate == 0;
+                packs.push((d, c, readable));
             }
             SetupDiDestroyDeviceInfoList(devs);
-            result
+            while packs.len() < enumerated {
+                packs.push((None, None, false));
+            }
+            aggregate_battery_rates(&packs)
         }
     }
 
@@ -2899,6 +3109,78 @@ mod win {
         }
     }
 
+    /// Write one mode's values into an existing plan without
+    /// activating it: the kept other-mode plan stays current instead
+    /// of holding a previous version's values. Same skip rules as the
+    /// applied plan: absent class copies and absent optional rows are
+    /// skips, anything else that fails is counted. Returns
+    /// (written, failed).
+    fn write_mode_values(
+        plan: &Guid,
+        mode: Mode,
+        cfg: &Config,
+        kind: ChassisKind,
+    ) -> (usize, usize) {
+        let (settings, _) = settings_for_chassis(mode, cfg, kind);
+        let mut written = 0;
+        let mut failed = 0;
+        for s in &settings {
+            if (s.class1 || s.class2) && read_power(plan, s).is_none() {
+                continue;
+            }
+            match write_power(plan, s) {
+                // Read back: a write Windows accepted but clamped or
+                // dropped is not an updated plan.
+                Ok(()) => match read_power(plan, s) {
+                    Some((ac, dc)) if ac == s.ac && dc == s.dc => written += 1,
+                    None if optional_absent(s) => {}
+                    _ => failed += 1,
+                },
+                Err(_) => {
+                    if !(optional_absent(s) && read_power(plan, s).is_none()) {
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        (written, failed)
+    }
+
+    /// Create the missing other-mode plan from Balanced, name it and
+    /// write its values, without activating it, so an apply always
+    /// leaves exactly one Maximum and one Efficient. Returns
+    /// (plan, values written, values failed, named).
+    fn create_companion_plan(
+        mode: Mode,
+        cfg: &Config,
+        kind: ChassisKind,
+    ) -> Result<(Guid, usize, usize, bool), String> {
+        let balanced = Guid::parse(BALANCED_GUID);
+        let plan: Guid = unsafe {
+            let mut dst: *mut Guid = std::ptr::null_mut();
+            let rc = PowerDuplicateScheme(std::ptr::null_mut(), &balanced, &mut dst);
+            if rc != 0 || dst.is_null() {
+                return Err(format!("PowerDuplicateScheme error {rc}"));
+            }
+            let g = *dst;
+            LocalFree(dst as *mut _);
+            g
+        };
+        let name_w = wide(&mode.plan_name());
+        let named = unsafe {
+            PowerWriteFriendlyName(
+                std::ptr::null_mut(),
+                &plan,
+                std::ptr::null(),
+                std::ptr::null(),
+                name_w.as_ptr() as *const u8,
+                (name_w.len() * 2) as u32,
+            ) == 0
+        };
+        let (written, failed) = write_mode_values(&plan, mode, cfg, kind);
+        Ok((plan, written, failed, named))
+    }
+
     fn set_power_mode_vote(mode: Mode) -> Result<(), String> {
         // Windows 11 Power Mode API, resolved dynamically: absent on Win10.
         unsafe {
@@ -2964,11 +3246,21 @@ mod win {
             return CurrentMode::Unknown;
         };
         let name = scheme_name(&active);
-        let max_match = name == Mode::Maximum.plan_name()
+        // Identity by recorded GUID first: a renamed mode plan is
+        // still that mode, and a user's own same-named plan is not
+        // claimed when the snapshot recorded different GUIDs.
+        let (recorded, has_created, active_recorded) = recorded_plan_identity(&active);
+        if has_created
+            && !active_recorded
+            && (name == Mode::Maximum.plan_name() || name == Mode::Efficient.plan_name())
+        {
+            return CurrentMode::Unknown;
+        }
+        let max_match = (name == Mode::Maximum.plan_name() || recorded == Some(Mode::Maximum))
             && mode_values_match(&active, Mode::Maximum, cfg, kind);
-        let eff_match = name == Mode::Efficient.plan_name()
+        let eff_match = (name == Mode::Efficient.plan_name() || recorded == Some(Mode::Efficient))
             && mode_values_match(&active, Mode::Efficient, cfg, kind);
-        classify_current(&name, max_match, eff_match)
+        classify_current_recorded(&name, recorded, max_match, eff_match)
     }
 
     // ---------- snapshot / rollback ----------
@@ -3019,6 +3311,8 @@ mod win {
     }
 
     fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
+        // A BOM from a text editor is not corruption.
+        let text = text.trim_start_matches('\u{feff}');
         let snap: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
         // A snapshot is untrusted data: validate the label, GUIDs and every
         // registry entry against the allowlist before it can restore.
@@ -3082,50 +3376,67 @@ mod win {
         // beside-the-exe folder (migration): a broken pointer in one
         // folder must never block a good backup in the other.
         let mut errors: Vec<String> = Vec::new();
-        for dir in backup_dirs() {
+        let dirs = backup_dirs();
+        // A pointer anywhere means the legacy file is not a valid
+        // target: falling through to it rolled back the wrong
+        // baseline when the pointed snapshot was broken.
+        let any_pointer = dirs.iter().any(|d| d.join("last-backup.txt").exists());
+        for dir in &dirs {
             let pointer = dir.join("last-backup.txt");
-            if let Ok(mode_label) = std::fs::read_to_string(&pointer) {
-                let label = mode_label.trim();
-                if label == "Maximum" || label == "Efficient" {
-                    let path = dir.join(format!("backup-{}.json", label.to_ascii_lowercase()));
-                    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
-                        errors
-                            .push("Backup snapshot is implausibly large and was rejected.".into());
-                        continue;
-                    }
-                    match std::fs::read_to_string(&path) {
-                        Ok(text) => match parse_snapshot(&text) {
-                            Ok(snap) => {
-                                if !snap.mode.is_empty() && snap.mode != label {
-                                    errors.push(format!(
-                                        "Backup pointer names {label} but the snapshot is for {}.",
-                                        snap.mode
-                                    ));
-                                    continue;
-                                }
-                                return Ok((snap, path));
-                            }
-                            Err(e) => errors.push(e),
-                        },
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            errors.push(format!(
-                                "The backup file named by the pointer is missing ({}).",
-                                path.display()
-                            ));
+            // Capped, BOM-tolerant read: a planted huge pointer or a
+            // BOM from a text editor must not break the backup.
+            match crate::update::read_small_text(&pointer, 1024) {
+                Some(mode_label) => {
+                    let label = mode_label.trim();
+                    if label == "Maximum" || label == "Efficient" {
+                        let path = dir.join(format!("backup-{}.json", label.to_ascii_lowercase()));
+                        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+                            errors.push(
+                                "Backup snapshot is implausibly large and was rejected.".into(),
+                            );
+                            continue;
                         }
-                        Err(e) => errors.push(format!("Backup could not be read: {e}")),
+                        match crate::update::read_small_text(&path, 1_000_000) {
+                            Some(text) => match parse_snapshot(&text) {
+                                Ok(snap) => {
+                                    if !snap.mode.is_empty() && snap.mode != label {
+                                        errors.push(format!(
+                                            "Backup pointer names {label} but the snapshot is for {}.",
+                                            snap.mode
+                                        ));
+                                        continue;
+                                    }
+                                    return Ok((snap, path));
+                                }
+                                Err(e) => errors.push(e),
+                            },
+                            None if !path.exists() => {
+                                errors.push(format!(
+                                    "The backup file named by the pointer is missing ({}).",
+                                    path.display()
+                                ));
+                            }
+                            None => errors.push("Backup could not be read.".into()),
+                        }
+                    } else if !label.is_empty() {
+                        errors.push(format!(
+                            "Backup pointer names '{label}', which is not a mode."
+                        ));
                     }
-                } else if !label.is_empty() {
-                    errors.push(format!(
-                        "Backup pointer names '{label}', which is not a mode."
-                    ));
                 }
+                None if pointer.exists() => {
+                    errors.push("Backup pointer could not be read.".into());
+                }
+                None => {}
+            }
+            if any_pointer {
+                continue;
             }
             // Legacy single backup from an older version, same folder.
             let legacy = dir.join("last-backup.json");
             if std::fs::metadata(&legacy).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
                 errors.push("Legacy backup snapshot is implausibly large and was rejected.".into());
-            } else if let Ok(text) = std::fs::read_to_string(&legacy) {
+            } else if let Some(text) = crate::update::read_small_text(&legacy, 1_000_000) {
                 match parse_snapshot(&text) {
                     Ok(snap) => return Ok((snap, legacy)),
                     Err(e) => errors.push(e),
@@ -3143,7 +3454,44 @@ mod win {
         load_snapshot().is_ok()
     }
 
+    /// Recorded identity of a plan GUID from the usable snapshot:
+    /// (mode when this GUID is the latest created plan, whether the
+    /// snapshot recorded any created GUIDs, whether this GUID is
+    /// among them). The singular GUID carries the snapshot's mode
+    /// label; older list entries may be either mode, so their mode
+    /// stays unknown rather than guessed.
+    fn recorded_plan_identity(active: &Guid) -> (Option<Mode>, bool, bool) {
+        let Ok((snap, _)) = load_snapshot() else {
+            return (None, false, false);
+        };
+        let active_text = active.to_string();
+        let mut guids = snap.created_plan_guids.clone();
+        if !snap.created_plan_guid.is_empty() {
+            guids.push(snap.created_plan_guid.clone());
+        }
+        let active_recorded = guids.iter().any(|g| g.eq_ignore_ascii_case(&active_text));
+        let recorded = if snap.created_plan_guid.eq_ignore_ascii_case(&active_text) {
+            match snap.mode.as_str() {
+                "Maximum" => Some(Mode::Maximum),
+                "Efficient" => Some(Mode::Efficient),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (recorded, !guids.is_empty(), active_recorded)
+    }
+
     pub fn rollback_last() -> Result<String, String> {
+        rollback_inner(false)
+    }
+
+    /// Roll back the snapshot. `keep_backup` is for an aborted
+    /// apply: the restore runs, but the backup is not consumed, so
+    /// a plan the restore could not delete (or a state the user
+    /// wants to return to) is never stranded without its snapshot.
+    /// A manual rollback consumes it as before.
+    fn rollback_inner(keep_backup: bool) -> Result<String, String> {
         // Elevation preflight before any mutation: a non-admin rollback
         // must not half-restore HKCU/display and then fail on HKLM.
         if !is_elevated() {
@@ -3241,15 +3589,14 @@ mod win {
             }
             for guid_text in &created_guids {
                 let created = Guid::parse(guid_text);
-                // Delete-time name check, same as apply: a snapshot is
-                // untrusted data, so a listed GUID is only ever deleted
-                // when the plan it names is a mode plan.
-                let is_mode_plan = list_schemes().iter().any(|(g, name)| {
-                    *g == created
-                        && (name == &Mode::Maximum.plan_name()
-                            || name == &Mode::Efficient.plan_name())
-                });
-                if active_scheme() != Some(created) && is_mode_plan {
+                // Identity is the recorded GUID: a mode plan the
+                // user renamed is still the plan this app created
+                // and is deleted, instead of being orphaned forever
+                // by a name check. The validator already refuses
+                // built-in plans and the previous plan as created
+                // GUIDs, and the active plan is never deleted.
+                let exists = list_schemes().iter().any(|(g, _)| *g == created);
+                if active_scheme() != Some(created) && exists {
                     let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &created) };
                     if rc != 0 {
                         notes.push(format!("delete created mode plan error {rc}"));
@@ -3257,7 +3604,7 @@ mod win {
                 }
             }
         }
-        if notes.is_empty() {
+        if notes.is_empty() && !keep_backup {
             // Backup consumed: the Roll back button disables until the
             // next apply writes a fresh snapshot.
             // Only the consumed snapshot's pointer: another folder's
@@ -3266,6 +3613,8 @@ mod win {
                 let _ = std::fs::remove_file(parent.join("last-backup.txt"));
             }
             let _ = std::fs::remove_file(&snap_path);
+        }
+        if notes.is_empty() {
             // Only the consumed backup is removed; an unrelated legacy
             // file is not this rollback's to delete.
             Ok(format!(
@@ -3567,22 +3916,35 @@ mod win {
         // snapshot is missing/unusable here (new folder or version, backup
         // deleted), self-heal instead of dead-ending: snapshot the current
         // state as the baseline and roll back to a known non-mode plan.
-        let prev_is_mode_plan =
-            prev_name == Mode::Maximum.plan_name() || prev_name == Mode::Efficient.plan_name();
-        let (loaded, load_error) = if prev_is_mode_plan {
-            match load_snapshot() {
-                Ok((snap, _)) => (Some(snap), String::new()),
-                Err(e) => (None, e),
-            }
-        } else {
-            (None, String::new())
+        // Identity by recorded GUID first, name second (renamed
+        // mode plans and same-named user plans both handled).
+        let (loaded_any, load_error) = match load_snapshot() {
+            Ok((snap, _)) => (Some(snap), String::new()),
+            Err(e) => (None, e),
         };
+        let created_guids: Vec<String> = loaded_any
+            .as_ref()
+            .map(|snap| {
+                let mut guids = snap.created_plan_guids.clone();
+                if !snap.created_plan_guid.is_empty() {
+                    guids.push(snap.created_plan_guid.clone());
+                }
+                guids
+            })
+            .unwrap_or_default();
+        let prev_is_mode_plan = active_is_mode_plan(
+            &prev.to_string(),
+            &prev_name,
+            &created_guids,
+            loaded_any.is_some(),
+        );
+        let loaded = if prev_is_mode_plan { loaded_any } else { None };
         let schemes: Vec<(String, String)> = list_schemes()
             .iter()
             .map(|(g, name)| (g.to_string(), name.clone()))
             .collect();
         let mut recovery: Option<(String, String, String)> = None;
-        let preserving = match plan_backup(&prev_name, loaded.is_some(), &schemes) {
+        let preserving = match plan_backup(prev_is_mode_plan, loaded.is_some(), &schemes) {
             BackupPlan::Fresh => None,
             BackupPlan::Preserve => loaded,
             BackupPlan::Recover {
@@ -3615,7 +3977,7 @@ mod win {
                 // their current values are still the pre-apply values.
                 for w in reg_plan.iter().chain(startup.iter()).chain(gpu.iter()) {
                     let known = original.registry.iter().any(|(h, k, v, _)| {
-                        h == w.hive
+                        h.eq_ignore_ascii_case(w.hive)
                             && k.eq_ignore_ascii_case(&w.key)
                             && v.eq_ignore_ascii_case(&w.value)
                     });
@@ -3734,8 +4096,20 @@ mod win {
             }
         };
         let backup_file = backup_path_for(mode.label());
+        // The snapshot must pass its own loader before anything is
+        // written: a captured value the validator rejects (wrong
+        // type from a tweak tool, over-long string, merge growth)
+        // would otherwise apply cleanly and lose rollback forever.
         let snapshot_result = serde_json::to_string_pretty(&snap)
             .map_err(|e| e.to_string())
+            .and_then(|t| {
+                if t.len() > 1_000_000 {
+                    return Err(
+                        "Backup snapshot is implausibly large and was rejected.".to_string()
+                    );
+                }
+                parse_snapshot(&t).map(|_| t)
+            })
             .and_then(|t| write_atomic(&backup_file, &t))
             .and_then(|()| write_atomic(&backup_pointer_path(), mode.label()));
         match snapshot_result {
@@ -3771,10 +4145,13 @@ mod win {
         }
         progress("Backup saved".into(), 0.10);
 
-        // Abort helper: roll back and record honestly whether it worked.
+        // Abort helper: roll back and record honestly whether it
+        // worked. The backup is kept, not consumed: consuming it on
+        // an aborted apply stranded any mode plan the restore could
+        // not delete with no snapshot left to retry from.
         macro_rules! abort {
             () => {{
-                match rollback_last() {
+                match rollback_inner(true) {
                     Ok(detail) => {
                         report.rolled_back = true;
                         report.rollback_detail = detail;
@@ -3791,43 +4168,11 @@ mod win {
         //    plans activate reliably on Modern Standby laptops, where
         //    High Performance-derived plans often do not.
         let balanced = Guid::parse(BALANCED_GUID);
-        // Delete only plans this app recorded creating. A user's own
-        // plan that happens to share the mode name is left alone.
-        let mut deletable: Vec<String> = snap.created_plan_guids.clone();
-        if !snap.created_plan_guid.is_empty() && !deletable.contains(&snap.created_plan_guid) {
-            deletable.push(snap.created_plan_guid.clone());
-        }
-        for (g, name) in list_schemes() {
-            if name == mode.plan_name()
-                && deletable
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(&g.to_string()))
-            {
-                if prev == g {
-                    let rc = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &balanced) };
-                    if rc != 0 {
-                        step(&mut report, "Remove old plan", false, format!(
-                            "Could not switch to Balanced before removing the old {} plan (error {rc}).",
-                            mode.plan_name()
-                        ));
-                        abort!();
-                    }
-                }
-                let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &g) };
-                if rc != 0 {
-                    step(
-                        &mut report,
-                        "Remove old plan",
-                        false,
-                        format!(
-                            "Could not delete the old {} plan (error {rc}).",
-                            mode.plan_name()
-                        ),
-                    );
-                    abort!();
-                }
-            }
-        }
+        // Old mode plans stay until the fresh plan is active: the
+        // duplicate cleanup after activation removes every other plan
+        // carrying a mode name, whichever copy created it, so the
+        // machine ends with exactly one Maximum and one Efficient
+        // instead of one more plan per apply or per copy.
         let plan: Guid = unsafe {
             let mut dst: *mut Guid = std::ptr::null_mut();
             let rc = PowerDuplicateScheme(std::ptr::null_mut(), &balanced, &mut dst);
@@ -3872,10 +4217,47 @@ mod win {
             if !snap_now.created_plan_guids.contains(&plan.to_string()) {
                 snap_now.created_plan_guids.push(plan.to_string());
             }
+            // The loader caps created GUIDs at 16: past that, delete
+            // the oldest recorded plans that are not active (they are
+            // this app's own creations) instead of writing a snapshot
+            // its own loader would reject. Any that still cannot go
+            // are dropped from the list with a named step, because a
+            // valid snapshot with an orphan plan beats no rollback.
+            while snap_now.created_plan_guids.len() > 16 {
+                let oldest = snap_now.created_plan_guids[0].clone();
+                let oldest_guid = Guid::parse(&oldest);
+                let deleted = active_scheme() != Some(oldest_guid)
+                    && unsafe { PowerDeleteScheme(std::ptr::null_mut(), &oldest_guid) } == 0;
+                snap_now.created_plan_guids.remove(0);
+                if !deleted {
+                    step(
+                        &mut report,
+                        "Remove old plan",
+                        true,
+                        format!(
+                            "Old recorded mode plan {oldest} could not be deleted and is no longer tracked in the backup; delete it in Windows power settings if it is still listed."
+                        ),
+                    );
+                }
+            }
+            // Same gate as the first snapshot write: size + own-loader
+            // validation before anything is published, so the rewrite
+            // can never replace a valid backup with an invalid one.
             let recorded = serde_json::to_string_pretty(&snap_now)
                 .map_err(|e| e.to_string())
+                .and_then(|t| {
+                    if t.len() > 1_000_000 {
+                        return Err(
+                            "Backup snapshot is implausibly large and was rejected.".to_string()
+                        );
+                    }
+                    parse_snapshot(&t).map(|_| t)
+                })
                 .and_then(|t| write_atomic(&backup_file, &t));
             if let Err(e) = recorded {
+                // The new plan is not recorded anywhere: delete it
+                // now rather than orphan an unnamed Balanced copy.
+                let _ = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &plan) };
                 step(
                     &mut report,
                     "Backup snapshot",
@@ -3898,7 +4280,7 @@ mod win {
         };
         if rc != 0 {
             step(&mut report, "Name plan", false, format!(
-                "PowerWriteFriendlyName error {rc}: the plan works but has no name, so mode detection will read Unknown."
+                "PowerWriteFriendlyName error {rc}: the plan works but has no name; mode detection uses the recorded plan GUID instead."
             ));
         }
         step(
@@ -4009,6 +4391,222 @@ mod win {
             format!("{} active", mode.plan_name()),
         );
         progress("Plan active".into(), 0.46);
+
+        // 4b. Exactly two mode plans. The fresh plan is active, so
+        //     every other plan carrying a mode name can go safely:
+        //     duplicates of this mode and of the other mode, whichever
+        //     copy or version created them. One other-mode plan is
+        //     kept and updated in place, or created when none exists.
+        //     The snapshot is rewritten and validated before any
+        //     deletion, retargeted first when the rollback target is
+        //     itself a duplicate being removed, so rollback always
+        //     lands on a plan that still exists.
+        {
+            let other = mode.other();
+            let schemes_now: Vec<(String, String)> = list_schemes()
+                .iter()
+                .map(|(g, name)| (g.to_string(), name.clone()))
+                .collect();
+            let mut recorded: Vec<String> = snap.created_plan_guids.clone();
+            if !snap.created_plan_guid.is_empty()
+                && !recorded
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&snap.created_plan_guid))
+            {
+                recorded.push(snap.created_plan_guid.clone());
+            }
+            let active_text = active_scheme().map(|g| g.to_string());
+            let dedup = plan_dedup(
+                &schemes_now,
+                mode,
+                &plan.to_string(),
+                active_text.as_deref(),
+                &recorded,
+                &snap.prev_active_guid,
+            );
+            let mut notes: Vec<String> = Vec::new();
+            let mut cleanup_failed = false;
+            let mut other_keeper: Option<Guid> = dedup.keep(other).map(Guid::parse);
+            let mut companion_created = false;
+            if other_keeper.is_none() {
+                match create_companion_plan(other, cfg, hw.machine_kind()) {
+                    Ok((guid, written, failed, named)) => {
+                        other_keeper = Some(guid);
+                        companion_created = true;
+                        notes.push(format!(
+                            "{} created from Balanced ({written} values written{})",
+                            other.plan_name(),
+                            if failed > 0 {
+                                format!(", {failed} could not be written")
+                            } else {
+                                String::new()
+                            }
+                        ));
+                        if failed > 0 || !named {
+                            cleanup_failed = true;
+                            if !named {
+                                notes.push(format!(
+                                    "the new {} plan could not be named",
+                                    other.plan_name()
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        cleanup_failed = true;
+                        notes.push(format!("{} could not be created ({e})", other.plan_name()));
+                    }
+                }
+            }
+            let (final_prev_guid, final_prev_name) = dedup
+                .rollback_target
+                .clone()
+                .unwrap_or_else(|| (snap.prev_active_guid.clone(), snap.prev_active_name.clone()));
+            let mut snap_final = snap.clone();
+            snap_final.mode = mode.label().into();
+            snap_final.prev_active_guid = final_prev_guid.clone();
+            snap_final.prev_active_name = final_prev_name.clone();
+            if dedup.rollback_target.is_some() {
+                snap_final.recovery_note = format!(
+                    "{} Rollback returns to '{}' because the previous plan was a duplicate mode plan that was removed.",
+                    snap_final.recovery_note, final_prev_name
+                )
+                .trim()
+                .to_string();
+            }
+            snap_final.created_plan_guid = plan.to_string();
+            snap_final.created_plan_guids = vec![plan.to_string()];
+            if let Some(keeper) = other_keeper {
+                // A keeper that is also the rollback target (the plan
+                // that was active before this apply) is never recorded
+                // as created: rollback returns to it untouched, and
+                // the snapshot validator refuses that overlap anyway.
+                if !keeper.to_string().eq_ignore_ascii_case(&final_prev_guid) {
+                    snap_final.created_plan_guids.push(keeper.to_string());
+                }
+            }
+            let snapshot_result = serde_json::to_string_pretty(&snap_final)
+                .map_err(|e| e.to_string())
+                .and_then(|t| {
+                    if t.len() > 1_000_000 {
+                        return Err(
+                            "Backup snapshot is implausibly large and was rejected.".to_string()
+                        );
+                    }
+                    parse_snapshot(&t).map(|_| t)
+                })
+                .and_then(|t| write_atomic(&backup_file, &t));
+            let mut deleted = 0usize;
+            match snapshot_result {
+                Ok(()) => {
+                    for guid_text in &dedup.delete {
+                        let duplicate = Guid::parse(guid_text);
+                        // Never delete the active plan: the fresh plan
+                        // is active, so this only fires if something
+                        // switched plans mid-apply.
+                        if active_scheme() == Some(duplicate) {
+                            cleanup_failed = true;
+                            notes.push(format!(
+                                "duplicate plan {guid_text} is active and was left in place"
+                            ));
+                            continue;
+                        }
+                        let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &duplicate) };
+                        if rc == 0 {
+                            deleted += 1;
+                        } else {
+                            cleanup_failed = true;
+                            notes.push(format!(
+                                "duplicate plan {guid_text} could not be deleted (error {rc})"
+                            ));
+                        }
+                    }
+                    if deleted > 0 {
+                        notes.push(format!("{deleted} duplicate plan(s) removed"));
+                    }
+                    // Keep the surviving other-mode plan current. A
+                    // keeper that is the rollback target keeps its
+                    // values exactly as found.
+                    if !companion_created {
+                        if let Some(keeper) = other_keeper {
+                            if keeper.to_string().eq_ignore_ascii_case(&final_prev_guid) {
+                                notes.push(format!(
+                                    "{} kept as the rollback target, values untouched",
+                                    other.plan_name()
+                                ));
+                            } else {
+                                let (written, failed) =
+                                    write_mode_values(&keeper, other, cfg, hw.machine_kind());
+                                notes.push(format!(
+                                    "{} values updated in place ({written} written{})",
+                                    other.plan_name(),
+                                    if failed > 0 {
+                                        format!(", {failed} could not be written")
+                                    } else {
+                                        String::new()
+                                    }
+                                ));
+                                if failed > 0 {
+                                    cleanup_failed = true;
+                                }
+                            }
+                        }
+                    }
+                    if dedup.rollback_target.is_some() {
+                        notes.push(format!(
+                            "the previous plan was a duplicate, so rollback now returns to '{final_prev_name}'"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // No valid snapshot, no deletions: the mode is
+                    // applied and the earlier backup still rolls back,
+                    // but duplicates stay until a later apply.
+                    cleanup_failed = true;
+                    notes.push(format!(
+                        "backup could not be rewritten ({e}), so duplicate plans were left in place"
+                    ));
+                }
+            }
+            if !dedup.protected_mode_named.is_empty() {
+                cleanup_failed = true;
+                notes.push("a built-in Windows plan carries a mode name and was left alone".into());
+            }
+            let after = list_schemes();
+            let count_named = |name: String| after.iter().filter(|(_, n)| *n == name).count();
+            let maximum_count = count_named(Mode::Maximum.plan_name());
+            let efficient_count = count_named(Mode::Efficient.plan_name());
+            let exactly_two = maximum_count == 1 && efficient_count == 1;
+            if !exactly_two {
+                cleanup_failed = true;
+            }
+            let headline = if exactly_two {
+                format!(
+                    "exactly one {} and one {}",
+                    Mode::Maximum.plan_name(),
+                    Mode::Efficient.plan_name()
+                )
+            } else {
+                format!(
+                    "{} x{maximum_count} and {} x{efficient_count} remain",
+                    Mode::Maximum.plan_name(),
+                    Mode::Efficient.plan_name()
+                )
+            };
+            notes.insert(0, headline);
+            step(
+                &mut report,
+                "Mode plans",
+                !cleanup_failed,
+                format!("{}.", notes.join("; ")),
+            );
+            if maximum_count > 1 || efficient_count > 1 {
+                report.manual.push(
+                    "Extra AetherMode plans remain: delete the duplicates in Windows power settings, or apply a mode again.".into(),
+                );
+            }
+            progress("Mode plans cleaned".into(), 0.50);
+        }
 
         // 5. Mirror processor settings into the matching Windows 11 overlay
         //    scheme, best-effort: the overlay can otherwise override the
@@ -4168,14 +4766,11 @@ mod win {
         // (Windows does not persist it) and StartupApproved blobs.
         {
             let owned: Vec<RegWrite> = all_writes.iter().map(|w| (*w).clone()).collect();
-            let mismatches = registry_drift(&owned, &|hive, key, value| reg_read(hive, key, value));
-            let checked = all_writes
-                .iter()
-                .filter(|w| {
-                    !w.key.contains("StartupApproved")
-                        && !matches!(&w.val, Some(RegVal::Str(s)) if s == "GpuPreference=0;")
-                })
-                .count();
+            let mismatches =
+                registry_drift(&owned, &|hive, key, value| reg_read_ex(hive, key, value));
+            // Every write is read back now, StartupApproved and
+            // GpuPreference=0 included, so the count is the whole set.
+            let checked = all_writes.len();
             report.registry_mismatches = mismatches.len();
             for m in &mismatches {
                 report.verify.push(format!(
@@ -4210,6 +4805,7 @@ mod win {
         let brand = hw.brand();
         let target_hz = choose_refresh(mode, cfg, &hw.display_rates_hz);
         let brightness = live_brightness(mode, cfg, hw.on_ac);
+        let (brightness_ac, brightness_dc) = brightness_pair(mode, cfg);
         let kind = hw.machine_kind();
         if !cfg.show_vendor_guidance {
             step(
@@ -4244,12 +4840,12 @@ mod win {
         // level on portables through the display driver. A rejection is a
         // named warning, not a fake success and not a failed mode.
         if kind.is_portable() {
-            match set_panel_brightness(brightness) {
+            match set_panel_brightness(brightness_ac, brightness_dc) {
                 Ok(()) => step(
                     &mut report,
                     "Panel brightness",
                     true,
-                    format!("{brightness}% set on the internal panel through the Windows display driver."),
+                    format!("{brightness_ac}% plugged in / {brightness_dc}% on battery set on the internal panel through the Windows display driver."),
                 ),
                 Err(e) => step(
                     &mut report,
@@ -4269,7 +4865,10 @@ mod win {
                 "Display rates were not read, so the refresh rate was left unchanged. Only the primary display is ever changed.".into(),
             ),
             Some(hz) => {
-                let fallback_note = if mode == Mode::Efficient && hz != cfg.efficient_refresh_hz {
+                let fallback_note = if mode == Mode::Efficient
+                    && cfg.efficient_refresh_hz > 0
+                    && hz != cfg.efficient_refresh_hz
+                {
                     format!(
                         " ({} Hz not offered by this display, using {hz} Hz)",
                         cfg.efficient_refresh_hz
@@ -4524,7 +5123,9 @@ mod win {
     /// LUIDs of adapters driving an active display, from
     /// QueryDisplayConfig: passive OS display state, opens no GPU
     /// device, cannot wake a sleeping discrete GPU.
-    fn display_adapter_luids() -> Vec<(i32, u32)> {
+    /// None when the query fails or names no adapter: the load
+    /// split is then unknown, never guessed.
+    fn display_adapter_luids() -> Option<Vec<(i32, u32)>> {
         use windows_sys::Win32::Devices::Display::*;
         unsafe {
             let mut paths: u32 = 0;
@@ -4533,7 +5134,7 @@ mod win {
                 || paths == 0
                 || paths > 64
             {
-                return Vec::new();
+                return None;
             }
             let mut path_buf: Vec<DISPLAYCONFIG_PATH_INFO> =
                 vec![std::mem::zeroed(); paths as usize];
@@ -4548,7 +5149,7 @@ mod win {
                 std::ptr::null_mut(),
             ) != 0
             {
-                return Vec::new();
+                return None;
             }
             let mut out: Vec<(i32, u32)> = Vec::new();
             for path in path_buf.iter().take(paths as usize) {
@@ -4560,7 +5161,11 @@ mod win {
                     out.push(luid);
                 }
             }
-            out
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
         }
     }
 
@@ -4695,7 +5300,7 @@ mod win {
                             ));
                             instances.push((name, item.FmtValue.Anonymous.doubleValue));
                         }
-                        gpu_loads_from_instances(&instances, &display_adapter_luids())
+                        gpu_loads_from_instances(&instances, display_adapter_luids().as_deref())
                     }
                 }
             }
@@ -4737,11 +5342,7 @@ mod win {
         let mut s = Sensors::default();
         let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
         if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
-            s.battery_percent = if sps.BatteryLifePercent == 255 {
-                None
-            } else {
-                Some((sps.BatteryLifePercent as u32).min(100))
-            };
+            s.battery_percent = battery_percent_from_raw(sps.BatteryLifePercent);
             s.on_ac = match sps.ACLineStatus {
                 1 => Some(true),
                 0 => Some(false),
@@ -4758,7 +5359,7 @@ mod win {
         if gpu_poll {
             let (display, discrete, busiest) = gpu_loads();
             s.gpu_display_percent = display;
-            s.gpu_discrete_percent = discrete;
+            s.gpu_other_percent = discrete;
             s.gpu_load_percent = busiest;
         }
         s
@@ -4776,7 +5377,12 @@ mod win {
             if name.is_empty() { "(unnamed)" } else { &name },
             active
         ));
-        if name != mode.plan_name() {
+        // Renamed recorded plan: still this mode, check its values.
+        // Same-named plan the snapshot never recorded: not ours.
+        let (recorded, has_created, active_recorded) = recorded_plan_identity(&active);
+        let is_target = recorded == Some(mode)
+            || (name == mode.plan_name() && !(has_created && !active_recorded));
+        if !is_target {
             out.push(format!(
                 "Drift: {} is not active. Press Apply {} to self-correct.",
                 mode.plan_name(),
@@ -4802,7 +5408,7 @@ mod win {
         }));
         let (gpu, _) = gpu_pref_writes(mode, cfg, &hw);
         writes.extend(gpu);
-        let reg = registry_drift(&writes, &|hive, key, value| reg_read(hive, key, value));
+        let reg = registry_drift(&writes, &|hive, key, value| reg_read_ex(hive, key, value));
         let reg_bad = reg.iter().filter(|l| l.starts_with("Drift:")).count();
         out.extend(reg);
         if power_bad == 0 && reg_bad == 0 {
@@ -4886,39 +5492,51 @@ mod win {
 
     /// Single instance via a named mutex. The handle is leaked on purpose:
     /// it must live for the whole process. A second instance gets an
-    /// "already running" window instead of a silent exit. The elevated copy
-    /// launched by the Relaunch button passes ELEVATED_ARG and is allowed
-    /// through, because the old window is still closing when it starts.
+    /// "already running" window instead of a silent exit. Relaunches
+    /// (elevated, or the copy an update install spawns) pass a flag and
+    /// wait for the old window to close and free the mutex.
     pub fn already_running() -> bool {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let elevated_launch = is_elevated_launch_arg(&args) && is_elevated();
+        // Elevated relaunch and the copy spawned by an update install
+        // both start while the previous window is still closing: wait
+        // for the mutex instead of turning the new copy away.
+        let wait_launch = launch_waits_for_previous(&args, is_elevated());
         unsafe {
             let name = wide(&format!("Local\\{APP_NAME}-single-instance"));
             // The elevated copy starts while the old window is closing, so
             // it waits briefly for the mutex to free instead of either
             // running alongside the old copy or being turned away.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-                if handle.is_null() {
-                    return false;
+                let decision = mutex_decision(
+                    handle.is_null(),
+                    GetLastError(),
+                    wait_launch,
+                    std::time::Instant::now() >= deadline,
+                );
+                match decision {
+                    MutexDecision::Own => {
+                        // The handle is intentionally never closed: it
+                        // must stay open for the whole process.
+                        return false;
+                    }
+                    MutexDecision::AlreadyRunning => {
+                        if !handle.is_null() {
+                            CloseHandle(handle);
+                        }
+                        return true;
+                    }
+                    MutexDecision::Retry => {
+                        if !handle.is_null() {
+                            CloseHandle(handle);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                 }
-                if GetLastError() != 183 {
-                    // ERROR_ALREADY_EXISTS absent: this copy owns the mutex.
-                    // The handle is intentionally never closed: it must
-                    // stay open for the whole process.
-                    return false;
-                }
-                if !elevated_launch || std::time::Instant::now() >= deadline {
-                    CloseHandle(handle);
-                    return true;
-                }
-                CloseHandle(handle);
-                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }
-
     /// Round the window corners after creation. Flat design: no backdrop
     /// material, the window is opaque. Returns the hwnd.
     pub fn init_window(hwnd: isize) -> isize {
@@ -5138,5 +5756,74 @@ mod tests {
         assert!(dir.join("state.json.bad2").is_file());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn mutex_decision_never_fails_open() {
+        // Own only with a fresh handle.
+        assert_eq!(mutex_decision(false, 0, false, false), MutexDecision::Own);
+        // Existing mutex: already running, wait-launch retries.
+        assert_eq!(
+            mutex_decision(false, 183, false, false),
+            MutexDecision::AlreadyRunning
+        );
+        assert_eq!(
+            mutex_decision(false, 183, true, false),
+            MutexDecision::Retry
+        );
+        assert_eq!(
+            mutex_decision(false, 183, true, true),
+            MutexDecision::AlreadyRunning
+        );
+        // Null handle (access denied etc.) never owns.
+        assert_eq!(
+            mutex_decision(true, 5, false, false),
+            MutexDecision::AlreadyRunning
+        );
+        assert_eq!(mutex_decision(true, 5, true, false), MutexDecision::Retry);
+    }
+
+    #[test]
+    fn save_state_preserves_broken_existing_file() {
+        let dir = scratch("state-save-broken");
+        let path = dir.join("state.json");
+        std::fs::write(&path, "not json at all").unwrap();
+        let state = AppState {
+            last_mode: Some("Maximum".into()),
+            ..Default::default()
+        };
+        save_state_to(&path, &state).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state.json.bad")).unwrap(),
+            "not json at all"
+        );
+        let (loaded, notes) = load_state_from(std::slice::from_ref(&dir));
+        assert_eq!(loaded.last_mode.as_deref(), Some("Maximum"));
+        assert!(notes.is_empty());
+        // A clean existing file is overwritten with no new .bad copy.
+        save_state_to(&path, &state).unwrap();
+        assert!(!dir.join("state.json.bad2").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_never_truncates_preplanted_temp_symlink() {
+        let dir = scratch("atomic-symlink");
+        let target = dir.join("config.toml");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        // Plant symlinks at every predictable temp name the old
+        // implementation would have used, plus the first unique one.
+        for name in [
+            "config.toml.tmp",
+            &format!(".config.toml.tmp-{}-0", std::process::id()),
+        ] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        write_atomic(&target, "new content").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new content");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

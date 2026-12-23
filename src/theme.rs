@@ -792,14 +792,15 @@ pub fn nav_badge_center(rect: Rect) -> Pos2 {
 
 /// Sidebar navigation row: icon and label left-aligned on one centre line.
 /// Selected is a flat tint; hover is a flat fill. No bar, no glow. The
-/// badge dot marks unsaved work on that page, visible from every page.
+/// badge dot marks unsaved work (warning) or a waiting update
+/// (accent) on that page, visible from every page.
 pub fn nav_row(
     ui: &mut Ui,
     p: &Palette,
     glyph: &str,
     label: &str,
     selected: bool,
-    badge: bool,
+    badge: Option<Color32>,
 ) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, H_NAV), Sense::click());
@@ -828,8 +829,8 @@ pub fn nav_row(
         font_id(if selected { F::Sb } else { F::Med }, 13.5),
         if selected { p.text } else { p.dim },
     );
-    if badge {
-        painter.circle_filled(nav_badge_center(rect), NAV_BADGE_R, p.warning);
+    if let Some(color) = badge {
+        painter.circle_filled(nav_badge_center(rect), NAV_BADGE_R, color);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

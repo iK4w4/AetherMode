@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.1
+
+### Added
+
+- **Update banner** — a new version is announced on the Dashboard with Update now, What's new and Later, plus a badge on About and a status line, instead of hiding in About.
+- **Rendered release notes** — headings, Added/Changed/Fixed sections and bold leads in a compact scroll box, never raw markdown.
+- **Download progress** — real megabytes and percent while downloading, then verifying, installing and reopening states.
+
+### Changed
+
+- **Later means later** — dismissing an update silences that version's banner; the About badge stays and a newer version announces again.
+- **Diagnostics agree** — the page and the exported report use the same sensor readings, and no sensor warnings are invented before the first reading.
+
+### Fixed
+
+- **Duplicate mode plans** — applying a mode now leaves exactly one AetherMode Maximum and one AetherMode Efficient: extra plans with those names are removed in the same apply, the other mode's plan is kept and updated (or created when missing), the scan warns when duplicates exist, and rollback still lands on a plan that exists.
+- **Update reopen** — the updated copy waits for the old window to close instead of landing on an already-running dead end, installs and reopens by itself, and rolls back to the previous exe if the new one cannot start.
+- **Scan plan column** — the Efficient column no longer clips its last row on laptops.
+- **Drift badge** — drift found after a clean apply now wins the badge instead of a green passed count.
+- **Live log rows** — wrapped lines are measured at the real font and geometry, so they no longer overlap; skipped verify rows no longer read as differ.
+- **Graph honesty** — a stale sample reads Last, never Now, and the Low-speed line reaches the Now edge.
+- **Modal focus** — Tab and arrow keys stay inside dialogs, including the shortcut list.
+- **Settings warnings** — list overlaps warn as typed, and Maximum refresh never offers a non-panel rate.
+- **Honest labels** — unmeasured GPU, unknown display and missing battery say so instead of inventing a state; overflowing hardware chips show +N.
+- **Backup integrity** — a snapshot must pass its own loader before apply writes anything, a renamed mode plan is still recognised by GUID, and a broken backup pointer never falls back to an older legacy baseline.
+- **Brightness per source** — the live panel gets the plugged-in and battery levels separately instead of one level overwriting both.
+- **State and config recovery** — corrupt state heals instead of piling up copies, unknown fields survive, list settings salvage per entry, and clean settings no longer block Apply when the config file is locked.
+- **Discovery honesty** — Edge policies need the Edge exe, not a stale registry version, and a partial Discord update folder no longer hides a working install.
+- **Efficient refresh** — 0 means smart up to 120 Hz and an explicit 60 Hz is honored; startup-app copy now matches behavior.
+- **Elevation home** — relaunching as administrator keeps the config location the unelevated copy used.
+- **Update safety** — Apply, Roll back, drift, elevation, reset and closing now wait while an update runs, closing is refused while it installs, settings edited during the download save before reopening, and a release without an exe asset still reports its version instead of failing the check.
+- **Update files** — an unmarked `.old` or `.failed` file is never deleted, a failed restore says so instead of claiming success, marker writes are capped, BOM-tolerant and symlink-safe, and a confirmed update never rolls back.
+- **Backup and drift honesty** — an aborted apply keeps its backup for a retry, the recorded-plan rewrite passes the same validation as the first snapshot, drift checks startup apps and GPU preference and treats an unreadable value as drift, a renamed mode plan is recognised and deleted by its recorded GUID, and panels above 480 Hz no longer abort every apply.
+- **State, config and single instance** — saving never overwrites a broken state file without a preserved copy, pointer and marker reads are capped and BOM-tolerant, atomic writes use unique create-new temp files a planted symlink cannot redirect, and a failed mutex open no longer starts a second copy.
+- **GPU and battery readings** — the hybrid load split is mapped by which adapter drives the display and reads unknown instead of mislabelled when it cannot be, a sleeping discrete GPU is no longer called active from integrated load, battery percent outside 0-100 reads unknown instead of stale or green, rates are plausibility-checked, and dual-battery capacities and rates sum across packs.
+- **Dialogs, sliders and reports** — Tab reaches every dialog button in both directions, refresh sliders no longer trap arrow keys at 0 or 24, brightness and refresh warnings compare per power source, unknown UAC/TRIM/hibernate states are never shown healthy, partial memory locators no longer claim an exact channel count, the graph axis covers its left edge, diagnostic copy/export rebuild fresh with unsaved settings labelled and omitted log lines named, and a failed present-GPU query no longer resurrects removed adapters.
+
 ## 0.3.0
 
 ### Added

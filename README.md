@@ -60,12 +60,12 @@ A desktop has no battery or lid, so those settings are never touched.
 |---|---|
 | **Machine scan** | CPU, GPU, RAM, storage, display, battery, BIOS, power plans and Windows power state, read from the machine itself |
 | **First steps** | Three steps until the first verified apply: scan, pick a mode, apply and verify; the guide can be hidden and brought back from About |
-| **Verified apply** | Backup first, every value written then read back, mismatches named |
+| **Verified apply** | Backup first, every value written then read back, mismatches named; exactly one Maximum and one Efficient plan, duplicates removed and the other plan kept updated |
 | **Rollback** | One click back to the state before the first apply; the Windows Power Mode vote and vendor profile are named in the result as not restored, and overlay values that were absent before cannot be deleted through the power API |
 | **Drift check** | Names every value that no longer matches the mode |
 | **Diagnostics** | Problems worst first with evidence and the exact next step, counts header, healthy checks collapsed, grouped exportable report; unknown readings stay unknown |
 | **Live dashboard** | Mode cards, CPU and GPU load, RAM, refresh rate and battery, real readings only; manual actions only, per-setting reasons behind a button |
-| **Auto-update** | Checks GitHub at startup, installs only when you click Update |
+| **Auto-update** | Banner when a release is out, installs and reopens only when you click Update now |
 | **Live log** | Grouped collapsible sections (Scan, Apply, Verify, Why, Manual) with elapsed times, filter and level chips; detail opens on demand |
 | **Keyboard** | F1 lists every shortcut; Ctrl+1 to Ctrl+6 jump to a page, Ctrl+S saves settings, Ctrl+F opens the log filter |
 | **Theme** | System, Dark or Light; System follows the Windows app mode |
@@ -108,9 +108,10 @@ A desktop has no battery or lid, so those settings are never touched.
 ## Updates
 
 The app checks GitHub for a newer release at startup (toggle in Settings).
-Nothing downloads until you click **Update**.
-The new exe is verified against the release SHA-256, swapped in, and the app restarts.
-If anything fails, the old exe is restored.
+A new version is announced with a banner on the Dashboard, a badge on About and rendered release notes.
+Nothing downloads until you click **Update now**; Later silences that version's banner.
+Download progress shows real megabytes, the new exe is verified against the release SHA-256, swapped in, and the app reopens by itself.
+If anything fails, the old exe is restored; if the new exe cannot start, the next launches roll back to it automatically.
 
 ## Build
 
