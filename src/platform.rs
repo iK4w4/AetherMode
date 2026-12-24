@@ -29,13 +29,15 @@ fn home_dir() -> PathBuf {
         // Program Files saves to the fallback, then the elevated
         // copy can write beside the exe and would load defaults
         // there, ignoring the user's settings. An existing config
-        // pins the home; writability only breaks the tie.
-        let beside_config = beside.join(config_file_name()).is_file();
+        // pins the home; writability only breaks the tie. When
+        // BOTH exist the fallback wins either way: beside-exe
+        // writability flips with elevation, so preferring beside
+        // there would load different settings elevated vs not.
         let fallback_config = fallback
             .as_ref()
             .map(|f| f.join(config_file_name()).is_file())
             .unwrap_or(false);
-        if fallback_config && !beside_config {
+        if fallback_config {
             if let Some(fallback) = &fallback {
                 if std::fs::create_dir_all(fallback).is_ok() {
                     return fallback.clone();
@@ -526,7 +528,22 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
             }
         };
         match parse_state(&text) {
-            Some((state, bad)) if bad.is_empty() => return (state, notes),
+            Some((state, bad)) if bad.is_empty() => {
+                // A readable legacy copy after a corrupt stable
+                // file: heal the stable file now, or every launch
+                // copies another .bad beside it.
+                if let Some(target) = heal_target.take() {
+                    if let Ok(text) = serde_json::to_string_pretty(&state) {
+                        if write_atomic(&target, &text).is_ok() {
+                            notes.push(format!(
+                                "Saved state at {} was repaired from the readable older copy.",
+                                target.display()
+                            ));
+                        }
+                    }
+                }
+                return (state, notes);
+            }
             Some((state, bad)) => {
                 let bad_path = unique_sibling_bad(&path);
                 match std::fs::copy(&path, &bad_path) {
@@ -722,6 +739,477 @@ pub fn open_path(_path: &std::path::Path) -> Result<(), String> {
     // Standalone rule: never spawn another program, not even a file
     // opener. The Windows build uses the Shell API on a user click.
     Err("Opening folders needs Windows.".into())
+}
+
+/// Add-app file picker (Windows common dialog). None = cancelled.
+#[cfg(windows)]
+pub fn pick_exe_file() -> Option<PathBuf> {
+    win::pick_exe_file()
+}
+
+#[cfg(not(windows))]
+pub fn pick_exe_file() -> Option<PathBuf> {
+    None
+}
+
+/// The exe's own icon as (width, height, RGBA). None = no icon.
+#[cfg(windows)]
+pub fn exe_icon_rgba(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    win::exe_icon_rgba(path)
+}
+
+#[cfg(not(windows))]
+pub fn exe_icon_rgba(_path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+#[cfg(windows)]
+pub fn app_running(path: &std::path::Path) -> bool {
+    win::app_running(path)
+}
+
+#[cfg(not(windows))]
+pub fn app_running(_path: &std::path::Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn launch_app(path: &std::path::Path, pref: Option<u32>) -> Result<(), String> {
+    win::launch_app(path, pref)
+}
+
+#[cfg(not(windows))]
+pub fn launch_app(_path: &std::path::Path, _pref: Option<u32>) -> Result<(), String> {
+    Err("Launching apps needs Windows.".into())
+}
+
+#[cfg(windows)]
+pub fn restart_app(path: &std::path::Path, pref: Option<u32>) -> Result<String, String> {
+    win::restart_app(path, pref)
+}
+
+#[cfg(not(windows))]
+pub fn restart_app(_path: &std::path::Path, _pref: Option<u32>) -> Result<String, String> {
+    Err("Restarting apps needs Windows.".into())
+}
+
+/// Resolve an added app to the real program exe: Squirrel installs
+/// (Discord and friends) are picked as Update.exe or an old
+/// app-<version> folder, but Windows keys the GPU preference by
+/// the running program's exact path. Returns the newest matching
+/// exe, or the normalized path itself when not Squirrel-shaped.
+pub fn resolve_gpu_app_path(path: &str) -> String {
+    let norm = normalize_windows_path(path);
+    squirrel_resolve(&norm, &|p| std::path::Path::new(p).is_file(), &|dir| {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .unwrap_or(norm)
+}
+
+fn gpu_pref_originals_path() -> PathBuf {
+    backup_dir().join("gpu-pref-originals.json")
+}
+
+/// Original preference values captured before the first immediate
+/// write for an added app, so a later mode apply snapshots the
+/// true pre-AetherMode value and rollback restores it exactly.
+fn load_gpu_pref_originals() -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(gpu_pref_originals_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Hives a GPU preference must land in right now (see
+/// core::gpu_pref_hives): HKCU, plus the signed-in user's hive
+/// when this process runs as a different admin.
+pub fn gpu_pref_target_hives() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        gpu_pref_hives(
+            win::current_user_sid().as_deref(),
+            win::interactive_user_sid().as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["HKCU".to_string()]
+    }
+}
+
+/// One captured original: (original value, last value this app
+/// wrote). Legacy entries are a bare string/null with no
+/// last-written proof.
+#[cfg(windows)]
+fn original_entry(
+    map: &serde_json::Map<String, serde_json::Value>,
+    hive: &str,
+    resolved: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let keyed = format!(
+        "{}|{}",
+        hive.to_ascii_lowercase(),
+        resolved.to_ascii_lowercase()
+    );
+    let value = map.get(&keyed).or_else(|| {
+        hive.eq_ignore_ascii_case("HKCU")
+            .then(|| map.get(&resolved.to_ascii_lowercase()))
+            .flatten()
+    })?;
+    Some(match value {
+        serde_json::Value::Object(obj) => (
+            obj.get("original")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            obj.get("last_written")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        ),
+        serde_json::Value::String(text) => (Some(text.clone()), None),
+        _ => (None, None),
+    })
+}
+
+fn save_gpu_pref_originals(map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let text = serde_json::to_string(&serde_json::Value::Object(map.clone()))
+        .map_err(|e| format!("GPU preference backup could not be saved: {e}"))?;
+    write_atomic(&gpu_pref_originals_path(), &text)
+        .map_err(|e| format!("GPU preference backup could not be saved: {e}"))
+}
+
+/// Capture the pre-AetherMode value in every target hive before the
+/// first write. A read error is NOT absent: recording it as absent
+/// would make rollback delete a value that existed. A persistence
+/// failure aborts the write for the same reason.
+#[cfg(windows)]
+fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
+    let mut map = load_gpu_pref_originals();
+    let mut changed = false;
+    for hive in gpu_pref_target_hives() {
+        if original_entry(&map, &hive, resolved).is_some() {
+            continue;
+        }
+        #[cfg(windows)]
+        let old = match win::reg_read_ex(&hive, GPU_PREF_KEY, resolved) {
+            Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => {
+                serde_json::Value::String(text)
+            }
+            Ok(_) => serde_json::Value::Null,
+            Err(e) => {
+                return Err(format!(
+                    "GPU preference in {hive} could not be read before writing (error {e}); nothing was written."
+                ))
+            }
+        };
+        #[cfg(not(windows))]
+        let old = serde_json::Value::Null;
+        let key = format!(
+            "{}|{}",
+            hive.to_ascii_lowercase(),
+            resolved.to_ascii_lowercase()
+        );
+        map.insert(
+            key,
+            serde_json::json!({"original": old, "last_written": null}),
+        );
+        changed = true;
+    }
+    if changed {
+        save_gpu_pref_originals(&map)?;
+    }
+    Ok(())
+}
+
+/// Remember the exact merged string just written, so a later
+/// snapshot can tell our value from a newer manual change.
+#[cfg(windows)]
+fn note_gpu_pref_written(hive: &str, resolved: &str, written: &str) -> Result<(), String> {
+    let mut map = load_gpu_pref_originals();
+    let (original, _) = original_entry(&map, hive, resolved).unwrap_or((None, None));
+    let key = format!(
+        "{}|{}",
+        hive.to_ascii_lowercase(),
+        resolved.to_ascii_lowercase()
+    );
+    map.insert(
+        key,
+        serde_json::json!({"original": original, "last_written": written}),
+    );
+    save_gpu_pref_originals(&map)
+}
+
+/// The value a snapshot should record for a GPU preference write:
+/// the captured original while the stored value is still ours, the
+/// current value when the user changed it since, else the current
+/// registry value. Read errors propagate, never read as absent.
+#[cfg(windows)]
+fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
+    if w.key.eq_ignore_ascii_case(GPU_PREF_KEY)
+        && !w.value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+    {
+        let map = load_gpu_pref_originals();
+        if let Some((original, last_written)) = original_entry(&map, &w.hive, &w.value) {
+            let current = match win::reg_read_ex(&w.hive, &w.key, &w.value)? {
+                Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => Some(text),
+                _ => None,
+            };
+            return Ok(gpu_original_to_snapshot(
+                original.as_deref(),
+                last_written.as_deref(),
+                current.as_deref(),
+            )
+            .map(RegVal::Str));
+        }
+    }
+    win::reg_read_ex(&w.hive, &w.key, &w.value)
+}
+
+/// Write one GPU preference value into every target hive, merging
+/// with sibling tokens already stored, and read each back.
+/// Returns the hives written. A hive that refuses is named in the
+/// error: partial success must never read as success, because the
+/// hive that failed may be the signed-in user's — the one Windows
+/// actually reads for their apps.
+/// Write one GPU preference into one hive, merging sibling
+/// tokens, and read it back. A read error before the write aborts:
+/// merging against a guessed-absent value would erase siblings.
+#[cfg(windows)]
+pub fn write_gpu_pref_one_hive(hive: &str, resolved: &str, pref: u32) -> Result<(), String> {
+    let current = match win::reg_read_ex(hive, GPU_PREF_KEY, resolved) {
+        Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
+        Ok(_) => None,
+        Err(e) => {
+            return Err(format!(
+                "GPU preference in {hive} could not be read before writing (error {e}); nothing was written there."
+            ))
+        }
+    };
+    let merged = merge_gpu_pref_value(current.as_deref(), pref);
+    win::reg_write(hive, GPU_PREF_KEY, resolved, &RegVal::Str(merged.clone()))
+        .map_err(|e| format!("Windows refused the GPU preference in {hive} (error {e})."))?;
+    let back = match win::reg_read(hive, GPU_PREF_KEY, resolved) {
+        Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => parse_gpu_pref_value(&text),
+        _ => None,
+    };
+    if back != Some(pref) {
+        return Err(format!(
+            "GPU preference wrote {pref} in {hive} but read back {back:?}; something is overriding it."
+        ));
+    }
+    note_gpu_pref_written(hive, resolved, &merged)
+}
+
+#[cfg(windows)]
+pub fn write_gpu_pref_all_hives(resolved: &str, pref: u32) -> Result<Vec<String>, String> {
+    record_gpu_pref_original(resolved)?;
+    let hives = gpu_pref_target_hives();
+    for hive in &hives {
+        write_gpu_pref_one_hive(hive, resolved, pref)?;
+    }
+    Ok(hives)
+}
+
+/// Write one added app's GPU preference NOW (no mode apply needed)
+/// and read it back. Returns (resolved exe path, preference value
+/// written). This is the fix for "added Discord, nothing
+/// happened": the preference used to wait for Save + a full mode
+/// apply, and Smart in Efficient plugged in resolves to system
+/// default, which looked like a dead feature.
+pub fn write_gpu_app_now(
+    app: &GpuApp,
+    mode: Mode,
+    on_ac: Option<bool>,
+    hybrid: bool,
+    has_discrete: bool,
+) -> Result<(String, u32), String> {
+    let resolved = resolve_gpu_app_path(&app.path);
+    if !std::path::Path::new(&resolved).is_file() {
+        return Err(format!(
+            "{} was not found at {resolved}.",
+            app.display_name()
+        ));
+    }
+    let pref = app_gpu_pref(app.preference, mode, on_ac, hybrid, has_discrete)
+        .ok_or_else(|| "This machine has one GPU, so there is nothing to choose.".to_string())?;
+    #[cfg(windows)]
+    {
+        write_gpu_pref_all_hives(&resolved, pref)?;
+        Ok((resolved, pref))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pref;
+        Err("GPU preferences need Windows.".into())
+    }
+}
+
+/// Raw stored preference string per target hive, for diagnostics:
+/// (hive, value name, data or None when absent).
+pub fn gpu_app_raw_entries(path: &str) -> Vec<(String, String, Option<String>)> {
+    let resolved = resolve_gpu_app_path(path);
+    gpu_pref_target_hives()
+        .into_iter()
+        .map(|hive| {
+            #[cfg(windows)]
+            let data = match win::reg_read(&hive, GPU_PREF_KEY, &resolved) {
+                Some(RegVal::Str(s)) | Some(RegVal::ExpandStr(s)) => Some(s),
+                Some(other) => Some(format!("{other:?}")),
+                None => None,
+            };
+            #[cfg(not(windows))]
+            let data = None;
+            (hive, resolved.clone(), data)
+        })
+        .collect()
+}
+
+/// Current stored preference for an added app: the signed-in
+/// user's hive wins when it differs (that is the copy Windows
+/// reads for their apps), else HKCU. None = no entry.
+pub fn gpu_app_readback(path: &str) -> Option<u32> {
+    let entries = gpu_app_raw_entries(path);
+    entries
+        .iter()
+        .rev()
+        .find_map(|(_, _, data)| data.as_deref().and_then(parse_gpu_pref_value))
+}
+
+/// Clear an added app's preference from every target hive:
+/// restore the captured original when there is one, else strip
+/// only the GpuPreference token so sibling tokens (Auto HDR, flip
+/// model) survive. The original capture is dropped only after
+/// every hive succeeded.
+pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
+    let resolved = resolve_gpu_app_path(path);
+    #[cfg(windows)]
+    {
+        let map = load_gpu_pref_originals();
+        for hive in gpu_pref_target_hives() {
+            let restore = match original_entry(&map, &hive, &resolved) {
+                Some((original, _)) => original,
+                None => {
+                    let current = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
+                        Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => {
+                            Some(text)
+                        }
+                        Ok(_) => None,
+                        Err(e) => {
+                            return Err(format!(
+                                "GPU preference in {hive} could not be read (error {e}); it was left as is."
+                            ))
+                        }
+                    };
+                    strip_gpu_pref_value(current.as_deref())
+                }
+            };
+            let rc = match &restore {
+                Some(text) => {
+                    win::reg_write(&hive, GPU_PREF_KEY, &resolved, &RegVal::Str(text.clone()))
+                }
+                None => win::reg_delete_value(&hive, GPU_PREF_KEY, &resolved),
+            };
+            rc.map_err(|e| {
+                format!("Windows refused to clear the GPU preference in {hive} (error {e}).")
+            })?;
+        }
+    }
+    let mut map = load_gpu_pref_originals();
+    let mut changed = map.remove(&resolved.to_ascii_lowercase()).is_some();
+    for hive in gpu_pref_target_hives() {
+        let key = format!(
+            "{}|{}",
+            hive.to_ascii_lowercase(),
+            resolved.to_ascii_lowercase()
+        );
+        changed |= map.remove(&key).is_some();
+    }
+    if changed {
+        save_gpu_pref_originals(&map)?;
+    }
+    Ok(())
+}
+
+/// Full proof lines for one added app, for the Live log and the
+/// diagnostic report: stored vs resolved path, every target hive
+/// with the exact registry value name and data read back, running
+/// process paths, and the adapter verdict from passive counters.
+/// A paste of these lines shows exactly where the chain breaks.
+pub fn gpu_app_diagnostic_lines(app: &GpuApp) -> Vec<String> {
+    let resolved = resolve_gpu_app_path(&app.path);
+    let mut lines = vec![format!(
+        "GPU app {}: stored path {}, resolved path {}, choice {}",
+        app.display_name(),
+        app.path,
+        resolved,
+        match app.preference {
+            1 => "Discrete",
+            2 => "Integrated",
+            3 => "Default",
+            _ => "Smart",
+        }
+    )];
+    for (hive, name, data) in gpu_app_raw_entries(&app.path) {
+        lines.push(format!(
+            "GPU app {}: {hive}\\{GPU_PREF_KEY} value \"{name}\" = {}",
+            app.display_name(),
+            data.as_deref().unwrap_or("(absent)")
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let procs = win::app_processes(std::path::Path::new(&resolved));
+        if procs.is_empty() {
+            lines.push(format!(
+                "GPU app {}: not running (preference applies at next launch)",
+                app.display_name()
+            ));
+        } else {
+            for (pid, image) in &procs {
+                lines.push(format!(
+                    "GPU app {}: running pid {pid} image {image}",
+                    app.display_name()
+                ));
+            }
+            let pids: Vec<u32> = procs.iter().map(|(pid, _)| *pid).collect();
+            lines.push(format!(
+                "GPU app {}: running on {}",
+                app.display_name(),
+                win::app_gpu_verdict_now(&pids).label()
+            ));
+        }
+        if win::is_electron_app(std::path::Path::new(&resolved)) {
+            lines.push(format!(
+                "GPU app {}: Electron/Chromium app; hardware acceleration must be ON inside the app or no GPU is used at all",
+                app.display_name()
+            ));
+        }
+    }
+    lines
+}
+
+/// Adapter verdict label for the card: "Running on: Discrete".
+/// Cached briefly by the caller; passive counters, no GPU wake.
+pub fn gpu_app_running_verdict(path: &str) -> AppGpuVerdict {
+    #[cfg(windows)]
+    {
+        let resolved = resolve_gpu_app_path(path);
+        let procs = win::app_processes(std::path::Path::new(&resolved));
+        let pids: Vec<u32> = procs.iter().map(|(pid, _)| *pid).collect();
+        win::app_gpu_verdict_now(&pids)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        AppGpuVerdict::Unknown
+    }
 }
 
 /// Single-instance mutex outcome. Failing to create the mutex at
@@ -1059,8 +1547,26 @@ mod win {
         // "hklm" entry must restore into HKLM, never HKCU.
         if name.eq_ignore_ascii_case("HKLM") {
             HKEY_LOCAL_MACHINE
+        } else if name.to_ascii_uppercase().starts_with("HKU\\") {
+            HKEY_USERS
         } else {
             HKEY_CURRENT_USER
+        }
+    }
+
+    /// (root, subkey) for a hive name. "HKU\<SID>" addresses the
+    /// signed-in user's hive when this process runs as a different
+    /// admin: HKCU would be that admin's hive and a per-app GPU
+    /// preference written there never reaches the signed-in user's
+    /// apps. The SID was validated by core::gpu_pref_hives.
+    fn reg_root_key<'a>(hive_name: &'a str, key: &'a str) -> (HKEY, std::borrow::Cow<'a, str>) {
+        if hive_name.len() > 4 && hive_name[..4].eq_ignore_ascii_case("HKU\\") {
+            (
+                HKEY_USERS,
+                std::borrow::Cow::Owned(format!("{}\\{key}", &hive_name[4..])),
+            )
+        } else {
+            (hive(hive_name), std::borrow::Cow::Borrowed(key))
         }
     }
 
@@ -1074,7 +1580,13 @@ mod win {
     pub fn reg_read_ex(hive_name: &str, key: &str, value: &str) -> Result<Option<RegVal>, u32> {
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            let rc = RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h);
+            let rc = RegOpenKeyExW(
+                reg_root_key(hive_name, key).0,
+                wide(&reg_root_key(hive_name, key).1).as_ptr(),
+                0,
+                KEY_READ,
+                &mut h,
+            );
             if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
                 return Ok(None);
             }
@@ -1105,7 +1617,9 @@ mod win {
                 return Err(ERROR_MORE_DATA);
             }
             // Grow-retry once: the value may have grown between calls.
-            let mut buf = vec![0u8; len as usize];
+            // At least one byte: an empty Vec's pointer is an
+            // alignment address, never handed to the OS.
+            let mut buf = vec![0u8; (len as usize).max(1)];
             let mut rc = RegQueryValueExW(
                 h,
                 wv.as_ptr(),
@@ -1119,7 +1633,7 @@ mod win {
                     RegCloseKey(h);
                     return Err(ERROR_MORE_DATA);
                 }
-                buf = vec![0u8; len as usize];
+                buf = vec![0u8; (len as usize).max(1)];
                 rc = RegQueryValueExW(
                     h,
                     wv.as_ptr(),
@@ -1198,7 +1712,13 @@ mod win {
     pub fn reg_key_state(hive_name: &str, key: &str) -> Option<bool> {
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            let rc = RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h);
+            let rc = RegOpenKeyExW(
+                reg_root_key(hive_name, key).0,
+                wide(&reg_root_key(hive_name, key).1).as_ptr(),
+                0,
+                KEY_READ,
+                &mut h,
+            );
             match rc {
                 0 => {
                     RegCloseKey(h);
@@ -1268,8 +1788,8 @@ mod win {
             let mut h: HKEY = std::ptr::null_mut();
             let mut disp: u32 = 0;
             let rc = RegCreateKeyExW(
-                hive(hive_name),
-                wide(key).as_ptr(),
+                reg_root_key(hive_name, key).0,
+                wide(&reg_root_key(hive_name, key).1).as_ptr(),
                 0,
                 std::ptr::null(),
                 0,
@@ -1316,7 +1836,13 @@ mod win {
     pub fn reg_delete_value(hive_name: &str, key: &str, value: &str) -> Result<(), u32> {
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            let rc = RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_WRITE, &mut h);
+            let rc = RegOpenKeyExW(
+                reg_root_key(hive_name, key).0,
+                wide(&reg_root_key(hive_name, key).1).as_ptr(),
+                0,
+                KEY_WRITE,
+                &mut h,
+            );
             if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
                 return Ok(()); // key absent = value absent
             }
@@ -1337,7 +1863,14 @@ mod win {
         let mut out = Vec::new();
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h) != 0 {
+            if RegOpenKeyExW(
+                reg_root_key(hive_name, key).0,
+                wide(&reg_root_key(hive_name, key).1).as_ptr(),
+                0,
+                KEY_READ,
+                &mut h,
+            ) != 0
+            {
                 return out;
             }
             for i in 0..512u32 {
@@ -1368,7 +1901,14 @@ mod win {
         let mut out = Vec::new();
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(hive(hive_name), wide(key).as_ptr(), 0, KEY_READ, &mut h) != 0 {
+            if RegOpenKeyExW(
+                reg_root_key(hive_name, key).0,
+                wide(&reg_root_key(hive_name, key).1).as_ptr(),
+                0,
+                KEY_READ,
+                &mut h,
+            ) != 0
+            {
                 return out;
             }
             for i in 0..512u32 {
@@ -1706,7 +2246,15 @@ mod win {
             {
                 return None;
             }
-            let fixed = &*(info as *const VS_FIXEDFILEINFO);
+            // info points inside a byte buffer: alignment is not
+            // guaranteed, so fields are read unaligned, and only
+            // after proving the block lies inside the buffer.
+            let start = info as usize;
+            let base = buf.as_ptr() as usize;
+            if start < base || start + len as usize > base + buf.len() {
+                return None;
+            }
+            let fixed = std::ptr::read_unaligned(info as *const VS_FIXEDFILEINFO);
             if fixed.dwSignature != VS_FFI_SIGNATURE as u32 {
                 return None;
             }
@@ -1719,13 +2267,14 @@ mod win {
         let pf86 =
             std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
         let local = std::env::var("LocalAppData").unwrap_or_default();
-        let exe = [
-            Path::new(&pf86).join(r"Microsoft\Edge\Application\msedge.exe"),
-            Path::new(&pf).join(r"Microsoft\Edge\Application\msedge.exe"),
-            Path::new(&local).join(r"Microsoft\Edge\Application\msedge.exe"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file());
+        // Only absolute roots: an empty/relative env value would
+        // probe a path relative to the working directory and could
+        // mistake a planted msedge.exe there for the real Edge.
+        let exe = [&pf86, &pf, &local]
+            .into_iter()
+            .filter(|root| Path::new(root).is_absolute())
+            .map(|root| Path::new(root).join(r"Microsoft\Edge\Application\msedge.exe"))
+            .find(|p| p.is_file());
         // Version from the installed binary first (that is what runs), then
         // the BLBeacon registry value as a fallback.
         let version = exe
@@ -3491,6 +4040,12 @@ mod win {
     /// a plan the restore could not delete (or a state the user
     /// wants to return to) is never stranded without its snapshot.
     /// A manual rollback consumes it as before.
+    fn delete_scheme_quiet(guid: &Guid) {
+        unsafe {
+            PowerDeleteScheme(std::ptr::null_mut(), guid);
+        }
+    }
+
     fn rollback_inner(keep_backup: bool) -> Result<String, String> {
         // Elevation preflight before any mutation: a non-admin rollback
         // must not half-restore HKCU/display and then fail on HKLM.
@@ -3604,6 +4159,31 @@ mod win {
                 }
             }
         }
+        if notes.is_empty() {
+            // Rollback restored the originals; drop their captures
+            // so a later manual change is never undone by a stale
+            // pre-first-apply value.
+            let mut map = load_gpu_pref_originals();
+            let mut changed = false;
+            for (hive_name, key, value, _) in &snap.registry {
+                if key.eq_ignore_ascii_case(GPU_PREF_KEY)
+                    && !value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+                {
+                    let keyed = format!(
+                        "{}|{}",
+                        hive_name.to_ascii_lowercase(),
+                        value.to_ascii_lowercase()
+                    );
+                    changed |= map.remove(&keyed).is_some();
+                    if hive_name.eq_ignore_ascii_case("HKCU") {
+                        changed |= map.remove(&value.to_ascii_lowercase()).is_some();
+                    }
+                }
+            }
+            if changed {
+                let _ = save_gpu_pref_originals(&map);
+            }
+        }
         if notes.is_empty() && !keep_backup {
             // Backup consumed: the Roll back button disables until the
             // next apply writes a fresh snapshot.
@@ -3653,9 +4233,12 @@ mod win {
         }
     }
 
-    /// GPU preference writes from generic discovery: browsers and chat apps
-    /// go to the integrated GPU in Efficient, launchers and games stay on the
-    /// discrete GPU in both modes. Nothing is hardcoded to one person's apps:
+    /// GPU preference writes from generic discovery: browsers follow the
+    /// Settings choice resolved per mode and power source (Smart by
+    /// default: discrete in Maximum plugged in, integrated on battery),
+    /// chat apps go to the integrated GPU in Efficient, launchers and
+    /// games stay on the discrete GPU in both modes. Nothing is
+    /// hardcoded to one person's apps:
     /// an entry is written only for an app that was actually found, and the
     /// user's own lists in the config are honoured on top.
     /// The global DirectX string holds several independent flags,
@@ -3667,7 +4250,7 @@ mod win {
     fn resolve_directx_write(writes: &mut [RegWrite]) {
         for w in writes.iter_mut() {
             if w.value == DIRECTX_GLOBAL_VALUE {
-                let current = match reg_read(w.hive, &w.key, &w.value) {
+                let current = match reg_read(&w.hive, &w.key, &w.value) {
                     Some(RegVal::Str(s)) | Some(RegVal::ExpandStr(s)) => Some(s),
                     _ => None,
                 };
@@ -3691,7 +4274,7 @@ mod win {
         let mut add = |path: &str, pref: u32, label: String| {
             if !w.iter().any(|x| x.value.eq_ignore_ascii_case(path)) {
                 w.push(RegWrite {
-                    hive: "HKCU",
+                    hive: "HKCU".into(),
                     key: key.into(),
                     value: path.to_string(),
                     val: Some(RegVal::Str(format!("GpuPreference={pref};"))),
@@ -3699,19 +4282,6 @@ mod win {
                 });
             }
         };
-        // User pins first: an explicit pin in the config beats the
-        // category default for the same exe.
-        for name in &cfg.high_performance_gpu_apps {
-            let found = find_exe_candidates(name);
-            if found.is_empty() {
-                warnings.push(format!(
-                    "{name} was not found in Program Files, LocalAppData Programs or the startup entries, so no discrete-GPU pin was written for it."
-                ));
-            }
-            for p in found {
-                add(&p, 2, format!("GPU preference 2 (discrete): {p}"));
-            }
-        }
         // Preference 1 only means "integrated" when an integrated GPU
         // actually exists alongside the discrete one. Two discrete cards
         // get the system default, never a fake integrated pin.
@@ -3720,12 +4290,98 @@ mod win {
             && real
                 .iter()
                 .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
+        // Apps the user added first: their choice beats every
+        // category default for the same program. The path is
+        // re-resolved on every apply (Update.exe and old app-*
+        // folders move to the newest real exe, so a Discord update
+        // never strands the preference on a dead version), and the
+        // program is claimed by identity, not just exact path:
+        // discovery finding the same app under another spelling
+        // must not overwrite the user's word with a category
+        // default (chat reset to system default in Maximum was
+        // exactly that bug). A missing exe is named and skipped,
+        // never written blind; the entry stays in Settings so a
+        // reconnected drive just works on next apply.
+        let mut claimed: Vec<String> = Vec::new();
+        for app in &cfg.gpu_apps {
+            let resolved = resolve_gpu_app_path(&app.path);
+            for key in gpu_app_claim_keys(&app.path)
+                .into_iter()
+                .chain(gpu_app_claim_keys(&resolved))
+            {
+                if !claimed.contains(&key) {
+                    claimed.push(key);
+                }
+            }
+            if !Path::new(&resolved).is_file() {
+                warnings.push(format!(
+                    "{} was not found at {}, so no GPU preference was written for it. Remove it in Settings or fix the path.",
+                    app.display_name(),
+                    resolved
+                ));
+                continue;
+            }
+            if !resolved.eq_ignore_ascii_case(&app.path) {
+                warnings.push(format!(
+                    "{}: preference follows the real program at {resolved} (the added path was a launcher or an older version).",
+                    app.display_name()
+                ));
+            }
+            if let Some(pref) = app_gpu_pref(app.preference, mode, hw.on_ac, hybrid, true) {
+                let name = gpu_pref_label(pref).to_ascii_lowercase();
+                add(
+                    &resolved,
+                    pref,
+                    format!("GPU preference {pref} ({name}, restart app): {resolved}"),
+                );
+            }
+        }
+        // Legacy name pins next: an explicit pin in the config beats
+        // the category default for the same exe.
+        for name in &cfg.high_performance_gpu_apps {
+            let found = find_exe_candidates(name);
+            if found.is_empty() {
+                warnings.push(format!(
+                    "{name} was not found in Program Files, LocalAppData Programs or the startup entries, so no discrete-GPU pin was written for it."
+                ));
+            }
+            for p in found {
+                if gpu_app_claim_keys(&p).iter().any(|k| claimed.contains(k)) {
+                    continue;
+                }
+                add(&p, 2, format!("GPU preference 2 (discrete): {p}"));
+            }
+        }
         for app in &discovered {
+            if gpu_app_claim_keys(&app.path)
+                .iter()
+                .any(|k| claimed.contains(k))
+            {
+                // The user added this program themselves; their
+                // choice above already wrote its preference.
+                continue;
+            }
             if app.category.prefers_discrete() {
                 add(
                     &app.path,
                     2,
                     format!("GPU preference 2 (discrete): {}", app.path),
+                );
+            } else if app.category == AppCategory::Browser {
+                // Resolved from the current power source: Windows has
+                // no AC/DC form for this preference, so re-applying
+                // after a plug change is what moves it. The label
+                // names the resolved value, never a promise.
+                let pref = browser_gpu_pref(mode, cfg, hw.on_ac, hybrid);
+                let name = match pref {
+                    2 => "discrete",
+                    1 => "integrated",
+                    _ => "system default",
+                };
+                add(
+                    &app.path,
+                    pref,
+                    format!("GPU preference {pref} ({name}): {}", app.path),
                 );
             } else if mode == Mode::Efficient && hybrid {
                 add(
@@ -3827,6 +4483,19 @@ mod win {
     }
 
     // ---------- apply ----------
+    fn registry_error_text(code: u32, w: &RegWrite) -> String {
+        format!(
+            "registry error {code} ({} {}){}",
+            w.hive,
+            w.key,
+            if code == 5 {
+                " - access denied, run as administrator"
+            } else {
+                ""
+            }
+        )
+    }
+
     pub fn apply(
         mode: Mode,
         cfg: &Config,
@@ -3910,6 +4579,10 @@ mod win {
             reg_read(hive_name, run, app).is_some()
         });
         let (gpu, gpu_warnings) = gpu_pref_writes(mode, cfg, &hw);
+        // Expand to every target hive BEFORE snapshot/write/readback
+        // so the signed-in user's HKU copy is snapshotted, drift-
+        // checked and rolled back exactly like HKCU.
+        let gpu = expand_gpu_pref_writes(gpu, &gpu_pref_target_hives());
         // Re-applying while one of this app's mode plans is active must
         // preserve the original snapshot: rollback still lands on the state
         // before the first apply, not on the mode being replaced. If that
@@ -3977,12 +4650,12 @@ mod win {
                 // their current values are still the pre-apply values.
                 for w in reg_plan.iter().chain(startup.iter()).chain(gpu.iter()) {
                     let known = original.registry.iter().any(|(h, k, v, _)| {
-                        h.eq_ignore_ascii_case(w.hive)
+                        h.eq_ignore_ascii_case(&w.hive)
                             && k.eq_ignore_ascii_case(&w.key)
                             && v.eq_ignore_ascii_case(&w.value)
                     });
                     if !known {
-                        match reg_read_ex(w.hive, &w.key, &w.value) {
+                        match snapshot_old_value(w) {
                             Ok(old) => original.registry.push((
                                 w.hive.to_string(),
                                 w.key.clone(),
@@ -4029,7 +4702,7 @@ mod win {
             None => {
                 let mut snapshot_registry = Vec::new();
                 for w in reg_plan.iter().chain(startup.iter()).chain(gpu.iter()) {
-                    match reg_read_ex(w.hive, &w.key, &w.value) {
+                    match snapshot_old_value(w) {
                         Ok(old) => snapshot_registry.push((
                             w.hive.to_string(),
                             w.key.clone(),
@@ -4151,15 +4824,23 @@ mod win {
         // not delete with no snapshot left to retry from.
         macro_rules! abort {
             () => {{
-                match rollback_inner(true) {
-                    Ok(detail) => {
-                        report.rolled_back = true;
-                        report.rollback_detail = detail;
+                // Every abort here is pre-activation: the new plan
+                // never took effect and no registry/display value
+                // changed yet. Full rollback would destroy the
+                // currently working mode (restoring pre-first-apply
+                // state and deleting both mode plans) for a failure
+                // that changed nothing. Delete only the plan this
+                // apply created, keep the current mode and backup.
+                if !report.plan_guid.is_empty() {
+                    let created = Guid::parse(&report.plan_guid);
+                    if active_scheme() != Some(created) {
+                        delete_scheme_quiet(&created);
                     }
-                    Err(e) => report.rollback_error = Some(e),
                 }
+                report.rollback_detail =
+                    "Apply aborted before activation; the current mode was left untouched.".into();
                 report.finished_at = now_string();
-                progress("Rolled back".into(), 1.0);
+                progress("Aborted, current mode kept".into(), 1.0);
                 return report;
             }};
         }
@@ -4728,27 +5409,41 @@ mod win {
         let write_total = all_writes.len().max(1) as f32;
         let mut reg_failures = 0;
         for (i, w) in all_writes.iter().enumerate() {
-            let rc = match &w.val {
-                Some(v) => reg_write(w.hive, &w.key, &w.value, v),
-                None => reg_delete_value(w.hive, &w.key, &w.value),
+            // Per-app GPU preferences merge with sibling tokens and
+            // land in every target hive (signed-in user included
+            // when elevated as a different admin), exactly like the
+            // immediate write from Settings. A plain HKCU overwrite
+            // here used to erase Auto HDR / flip-model tokens and
+            // strand the preference in the wrong user's hive.
+            let rc = if w.key.eq_ignore_ascii_case(GPU_PREF_KEY) && w.value != DIRECTX_GLOBAL_VALUE
+            {
+                match w.val.as_ref().and_then(|v| match v {
+                    RegVal::Str(s) => parse_gpu_pref_value(s),
+                    _ => None,
+                }) {
+                    Some(pref) => {
+                        crate::platform::record_gpu_pref_original(&w.value).and_then(|()| {
+                            crate::platform::write_gpu_pref_one_hive(&w.hive, &w.value, pref)
+                        })
+                    }
+                    None => match &w.val {
+                        Some(v) => reg_write(&w.hive, &w.key, &w.value, v)
+                            .map_err(|e| registry_error_text(e, w)),
+                        None => reg_delete_value(&w.hive, &w.key, &w.value)
+                            .map_err(|e| registry_error_text(e, w)),
+                    },
+                }
+            } else {
+                match &w.val {
+                    Some(v) => reg_write(&w.hive, &w.key, &w.value, v)
+                        .map_err(|e| registry_error_text(e, w)),
+                    None => reg_delete_value(&w.hive, &w.key, &w.value)
+                        .map_err(|e| registry_error_text(e, w)),
+                }
             };
             if let Err(e) = rc {
                 reg_failures += 1;
-                step(
-                    &mut report,
-                    &w.label,
-                    false,
-                    format!(
-                        "registry error {e} ({} {}){}",
-                        w.hive,
-                        w.key,
-                        if e == 5 {
-                            " - access denied, run as administrator"
-                        } else {
-                            ""
-                        }
-                    ),
-                );
+                step(&mut report, &w.label, false, e);
             }
             if i % 8 == 0 || i + 1 == all_writes.len() {
                 progress(
@@ -5133,6 +5828,7 @@ mod win {
             if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != 0
                 || paths == 0
                 || paths > 64
+                || modes > 4096
             {
                 return None;
             }
@@ -5407,7 +6103,7 @@ mod win {
             reg_read(hive_name, run, app).is_some()
         }));
         let (gpu, _) = gpu_pref_writes(mode, cfg, &hw);
-        writes.extend(gpu);
+        writes.extend(expand_gpu_pref_writes(gpu, &gpu_pref_target_hives()));
         let reg = registry_drift(&writes, &|hive, key, value| reg_read_ex(hive, key, value));
         let reg_bad = reg.iter().filter(|l| l.starts_with("Drift:")).count();
         out.extend(reg);
@@ -5488,6 +6184,638 @@ mod win {
                 Err(format!("Could not open {path} ({})", rc as isize))
             }
         }
+    }
+
+    /// Standard Windows open-file dialog for adding an app exe.
+    /// Returns None when the user cancels. The dialog is the system
+    /// one (same as Settings > Graphics > Add desktop app), so it
+    /// behaves exactly as Windows users expect.
+    pub fn pick_exe_file() -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = wide("Add app");
+        let mut file = vec![0u16; 1024];
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as u32,
+            lpstrTitle: title.as_ptr(),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            ..Default::default()
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+        if end == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
+    }
+
+    /// The exe's own icon as RGBA pixels, extracted the standard way
+    /// (ExtractIconEx + GetIconInfo + GetDIBits). None when the exe
+    /// has no icon or cannot be read; the UI then shows a plain
+    /// placeholder, never a fake icon.
+    pub fn exe_icon_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let wide_path = wide(&path.display().to_string());
+            let mut large: HICON = std::ptr::null_mut();
+            let mut small: HICON = std::ptr::null_mut();
+            let count = ExtractIconExW(wide_path.as_ptr(), 0, &mut large, &mut small, 1);
+            if count == 0 || (large.is_null() && small.is_null()) {
+                return None;
+            }
+            let icon = if large.is_null() { small } else { large };
+            let other = if large.is_null() { large } else { small };
+            let result = icon_to_rgba(icon);
+            if !icon.is_null() {
+                DestroyIcon(icon);
+            }
+            if !other.is_null() {
+                DestroyIcon(other);
+            }
+            result
+        }
+    }
+
+    unsafe fn icon_to_rgba(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(icon, &mut info) == 0 {
+            return None;
+        }
+        let cleanup = |info: &ICONINFO| {
+            if !info.hbmColor.is_null() {
+                DeleteObject(info.hbmColor as HGDIOBJ);
+            }
+            if !info.hbmMask.is_null() {
+                DeleteObject(info.hbmMask as HGDIOBJ);
+            }
+        };
+        if info.hbmColor.is_null() {
+            cleanup(&info);
+            return None;
+        }
+        let mut bm = BITMAP::default();
+        if GetObjectW(
+            info.hbmColor as HGDIOBJ,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bm as *mut BITMAP as *mut core::ffi::c_void,
+        ) == 0
+        {
+            cleanup(&info);
+            return None;
+        }
+        let (w, h) = (bm.bmWidth, bm.bmHeight);
+        if w <= 0 || h <= 0 || w > 512 || h > 512 {
+            cleanup(&info);
+            return None;
+        }
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            cleanup(&info);
+            return None;
+        }
+        let read_bits = |bitmap: HBITMAP, height: i32| -> Option<Vec<u8>> {
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            // Negative height: top-down rows, matching egui images.
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = vec![0u8; (w * height * 4) as usize];
+            let lines = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                height as u32,
+                bits.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                None
+            } else {
+                Some(bits)
+            }
+        };
+        let color = read_bits(info.hbmColor, h);
+        // Old icons carry no alpha channel; the mask decides opacity.
+        let mask = if info.hbmMask.is_null() {
+            None
+        } else {
+            read_bits(info.hbmMask, h)
+        };
+        DeleteDC(dc);
+        cleanup(&info);
+        let mut bits = color?;
+        // BGRA -> RGBA.
+        for px in bits.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        if bits.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            match mask {
+                Some(mask) => {
+                    for (px, m) in bits
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask.as_chunks::<4>().0)
+                    {
+                        // Mask white = transparent, black = opaque.
+                        px[3] = if m[0] > 127 { 0 } else { 255 };
+                    }
+                }
+                None => {
+                    for px in bits.as_chunks_mut::<4>().0 {
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+        Some((w as u32, h as u32, bits))
+    }
+
+    /// PIDs whose image path is exactly this exe (case-insensitive).
+    fn app_pids(path: &Path) -> Vec<u32> {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut ok = Process32FirstW(snap, &mut entry);
+            while ok != 0 {
+                let pid = entry.th32ProcessID;
+                if pid != 0 && pid != std::process::id() {
+                    if let Some(image) = process_image_path(pid) {
+                        // Same program under any version folder:
+                        // Discord running from app-<old> is still
+                        // Discord when the entry points at app-<new>.
+                        let mine = gpu_app_claim_keys(&path.display().to_string());
+                        let theirs = gpu_app_claim_keys(&image);
+                        if theirs.iter().any(|k| mine.contains(k))
+                            && !image.to_ascii_lowercase().ends_with("\\update.exe")
+                        {
+                            out.push(pid);
+                        }
+                    }
+                }
+                ok = Process32NextW(snap, &mut entry);
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    fn process_image_path(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            if ok == 0 || len == 0 {
+                None
+            } else {
+                Some(String::from_utf16_lossy(&buf[..len as usize]))
+            }
+        }
+    }
+
+    pub fn app_running(path: &Path) -> bool {
+        !app_pids(path).is_empty()
+    }
+
+    /// (pid, image path) for every process of this program, any
+    /// version folder. Diagnostic proof of which exe really runs.
+    pub fn app_processes(path: &Path) -> Vec<(u32, String)> {
+        app_pids(path)
+            .into_iter()
+            .filter_map(|pid| process_image_path(pid).map(|image| (pid, image)))
+            .collect()
+    }
+
+    /// Electron proof: resources\app.asar beside the exe (Discord
+    /// and friends). Only then may a Chromium switch be passed.
+    pub fn is_electron_app(path: &Path) -> bool {
+        path.parent()
+            .map(|dir| dir.join("resources").join("app.asar").is_file())
+            .unwrap_or(false)
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, out: *mut *mut u16) -> i32;
+    }
+
+    fn token_user_sid(token: HANDLE) -> Option<String> {
+        unsafe {
+            let mut len = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+            if len == 0 || len > 4096 {
+                return None;
+            }
+            let mut buf = vec![0u8; len as usize];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                len,
+                &mut len,
+            ) == 0
+            {
+                return None;
+            }
+            if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+                return None;
+            }
+            // Byte buffer: alignment not guaranteed.
+            let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+            let mut text: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 || text.is_null() {
+                return None;
+            }
+            let mut n = 0usize;
+            while n < 256 && *text.add(n) != 0 {
+                n += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text as HLOCAL);
+            Some(sid)
+        }
+    }
+
+    /// SID of this process token's user (HKCU owner).
+    pub fn current_user_sid() -> Option<String> {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let sid = token_user_sid(token);
+            CloseHandle(token);
+            sid
+        }
+    }
+
+    /// SID of the signed-in interactive user, from the shell
+    /// (explorer) process. Differs from current_user_sid only when
+    /// elevated as another admin — exactly when HKCU writes would
+    /// land in the wrong hive.
+    pub fn interactive_user_sid() -> Option<String> {
+        unsafe {
+            let shell = GetShellWindow();
+            if shell.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(shell, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let ok = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            CloseHandle(process);
+            if ok == 0 {
+                return None;
+            }
+            let sid = token_user_sid(token);
+            CloseHandle(token);
+            sid
+        }
+    }
+
+    /// One passive PDH collection of GPU Engine instances,
+    /// primed then sampled. Diagnostic/card use only, cached by
+    /// callers; reading counters never wakes a sleeping GPU.
+    fn gpu_engine_instances() -> Vec<(String, f64)> {
+        use windows_sys::Win32::System::Performance::*;
+        unsafe {
+            let mut query: PDH_HQUERY = std::ptr::null_mut();
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
+                return Vec::new();
+            }
+            let path = wide("\\GPU Engine(*)\\Utilization Percentage");
+            let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0
+                || counter.is_null()
+            {
+                PdhCloseQuery(query);
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            if PdhCollectQueryData(query) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if PdhCollectQueryData(query) == 0 {
+                    let mut size: u32 = 0;
+                    let mut count: u32 = 0;
+                    let rc = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut size,
+                        &mut count,
+                        std::ptr::null_mut(),
+                    );
+                    if rc == PDH_MORE_DATA && size > 0 && size <= 16 * 1024 * 1024 {
+                        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+                        if PdhGetFormattedCounterArrayW(
+                            counter,
+                            PDH_FMT_DOUBLE,
+                            &mut size,
+                            &mut count,
+                            buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+                        ) == 0
+                        {
+                            let items = std::slice::from_raw_parts(
+                                buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                                (count as usize).min(
+                                    size as usize
+                                        / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
+                                ),
+                            );
+                            for item in items {
+                                let status = item.FmtValue.CStatus;
+                                if (status != PDH_CSTATUS_VALID_DATA
+                                    && status != PDH_CSTATUS_NEW_DATA)
+                                    || item.szName.is_null()
+                                {
+                                    continue;
+                                }
+                                // Bound to the filled buffer, like
+                                // the sensor path: 512 alone could
+                                // still walk past its end.
+                                let buf_start = buf.as_ptr() as usize;
+                                let buf_end = buf_start + size as usize;
+                                let name_start = item.szName as usize;
+                                let max_len = if name_start >= buf_start && name_start < buf_end {
+                                    ((buf_end - name_start) / 2).min(512)
+                                } else {
+                                    0
+                                };
+                                let mut len = 0usize;
+                                while len < max_len && *item.szName.add(len) != 0 {
+                                    len += 1;
+                                }
+                                out.push((
+                                    String::from_utf16_lossy(std::slice::from_raw_parts(
+                                        item.szName,
+                                        len,
+                                    )),
+                                    item.FmtValue.Anonymous.doubleValue,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            PdhCloseQuery(query);
+            out
+        }
+    }
+
+    /// Adapter verdict for these PIDs right now. Roles come from
+    /// detected hardware identity vs display attachment; unknown
+    /// roles stay Unknown, never guessed.
+    pub fn app_gpu_verdict_now(pids: &[u32]) -> AppGpuVerdict {
+        if pids.is_empty() {
+            return AppGpuVerdict::NotRunning;
+        }
+        let hw = detect_with_config(&Config::default());
+        let real = real_gpus(&hw.gpus);
+        let discrete = real.iter().find(|g| is_discrete_gpu(g));
+        let integrated = real.iter().find(|g| is_integrated_gpu(g));
+        let discrete_drives = match (discrete, integrated) {
+            (Some(d), Some(i)) => match (
+                gpu_drives_display(d, &hw.display_gpus),
+                gpu_drives_display(i, &hw.display_gpus),
+            ) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
+            },
+            _ => None,
+        };
+        app_gpu_verdict(
+            pids,
+            &gpu_engine_instances(),
+            display_adapter_luids().as_deref(),
+            discrete_drives,
+        )
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        // CreateProcessAsUserW needs SeAssignPrimaryTokenPrivilege,
+        // which a different-admin token does not hold (error 1314).
+        // CreateProcessWithTokenW needs only SeImpersonatePrivilege,
+        // which administrators hold, so de-elevation works when
+        // elevated as another admin too.
+        fn CreateProcessWithTokenW(
+            token: HANDLE,
+            logon_flags: u32,
+            application_name: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *const core::ffi::c_void,
+            current_directory: *const u16,
+            startup_info: *const STARTUPINFOW,
+            process_information: *mut PROCESS_INFORMATION,
+        ) -> i32;
+    }
+
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateEnvironmentBlock(
+            env: *mut *mut core::ffi::c_void,
+            token: HANDLE,
+            inherit: i32,
+        ) -> i32;
+        fn DestroyEnvironmentBlock(env: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Launch de-elevated with the signed-in user's token (from
+    /// the shell process). AetherMode runs elevated for mode
+    /// apply; a child spawned normally inherits that admin token,
+    /// and Chromium/Electron apps launched elevated can lose
+    /// their GPU process / hardware acceleration entirely — one
+    /// more silent "still nothing". The app must start exactly
+    /// as double-clicking it would: same user, same token.
+    fn launch_deelevated(path: &Path, switch: Option<&str>) -> Result<(), String> {
+        unsafe {
+            let shell = GetShellWindow();
+            if shell.is_null() {
+                return Err("no shell window".into());
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(shell, &mut pid);
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return Err("shell process unreadable".into());
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let ok = OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token);
+            CloseHandle(process);
+            if ok == 0 {
+                return Err("shell token unreadable".into());
+            }
+            let mut primary: HANDLE = std::ptr::null_mut();
+            // SecurityImpersonation = 2, TokenPrimary = 1.
+            let ok = DuplicateTokenEx(
+                token,
+                0x0200_0000, // MAXIMUM_ALLOWED
+                std::ptr::null(),
+                2,
+                1,
+                &mut primary,
+            );
+            CloseHandle(token);
+            if ok == 0 || primary.is_null() {
+                return Err("token duplicate failed".into());
+            }
+            let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
+            let have_env = CreateEnvironmentBlock(&mut env, primary, 0) != 0;
+            let exe = path.display().to_string();
+            let mut cmdline = wide(&match switch {
+                Some(sw) => format!("\"{exe}\" {sw}"),
+                None => format!("\"{exe}\""),
+            });
+            let dir = path
+                .parent()
+                .map(|d| wide(&d.display().to_string()))
+                .unwrap_or_else(|| wide("."));
+            let mut startup: STARTUPINFOW = std::mem::zeroed();
+            startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            let mut info: PROCESS_INFORMATION = std::mem::zeroed();
+            const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+            const LOGON_WITH_PROFILE: u32 = 0x0000_0001;
+            let ok = CreateProcessWithTokenW(
+                primary,
+                LOGON_WITH_PROFILE,
+                std::ptr::null(),
+                cmdline.as_mut_ptr(),
+                if have_env {
+                    CREATE_UNICODE_ENVIRONMENT
+                } else {
+                    0
+                },
+                if have_env { env } else { std::ptr::null() },
+                dir.as_ptr(),
+                &startup,
+                &mut info,
+            );
+            let error = if ok == 0 { GetLastError() } else { 0 };
+            if have_env {
+                DestroyEnvironmentBlock(env);
+            }
+            CloseHandle(primary);
+            if ok == 0 {
+                return Err(format!("CreateProcessWithToken error {error}"));
+            }
+            CloseHandle(info.hProcess);
+            CloseHandle(info.hThread);
+            Ok(())
+        }
+    }
+
+    /// Launch the added app from its own folder, as double-clicking
+    /// it would. The GPU preference is read by Windows at launch;
+    /// a proven Chromium/Electron app also gets Chromium's own
+    /// GPU switch for the chosen preference. Elevated launches
+    /// de-elevate to the signed-in user first.
+    pub fn launch_app(path: &Path, pref: Option<u32>) -> Result<(), String> {
+        let resolved = resolve_gpu_app_path(&path.display().to_string());
+        let path = Path::new(&resolved);
+        if !path.is_file() {
+            return Err(format!("{} was not found.", path.display()));
+        }
+        let switch = pref.and_then(|pref| {
+            chromium_gpu_switch(
+                path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                is_electron_app(path),
+                pref,
+            )
+        });
+        // Never launch elevated silently: an elevated Chromium
+        // app can lose hardware acceleration entirely, which reads
+        // as the GPU preference doing nothing. If de-elevation
+        // fails, say so and launch nothing.
+        if is_elevated() {
+            return launch_deelevated(path, switch).map_err(|e| {
+                format!(
+                    "Could not launch {} as the signed-in user ({e}), so it was not launched elevated: an elevated launch can lose GPU acceleration. Launch it normally instead.",
+                    path.display()
+                )
+            });
+        }
+        let mut cmd = std::process::Command::new(path);
+        if let Some(dir) = path.parent() {
+            cmd.current_dir(dir);
+        }
+        if let Some(sw) = switch {
+            cmd.arg(sw);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not launch {}: {e}", path.display()))
+    }
+
+    /// Graceful restart: ask every top-level window of the app to
+    /// close (WM_CLOSE, so save prompts still appear), wait for the
+    /// process to exit, then launch it again so the GPU preference
+    /// takes effect. Never force-kills: if the app is still running
+    /// after the wait, it is left alone and the user is told.
+    pub fn restart_app(path: &Path, pref: Option<u32>) -> Result<String, String> {
+        let resolved = resolve_gpu_app_path(&path.display().to_string());
+        let path = Path::new(&resolved);
+        let pids = app_pids(path);
+        if pids.is_empty() {
+            launch_app(path, pref)?;
+            return Ok("Launched. It starts on the chosen GPU.".into());
+        }
+        unsafe extern "system" fn close_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let pids = &*(lparam as *const Vec<u32>);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pids.contains(&pid) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            1
+        }
+        unsafe {
+            EnumWindows(Some(close_window), &pids as *const Vec<u32> as LPARAM);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if app_pids(path).is_empty() {
+                launch_app(path, pref)?;
+                return Ok("Restarted. It now runs on the chosen GPU.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Err(
+            "The app is still running. Chat apps like Discord close to the tray instead of quitting: quit it from its tray icon (right-click, Quit), then launch it here. It only moves GPU on a real restart."
+                .into(),
+        )
     }
 
     /// Single instance via a named mutex. The handle is leaked on purpose:
@@ -5752,8 +7080,13 @@ mod tests {
         let (state, notes) = load_state_from(&[dir.clone(), legacy.clone()]);
         assert_eq!(state.last_mode.as_deref(), Some("Efficient"));
         assert!(state.scan_seen);
-        assert_eq!(notes.len(), 1);
+        assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(dir.join("state.json.bad2").is_file());
+        // Healed from legacy: a second load makes no new .bad copy.
+        let (again, notes) = load_state_from(&[dir.clone(), legacy.clone()]);
+        assert_eq!(again.last_mode.as_deref(), Some("Efficient"));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!dir.join("state.json.bad3").exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&legacy);
     }

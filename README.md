@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/AetherMode/releases"><img src="https://img.shields.io/github/v/release/iK4w4/AetherMode" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/download_size-~6.9_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~7.4_MB-brightgreen" alt="Download size">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm_Noncommercial_1.0.0-333" alt="License"></a>
   <a href="https://github.com/iK4w4/AetherMode/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherMode/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -71,6 +71,7 @@ A desktop has no battery or lid, so those settings are never touched.
 | **Theme** | System, Dark or Light; System follows the Windows app mode |
 | **Light at idle** | Slow sensor and theme checks only, cached rows read not copied; sitting open costs near zero |
 | **About** | Version, credits, safety rules and the manual checks |
+| **Browser speed** | Smart browser GPU (discrete in Maximum plugged in, integrated on battery), hardware acceleration on, Maximum keeps tabs awake and background timers unthrottled, Efficient sleeps tabs at your chosen level; restart the browser after switching |
 | **Standalone** | Calls no other app or tool. Windows APIs only |
 
 ## Screenshots
@@ -90,10 +91,13 @@ A desktop has no battery or lid, so those settings are never touched.
 ## Good to know
 
 - Vendor profile and fan settings are exact manual steps per brand, shown in the app. Nothing is faked, no fan boost, ever.
+- Browser GPU preference has no AC/DC form in Windows, so Smart resolves it at apply time from the power source: re-apply the mode after plugging or unplugging, and restart the browser, to move it. On battery the integrated GPU is chosen so the discrete GPU can sleep.
+- **Apps on GPU** (Settings) does the same per app: add an exe and pick Smart, Discrete, Integrated or Default: the choice writes at once, the card shows what Windows holds, and restarting the app moves it (chat apps need a tray quit first). Smart is Discrete only in Maximum plugged in, so pick Discrete to force the discrete GPU in every mode. Launcher and versioned-folder paths (Discord's Update.exe, old app folders) resolve to the newest real exe automatically. The card names the adapter a running app is actually on, and the diagnostic report carries the exact registry value read back, running process paths and that verdict as proof. Some apps choose their own GPU and may ignore the preference; Electron apps launched from here also get the Chromium GPU switch, and hardware acceleration must be on inside the app. On a single-GPU machine there is nothing to choose and nothing is written.
 - GPU load counts both adapters from the passive Windows counters Task Manager uses; no vendor tool is queried, so a sleeping discrete GPU stays asleep and shows a dash until a game wakes it.
 - No services or drivers are disabled.
 - Settings live in `AetherMode.toml` beside the exe, or in `%LOCALAPPDATA%\AetherMode` when that folder is not writable. Rollback backups and app state live in `%LOCALAPPDATA%\AetherMode` so a newer copy in a new folder still finds them.
 - Settings presets (Everyday, Desk, Travel, Quiet, Present) fill the brightness, refresh, timer, Energy Saver levels, low-battery warning and Efficient idle dim values in one click, Travel Maximum guard at 30% with warning at 20% and idle dim at 25%, Quiet warning at 15% and idle dim at 20%, Present idle dim at 50% so a shared screen stays readable, and Present bright with the screen staying on plugged in while battery timers stay bounded and guarded, without touching app lists or switches; tweak a slider afterwards and the set reads Custom, and nothing saves or applies until you save and apply a mode.
+- Settings is two balanced columns of cards (Preset, Display, Timers and Battery on the left; Browser, Apps on GPU and At a glance on the right, with Policies, the app lists and Files below them), every slider label, track and value on one row; at narrow widths the same cards stack in reading order. Hover a label for its full explanation.
 - To remove it fully: roll back in the app first if you want the old power settings back (deleting files alone leaves the applied mode in place), close the app, delete the folder with the exe, then delete `%LOCALAPPDATA%\AetherMode` too — paste that path into the File Explorer address bar to open it. Keeping that folder instead keeps your settings and rollback backup for a later copy.
 
 ## If something looks wrong

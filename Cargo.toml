@@ -1,6 +1,6 @@
 [package]
 name = "aethermode"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "One-switch Maximum / Efficient power modes for any laptop, desktop or handheld. Pure Rust."
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
@@ -41,6 +41,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

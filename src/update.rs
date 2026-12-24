@@ -649,7 +649,11 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
         return false;
     }
     let attempts = attempts + 1;
-    if attempts > MAX_UPDATE_ATTEMPTS && !old_exe_path(exe).exists() {
+    if attempts > MAX_UPDATE_ATTEMPTS
+        && (!old_exe_path(exe).exists()
+            || !read_small_text(&old_marker_path(exe), 1024)
+                .is_some_and(|text| text.trim() == "aethermode update"))
+    {
         // Nothing left to roll back to: clear the stale marker
         // instead of bumping it forever.
         let _ = std::fs::remove_file(pending_marker_path(exe));
@@ -669,7 +673,11 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
 /// .failed (never deleted blind), the marker is cleared.
 pub fn rollback_to_old(exe: &Path) -> bool {
     let old = old_exe_path(exe);
-    if !old.exists() {
+    // Ownership first: an unmarked .old is the user's own file and
+    // is never moved over the exe, whatever a pending marker says.
+    let ours = read_small_text(&old_marker_path(exe), 1024)
+        .is_some_and(|text| text.trim() == "aethermode update");
+    if !ours || !old.exists() {
         return false;
     }
     // Keep the failed exe beside the restored one, under the first
@@ -800,11 +808,15 @@ pub fn download_and_install_progress(
     // The pending marker is what rolls back a new exe that cannot
     // start: if it cannot be written, say the update IS installed
     // but unguarded, never that nothing changed.
-    write_pending_marker(&exe, &release.version).map_err(|e| {
-        format!(
-            "the update is installed, but its rollback marker could not be written ({e}); reopen AetherMode to use it"
-        )
-    })?;
+    // Installed-but-marker-failed must never read as a plain
+    // failure: retrying would replace the exe again and destroy
+    // the .old rollback copy of the previous version. The
+    // "installed:" prefix tells the UI to reopen only.
+    if let Err(e) = write_pending_marker(&exe, &release.version) {
+        return Err(format!(
+            "installed:the update is installed, but its rollback marker could not be written ({e}); reopening it now"
+        ));
+    }
     let _ = std::fs::remove_dir(&dir);
     Ok(exe)
 }
@@ -1062,6 +1074,7 @@ mod tests {
         let exe = dir.join("AetherMode.exe");
         std::fs::write(&exe, b"MZ-new").unwrap();
         std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
         write_pending_marker(&exe, "0.3.1").unwrap();
         // Launches that never confirm: first MAX attempts pass.
         for _ in 0..MAX_UPDATE_ATTEMPTS {
@@ -1123,7 +1136,12 @@ mod tests {
         assert!(replace_exe(&exe, &new).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"user copy");
-        // Rollback keeps an existing .failed and uses .failed2.
+        // Unmarked .old is never rolled back over the exe either.
+        assert!(!rollback_to_old(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"user copy");
+        // Marked .old rolls back, keeping an existing .failed.
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
         std::fs::write(dir.join("AetherMode.exe.failed"), b"user failed").unwrap();
         assert!(rollback_to_old(&exe));
         assert_eq!(std::fs::read(&exe).unwrap(), b"user copy");

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.2
+
+### Added
+
+- **Browser GPU choice** — Smart (discrete GPU in Maximum plugged in, integrated on battery, system default in Efficient plugged in), Discrete in Maximum, or Integrated always, in Settings; resolved at apply time from the power source, restart the browser to move it.
+- **Browser hardware acceleration** — on in both modes by policy so rendering never falls back to software CPU work, with a Settings switch that returns the choice to the browser for a driver that breaks with it.
+- **Efficient memory saver level** — Moderate, Balanced (default) or Maximum savings in Settings, instead of always the maximum-savings level that inactivates tabs soonest.
+- **Apps on GPU** — add any app exe in Settings (picker or drag onto the window), see its real icon, and pick Smart, Discrete, Integrated or Default per app; Smart uses the discrete GPU in Maximum plugged in and integrated on battery, Launch and Restart buttons make the restart Windows needs one click, and a missing exe is named instead of written blind.
+
+### Changed
+
+- **Per-frame waste removed** — Dashboard, Scan and Settings borrow the machine scan instead of cloning it (and the whole apply report) every frame, font family names are cached instead of allocated per text call, settings warnings are cached until a value changes, shortcut help is static text, and the system-theme check no longer wakes a minimized window.
+- **Settings balanced cards** — two equal columns on one atom grid (Preset, Display, Timers, Battery, GPU pinned apps and Files left; Browser, Apps on GPU, At a glance, Policies and Startup app lists right), slider label, track and value on one row, segmented choices and switches ending on the same right edge, At a glance values wrapping whole instead of truncating, and the same cards stacking in reading order at narrow widths with no clipping.
+- **Alignment remake** — Settings columns balance with no dead column (Browser is its own card, At a glance is five compact rows), every tab shares one content right edge, tile grids keep column width on short last rows, card titles and elided text centre on the same optical line, chips cap and elide with a tooltip instead of painting past cards, and the sidebar brand, nav, credit and footer share one icon axis.
+- **Browser policies are explicit per mode** — Maximum turns Memory Saver and Battery Saver off and stops intensive background timer throttling instead of removing policies and leaving a user's own saver choices throttling Maximum; Efficient enables them, background mode stays off in both modes.
+
+### Fixed
+
+- **Apps on GPU actually applies** — adding an app or changing its choice writes the Windows preference at once and saves itself instead of waiting for Save plus a full mode apply, the card shows the preference Windows actually holds, and Smart resolving to system default in Efficient plugged in is named with the Discrete fix instead of looking dead.
+- **Discord and Squirrel apps follow the real exe** — Update.exe and old app-version folders resolve to the newest program exe on add and on every apply, and a category default for the same program can no longer overwrite the user's explicit choice under a different path spelling.
+- **Restart honesty** — launching an already-running app no longer claims it moved GPU, restart closes hidden tray windows too, and chat apps that close to the tray are named with the tray-quit step.
+- **Log section memory** — toggled-section state for pruned log lines is dropped with the lines instead of accumulating for the whole session, and the diagnostics problems check no longer waits on a flag that was already cleared.
+- **Two-column overflow** — Settings, Scan and About columns no longer run 8 px past the content edge, the close-with-unsaved buttons fill the dialog exactly, and tile detail wraps whole words instead of splitting them.
+- **Apps on GPU reaches the right user** — when the app runs as a different admin than the signed-in user, the preference also lands in the signed-in user's hive (the one Windows reads for their apps) instead of only the admin's, sibling per-app tokens like Auto HDR survive every write, and apps launched from here start de-elevated as the signed-in user with Chromium's own GPU switch for Electron apps, since an elevated Chromium launch can lose hardware acceleration entirely.
+- **Apps on GPU proof** — the card names the adapter a running app is actually on from passive counters, and the Live log and diagnostic report carry stored and resolved paths, the exact registry value read back per hive, running process paths and the adapter verdict for every added app.
+- **Failed apply keeps the working mode** — an apply that fails before the new plan activates now deletes only the plan it created and leaves the current mode, registry layer and backup untouched, instead of rolling back to the pre-first-apply state and deleting both mode plans.
+- **Update retry cannot eat its rollback** — if the exe was replaced but the rollback marker write failed, retry only reopens instead of reinstalling over the previous version's rollback copy.
+- **Elevation never changes settings home** — when a config exists both beside the exe and in the per-user folder, the per-user copy wins either way, so elevated and unelevated runs load the same settings.
+- **Preserved backup cannot outgrow its cap** — the snapshot registry-entry limit now allows preserving-merge accumulation across re-applies instead of eventually rejecting the app's own backup and blocking every apply.
+- **Small honesty fixes** — a manual update check during the startup check adopts it and reports, drift and rollback no longer show the previous job's progress percent, a corrupt state file healed from the legacy copy no longer piles a new backup copy every launch, and Roll back availability refreshes the moment apply or rollback finishes.
+- **Signed-in user GPU preference is snapshotted too** — when AetherMode runs as a different admin, the preference written into the signed-in user's hive is now in the backup, drift check and rollback exactly like the admin hive, instead of being written with no way back.
+- **Sibling GPU tokens never read as drift** — Auto HDR, flip-model and adapter tokens beside the preference are judged separately, and removing an app restores its original value or strips only the preference token instead of deleting the whole entry.
+- **GPU original capture cannot lie** — a registry read error or a failed backup save stops the write instead of recording the value as absent, and a value the user changed after AetherMode wrote it becomes the new original instead of a stale capture undoing their change.
+- **Apps never launch elevated silently** — launching de-elevates through the signed-in user's token in a way that also works under a different admin, and if that fails nothing launches and the reason is named, instead of an elevated launch that can lose GPU acceleration.
+- **Update rollback respects file ownership** — an unmarked `.old` file is never rolled back over the exe, and ghost icon buttons stay bare until hover like the labelled ghost buttons.
+- **Browser Battery Saver value** — Efficient writes the current below-threshold value instead of the deprecated value Chrome treats as below-threshold since version 121.
+
 ## 0.3.1
 
 ### Added

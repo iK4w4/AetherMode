@@ -2386,7 +2386,7 @@ pub enum RegVal {
 /// One registry write: set the value, or delete it when `val` is None.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegWrite {
-    pub hive: &'static str,
+    pub hive: std::borrow::Cow<'static, str>,
     pub key: String,
     pub value: String,
     pub val: Option<RegVal>,
@@ -2483,6 +2483,41 @@ pub struct BrowserPresence {
     pub brave: bool,
 }
 
+/// Browser GPU preference for a mode and power source, as the Windows
+/// GpuPreference value: 0 system default, 1 power saving (integrated),
+/// 2 high performance (discrete). The preference itself has no AC/DC
+/// form in Windows, so the choice is resolved at apply time from the
+/// current source and named honestly in the log; re-applying after a
+/// plug change moves it. Smart (0) is the default: discrete only where
+/// power is free (Maximum plugged in, where a browser left on a weak
+/// integrated GPU can stall on video and canvas), integrated on
+/// battery in both modes so the discrete GPU can sleep, and the system
+/// default in Efficient plugged in. Discrete in Maximum (1) keeps the
+/// discrete GPU in Maximum on battery too, for users who chose speed
+/// over drain. Integrated always (2) never wakes the discrete GPU for
+/// a browser. Without a hybrid pair there is nothing to choose, so
+/// only the discrete request (which Windows maps to the best adapter)
+/// or the system default is ever written, never a fake integrated pin.
+pub fn browser_gpu_pref(mode: Mode, cfg: &Config, on_ac: Option<bool>, hybrid: bool) -> u32 {
+    let integrated = if hybrid { 1 } else { 0 };
+    match cfg.browser_gpu_preference {
+        2 => integrated,
+        1 => {
+            if mode == Mode::Maximum {
+                2
+            } else {
+                integrated
+            }
+        }
+        _ => match (mode, on_ac) {
+            (Mode::Maximum, Some(false)) => integrated,
+            (Mode::Maximum, _) => 2,
+            (Mode::Efficient, Some(false)) => integrated,
+            (Mode::Efficient, _) => 0,
+        },
+    }
+}
+
 pub fn registry_plan(
     mode: Mode,
     cfg: &Config,
@@ -2493,28 +2528,28 @@ pub fn registry_plan(
     let d = |v: u32| Some(RegVal::Dword(v));
     let mut w = vec![
         RegWrite {
-            hive: "HKCU",
+            hive: "HKCU".into(),
             key: r"Software\Microsoft\GameBar".into(),
             value: "AutoGameModeEnabled".into(),
             val: d(1),
             label: "Game Mode on".into(),
         },
         RegWrite {
-            hive: "HKCU",
+            hive: "HKCU".into(),
             key: r"Software\Microsoft\GameBar".into(),
             value: "AllowAutoGameMode".into(),
             val: d(1),
             label: "Game Mode allowed".into(),
         },
         RegWrite {
-            hive: "HKCU",
+            hive: "HKCU".into(),
             key: r"System\GameConfigStore".into(),
             value: "GameDVR_Enabled".into(),
             val: d(0),
             label: "Game DVR capture off".into(),
         },
         RegWrite {
-            hive: "HKCU",
+            hive: "HKCU".into(),
             key: r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR".into(),
             value: "AppCaptureEnabled".into(),
             val: d(0),
@@ -2533,7 +2568,7 @@ pub fn registry_plan(
         // for any game it breaks. Restart the game to take effect,
         // as Microsoft documents.
         RegWrite {
-            hive: "HKCU",
+            hive: "HKCU".into(),
             key: GPU_PREF_KEY.into(),
             value: DIRECTX_GLOBAL_VALUE.into(),
             val: Some(RegVal::Str("SwapEffectUpgradeEnable=1;".into())),
@@ -2553,7 +2588,7 @@ pub fn registry_plan(
         // network value takes effect after a restart, as Microsoft
         // documents; the write and read-back still verify at once.
         RegWrite {
-            hive: "HKLM",
+            hive: "HKLM".into(),
             key: MMCSS_KEY.into(),
             value: "SystemResponsiveness".into(),
             val: d(if max { 10 } else { 20 }),
@@ -2564,7 +2599,7 @@ pub fn registry_plan(
             },
         },
         RegWrite {
-            hive: "HKLM",
+            hive: "HKLM".into(),
             key: MMCSS_KEY.into(),
             value: "NetworkThrottlingIndex".into(),
             val: d(if max { 70 } else { 10 }),
@@ -2594,7 +2629,7 @@ pub fn registry_plan(
         // label names the restart; write and read-back verify at
         // once, and rollback restores the previous value.
         RegWrite {
-            hive: "HKLM",
+            hive: "HKLM".into(),
             key: PRIORITY_CONTROL_KEY.into(),
             value: "Win32PrioritySeparation".into(),
             val: d(2),
@@ -2602,7 +2637,33 @@ pub fn registry_plan(
         },
     ];
     if cfg.apply_browser_policies {
-        let (saver, mem, batt, bg) = (1, 2, 2, 0); // Efficient values; Maximum removes policies, restoring browser defaults
+        // Browser speed policies, written explicitly per mode instead
+        // of removing them in Maximum: a removed policy leaves the
+        // user's own saver choices in force, so Maximum could still
+        // discard tabs and throttle frame rate. Maximum turns Memory
+        // Saver and Battery Saver off and stops intensive background
+        // timer throttling (background JavaScript timers coalesced to
+        // once a minute after five hidden minutes, which stalls web
+        // apps left in a background tab); Efficient turns them on at
+        // the chosen Memory Saver level (balanced by default, not the
+        // maximum-savings level that inactivates tabs soonest) and
+        // Battery Saver only below its low-battery threshold, the
+        // current documented value (2 is deprecated and treated as
+        // below-threshold since Chrome 121). Background mode stays off
+        // in both modes: a browser left running after its last window
+        // costs memory for a faster reopen only. Hardware acceleration
+        // is forced on only when the user left that switch on, because
+        // software rendering burns CPU in both modes; off removes the
+        // policy and returns the choice to the browser. Every value
+        // is read back after writing and captured in the rollback
+        // snapshot; browsers need a restart to pick them up.
+        let saver = 1;
+        let bg = 0;
+        let hardware_accel = if cfg.browser_hardware_acceleration {
+            d(1)
+        } else {
+            None
+        };
         for key in [
             browsers
                 .chrome
@@ -2615,16 +2676,28 @@ pub fn registry_plan(
         .flatten()
         {
             for (value, v) in [
-                ("HighEfficiencyModeEnabled", saver),
-                ("MemorySaverModeSavings", mem),
-                ("BatterySaverModeAvailability", batt),
-                ("BackgroundModeEnabled", bg),
+                ("HighEfficiencyModeEnabled", d(if max { 0 } else { saver })),
+                (
+                    "MemorySaverModeSavings",
+                    d(if max {
+                        0
+                    } else {
+                        cfg.efficient_memory_saver_level.min(2)
+                    }),
+                ),
+                ("BatterySaverModeAvailability", d(if max { 0 } else { 1 })),
+                ("BackgroundModeEnabled", d(bg)),
+                (
+                    "IntensiveWakeUpThrottlingEnabled",
+                    d(if max { 0 } else { 1 }),
+                ),
+                ("HardwareAccelerationModeEnabled", hardware_accel.clone()),
             ] {
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
                     key: key.into(),
                     value: value.into(),
-                    val: if max { None } else { d(v) },
+                    val: v,
                     label: format!("Browser policy {value}"),
                 });
             }
@@ -2638,33 +2711,41 @@ pub fn registry_plan(
                     ("SleepingTabsTimeout", if max { 7200 } else { 300 }),
                     ("StartupBoostEnabled", if max { 1 } else { 0 }),
                     ("BackgroundModeEnabled", bg),
+                    ("IntensiveWakeUpThrottlingEnabled", if max { 0 } else { 1 }),
                 ] {
                     w.push(RegWrite {
-                        hive: "HKLM",
+                        hive: "HKLM".into(),
                         key: edge.into(),
                         value: value.into(),
                         val: d(v),
                         label: format!("Edge policy {value}"),
                     });
                 }
+                w.push(RegWrite {
+                    hive: "HKLM".into(),
+                    key: edge.into(),
+                    value: "HardwareAccelerationModeEnabled".into(),
+                    val: hardware_accel.clone(),
+                    label: "Edge policy HardwareAccelerationModeEnabled".into(),
+                });
                 // Below 166: the EfficiencyMode pair. The new-generation
                 // value is removed so both generations are never set at once.
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
                     key: edge.into(),
                     value: "EfficiencyModeEnabled".into(),
                     val: if max { None } else { d(1) },
                     label: "Edge efficiency enabled".into(),
                 });
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
                     key: edge.into(),
                     value: "EfficiencyMode".into(),
                     val: if max { None } else { d(5) },
                     label: "Edge efficiency mode".into(),
                 });
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
                     key: edge.into(),
                     value: "BatterySaverModeAvailability".into(),
                     val: None,
@@ -2677,9 +2758,10 @@ pub fn registry_plan(
                     ("SleepingTabsTimeout", if max { 7200 } else { 300 }),
                     ("StartupBoostEnabled", if max { 1 } else { 0 }),
                     ("BackgroundModeEnabled", bg),
+                    ("IntensiveWakeUpThrottlingEnabled", if max { 0 } else { 1 }),
                 ] {
                     w.push(RegWrite {
-                        hive: "HKLM",
+                        hive: "HKLM".into(),
                         key: edge.into(),
                         value: value.into(),
                         val: d(v),
@@ -2687,21 +2769,28 @@ pub fn registry_plan(
                     });
                 }
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
+                    key: edge.into(),
+                    value: "HardwareAccelerationModeEnabled".into(),
+                    val: hardware_accel.clone(),
+                    label: "Edge policy HardwareAccelerationModeEnabled".into(),
+                });
+                w.push(RegWrite {
+                    hive: "HKLM".into(),
                     key: edge.into(),
                     value: "BatterySaverModeAvailability".into(),
-                    val: if max { None } else { d(1) },
+                    val: d(if max { 0 } else { 1 }),
                     label: "Edge battery saver availability".into(),
                 });
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
                     key: edge.into(),
                     value: "EfficiencyModeEnabled".into(),
                     val: None,
                     label: "Edge old efficiency policy removed".into(),
                 });
                 w.push(RegWrite {
-                    hive: "HKLM",
+                    hive: "HKLM".into(),
                     key: edge.into(),
                     value: "EfficiencyMode".into(),
                     val: None,
@@ -2762,7 +2851,7 @@ pub fn startup_writes(
         for (hive_name, run, approved) in locs {
             if run_exists(hive_name, run, app) {
                 let write = RegWrite {
-                    hive: hive_name,
+                    hive: hive_name.into(),
                     key: approved.into(),
                     value: app.into(),
                     val: if enable { None } else { Some(off.clone()) },
@@ -2804,7 +2893,7 @@ pub type RegReader<'a> = &'a dyn Fn(&str, &str, &str) -> Result<Option<RegVal>, 
 pub fn registry_drift(writes: &[RegWrite], read: RegReader<'_>) -> Vec<String> {
     let mut out = Vec::new();
     for w in writes {
-        let actual = match read(w.hive, &w.key, &w.value) {
+        let actual = match read(&w.hive, &w.key, &w.value) {
             Ok(actual) => actual,
             Err(code) => {
                 out.push(format!(
@@ -2825,8 +2914,44 @@ pub fn registry_drift(writes: &[RegWrite], read: RegReader<'_>) -> Vec<String> {
                 (Some(RegVal::Binary(_)), Some(RegVal::Binary(bytes))) => bytes.first() == Some(&3),
                 _ => false,
             }
-        } else if matches!(&w.val, Some(RegVal::Str(s)) if s == "GpuPreference=0;") {
-            actual.is_none() || matches!(&actual, Some(RegVal::Str(s)) if s == "GpuPreference=0;")
+        } else if w.key.eq_ignore_ascii_case(GPU_PREF_KEY)
+            && w.value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+        {
+            // Only the flag this app sets is judged; sibling flags
+            // (Auto HDR, VRR) are the user's and may change freely.
+            let token = |v: &Option<RegVal>| match v {
+                Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => {
+                    parse_semicolon_token(text, "SwapEffectUpgradeEnable")
+                }
+                _ => None,
+            };
+            token(&actual) == token(&w.val)
+        } else if w.key.eq_ignore_ascii_case(GPU_PREF_KEY) {
+            // Judge only the GpuPreference token: sibling tokens
+            // (Auto HDR, flip model, specific adapter) preserved by
+            // the merged write must not read as drift forever, and
+            // preference 0 may be stored as absent.
+            match &w.val {
+                Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => {
+                    match parse_gpu_pref_value(text) {
+                        Some(0) => match &actual {
+                            None => true,
+                            Some(RegVal::Str(a)) | Some(RegVal::ExpandStr(a)) => {
+                                parse_gpu_pref_value(a).is_none_or(|v| v == 0)
+                            }
+                            _ => false,
+                        },
+                        Some(pref) => match &actual {
+                            Some(RegVal::Str(a)) | Some(RegVal::ExpandStr(a)) => {
+                                parse_gpu_pref_value(a) == Some(pref)
+                            }
+                            _ => false,
+                        },
+                        None => actual == w.val,
+                    }
+                }
+                _ => actual == w.val,
+            }
         } else {
             actual == w.val
         };
@@ -2990,6 +3115,504 @@ pub fn power_drift(
     out
 }
 
+/// One app the user added for a per-app GPU preference: the exact
+/// exe path (Windows keys the preference by path, so a launcher and
+/// the program it starts are different entries) and the choice:
+/// 0 Smart, 1 Discrete, 2 Integrated, 3 Default (let Windows decide).
+/// Smart resolves at apply time like the browser choice, because
+/// Windows has no AC/DC form for this preference.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuApp {
+    pub path: String,
+    pub preference: u32,
+}
+
+impl GpuApp {
+    /// Display name from the file name, extension dropped.
+    pub fn display_name(&self) -> String {
+        let file = self
+            .path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&self.path)
+            .trim();
+        let stem = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"));
+        let name = stem.unwrap_or(file);
+        if name.is_empty() {
+            "App".to_string()
+        } else {
+            name.to_string()
+        }
+    }
+}
+
+/// Resolve one added app's choice to the Windows GpuPreference value
+/// (0 default, 1 power saving/integrated, 2 high performance/
+/// discrete), or None when this machine has no discrete GPU beside
+/// another adapter: then there is nothing to choose and nothing is
+/// written. Microsoft documents the preference as a request the app
+/// may override, read at launch, so a running app keeps its GPU
+/// until restarted. Smart mirrors the browser rule: discrete only
+/// in Maximum plugged in, integrated on battery so the discrete GPU
+/// can sleep, system default in Efficient plugged in. Discrete and
+/// Integrated are the user's explicit word in both modes; without a
+/// true hybrid pair Integrated falls back to the system default,
+/// never a fake pin.
+pub fn app_gpu_pref(
+    choice: u32,
+    mode: Mode,
+    on_ac: Option<bool>,
+    hybrid: bool,
+    has_discrete: bool,
+) -> Option<u32> {
+    if !has_discrete {
+        return None;
+    }
+    let integrated = if hybrid { 1 } else { 0 };
+    Some(match choice {
+        1 => 2,
+        2 => integrated,
+        3 => 0,
+        _ => match (mode, on_ac) {
+            (Mode::Maximum, Some(false)) => integrated,
+            (Mode::Maximum, _) => 2,
+            (Mode::Efficient, Some(false)) => integrated,
+            (Mode::Efficient, _) => 0,
+        },
+    })
+}
+
+/// Normalize a Windows exe path for comparison and registry use:
+/// quotes and forward slashes from a paste or picker, duplicate
+/// separators and a trailing separator never create a second,
+/// non-matching preference entry. Case is preserved (the registry
+/// value name keeps it); comparisons fold case separately.
+pub fn normalize_windows_path(path: &str) -> String {
+    let p = path.trim().trim_matches('"').trim().replace('/', "\\");
+    let mut out = String::with_capacity(p.len());
+    let mut prev_sep = false;
+    for ch in p.chars() {
+        if ch == '\\' {
+            if prev_sep && out.len() > 2 {
+                continue;
+            }
+            prev_sep = true;
+        } else {
+            prev_sep = false;
+        }
+        out.push(ch);
+    }
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+fn path_parts(path: &str) -> Vec<String> {
+    normalize_windows_path(path)
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn version_key(folder: &str) -> Option<Vec<u64>> {
+    let rest = folder
+        .to_ascii_lowercase()
+        .strip_prefix("app-")?
+        .to_string();
+    let nums: Vec<u64> = rest
+        .split(['.', '-', '_'])
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if nums.is_empty() {
+        None
+    } else {
+        Some(nums)
+    }
+}
+
+/// Resolve a Squirrel-style install to the real, newest program exe.
+/// Discord and friends install as `<root>\Update.exe` plus
+/// `<root>\app-<version>\<App>.exe`; the shortcut and the file a
+/// user picks are often Update.exe, but Windows keys the GPU
+/// preference by the running program's exact path, so a preference
+/// on Update.exe (or on last version's folder after an update)
+/// never reaches the app. Given any of those paths, return the
+/// newest sibling version's matching exe. None when the path is
+/// not Squirrel-shaped or no newer matching exe exists.
+pub fn squirrel_resolve(
+    path: &str,
+    exists: &dyn Fn(&str) -> bool,
+    list_dir: &dyn Fn(&str) -> Vec<String>,
+) -> Option<String> {
+    let norm = normalize_windows_path(path);
+    let parts = path_parts(&norm);
+    if parts.len() < 2 {
+        return None;
+    }
+    let file = parts.last()?.clone();
+    let file_l = file.to_ascii_lowercase();
+    // Root = folder holding Update.exe / the app-* folders.
+    let (root_parts, wanted): (Vec<String>, Option<String>) =
+        if file_l == "update.exe" || file_l == "squirrel.exe" {
+            (parts[..parts.len() - 1].to_vec(), None)
+        } else if parts.len() >= 3 && version_key(&parts[parts.len() - 2]).is_some() {
+            (parts[..parts.len() - 2].to_vec(), Some(file.clone()))
+        } else {
+            return None;
+        };
+    let root = root_parts.join("\\");
+    let root = if root.len() == 2 && root.ends_with(':') {
+        format!("{root}\\")
+    } else {
+        root
+    };
+    let mut versions: Vec<(Vec<u64>, String)> = list_dir(&root)
+        .into_iter()
+        .filter_map(|name| version_key(&name).map(|k| (k, name)))
+        .collect();
+    versions.sort();
+    let (_, newest) = versions.last()?;
+    let dir = format!("{}\\{}", root.trim_end_matches('\\'), newest);
+    // Which exe inside? The one named like the install folder
+    // (Discord -> Discord.exe), else the wanted name, else the
+    // only non-updater exe present.
+    let root_name = root_parts.last().cloned().unwrap_or_default();
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(w) = &wanted {
+        candidates.push(w.clone());
+    }
+    candidates.push(format!("{root_name}.exe"));
+    for cand in &candidates {
+        let full = format!("{dir}\\{cand}");
+        if exists(&full) {
+            return Some(full);
+        }
+    }
+    let exes: Vec<String> = list_dir(&dir)
+        .into_iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.ends_with(".exe") && l != "update.exe" && l != "squirrel.exe"
+        })
+        .collect();
+    if exes.len() == 1 {
+        let full = format!("{dir}\\{}", exes[0]);
+        if exists(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
+/// Identity keys for one added app, so a category default for the
+/// same program under a different path spelling (Update.exe, an
+/// older app-* folder, different case) can never overwrite the
+/// user's explicit choice for the real exe.
+pub fn gpu_app_claim_keys(path: &str) -> Vec<String> {
+    let norm = normalize_windows_path(path).to_ascii_lowercase();
+    let mut keys = vec![norm.clone()];
+    let parts = path_parts(path);
+    if parts.len() >= 2 {
+        let file = parts.last().unwrap().to_ascii_lowercase();
+        if file == "update.exe" || file == "squirrel.exe" {
+            let root = parts[..parts.len() - 1].join("\\").to_ascii_lowercase();
+            keys.push(format!("squirrel:{root}"));
+        } else if parts.len() >= 3 && version_key(&parts[parts.len() - 2]).is_some() {
+            let root = parts[..parts.len() - 2].join("\\").to_ascii_lowercase();
+            keys.push(format!("squirrel:{root}"));
+            keys.push(format!("squirrel:{root}|{file}"));
+        }
+    }
+    keys
+}
+
+/// Parse a stored GpuPreference value ("GpuPreference=2;"), possibly
+/// beside sibling tokens Windows or another tool added.
+pub fn parse_gpu_pref_value(value: &str) -> Option<u32> {
+    for token in value.split(';') {
+        let token = token.trim();
+        if let Some(rest) = token
+            .to_ascii_lowercase()
+            .strip_prefix("gpupreference=")
+            .map(str::to_string)
+        {
+            return rest.trim().parse::<u32>().ok().filter(|v| *v <= 2);
+        }
+    }
+    None
+}
+
+/// Human label for a resolved preference value.
+pub fn gpu_pref_label(pref: u32) -> &'static str {
+    match pref {
+        2 => "Discrete",
+        1 => "Integrated",
+        _ => "System default",
+    }
+}
+
+/// Merge a GpuPreference into the stored per-app string, preserving
+/// every sibling token (AutoHDREnable, SwapEffectUpgradeEnable,
+/// SpecificAdapter, anything newer Windows adds) exactly and in
+/// order. Overwriting the whole string — the old behaviour — erased
+/// the user's per-app Auto HDR / windowed-games choices in Windows
+/// Settings and any specific-adapter pin, so a "successful" write
+/// silently undid other settings. Only the GpuPreference token is
+/// set; duplicates collapse to the single set value.
+pub fn merge_gpu_pref_value(current: Option<&str>, pref: u32) -> String {
+    let mut out = String::new();
+    let mut set = false;
+    for token in current.unwrap_or("").split(';') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let key = token.split('=').next().unwrap_or("").trim();
+        if key.eq_ignore_ascii_case("GpuPreference") {
+            if !set {
+                out.push_str(&format!("GpuPreference={pref};"));
+                set = true;
+            }
+        } else {
+            out.push_str(token);
+            out.push(';');
+        }
+    }
+    if !set {
+        out.push_str(&format!("GpuPreference={pref};"));
+    }
+    out
+}
+
+/// One `Key=Value` token from a semicolon registry string.
+pub fn parse_semicolon_token(value: &str, key: &str) -> Option<String> {
+    value.split(';').find_map(|token| {
+        let (k, v) = token.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| v.trim().to_string())
+    })
+}
+
+/// Remove only the GpuPreference token, preserving sibling tokens
+/// exactly. None when nothing remains (delete the value).
+pub fn strip_gpu_pref_value(current: Option<&str>) -> Option<String> {
+    let mut out = String::new();
+    for token in current.unwrap_or("").split(';') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let key = token.split('=').next().unwrap_or("").trim();
+        if !key.eq_ignore_ascii_case("GpuPreference") {
+            out.push_str(token);
+            out.push(';');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Expand per-app GPU preference writes to every target hive, so
+/// snapshot, write, readback, drift and rollback all cover the
+/// signed-in user's HKU hive exactly like HKCU. The global DirectX
+/// string stays HKCU-only (it is the process user's own setting).
+pub fn expand_gpu_pref_writes(writes: Vec<RegWrite>, hives: &[String]) -> Vec<RegWrite> {
+    let mut out = Vec::with_capacity(writes.len());
+    for w in writes {
+        if w.key.eq_ignore_ascii_case(GPU_PREF_KEY)
+            && !w.value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+            && hives.len() > 1
+        {
+            for hive in hives {
+                let mut copy = w.clone();
+                copy.hive = hive.clone().into();
+                out.push(copy);
+            }
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// What a snapshot should record as the pre-AetherMode GPU value.
+/// The captured original stands while the stored value is still the
+/// one this app last wrote; if the user changed it since (stored
+/// differs from last written), their newer value is the original
+/// now, never the stale capture.
+pub fn gpu_original_to_snapshot(
+    original: Option<&str>,
+    last_written: Option<&str>,
+    current: Option<&str>,
+) -> Option<String> {
+    match last_written {
+        Some(written) if current != Some(written) => current.map(str::to_string),
+        _ => original.map(str::to_string),
+    }
+}
+
+/// Which registry hives a per-app GPU preference must land in.
+/// HKCU is the process token's user. When the app runs elevated as
+/// a DIFFERENT admin than the signed-in user, HKCU is that admin's
+/// hive and the preference never reaches the apps the signed-in
+/// user launches — a silent "still nothing". Then the interactive
+/// user's hive under HKEY_USERS\<SID> must be written too (the
+/// signed-in user's copy is the one Windows reads for their apps).
+/// Same user (the common elevate-own-account case): HKCU only.
+pub fn gpu_pref_hives(current_sid: Option<&str>, interactive_sid: Option<&str>) -> Vec<String> {
+    let mut hives = vec!["HKCU".to_string()];
+    if let (Some(cur), Some(inter)) = (current_sid, interactive_sid) {
+        if !cur.eq_ignore_ascii_case(inter) && is_plausible_sid(inter) {
+            hives.push(format!("HKU\\{inter}"));
+        }
+    }
+    hives
+}
+
+/// A SID string safe to splice into a registry path: S-1- followed
+/// by digits and dashes only, bounded length. Anything else is not
+/// a SID this app will write under.
+pub fn is_plausible_sid(sid: &str) -> bool {
+    sid.len() >= 8
+        && sid.len() <= 184
+        && sid.starts_with("S-1-")
+        && sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-')
+        && !sid.ends_with('-')
+}
+
+/// Which adapter a running app's GPU work is on, from passive PDH
+/// GPU Engine instances (pid_N_luid_0xHI_0xLO_phys_0_eng_N_engtype_X).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppGpuVerdict {
+    Discrete,
+    Integrated,
+    Both,
+    /// Running, but no GPU engine instance for its processes:
+    /// idle, software rendering, or hardware acceleration off
+    /// inside the app. Never guessed into an adapter.
+    NoGpuWork,
+    /// Display-adapter set unknown, so instances cannot be named.
+    Unknown,
+    NotRunning,
+}
+
+impl AppGpuVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            AppGpuVerdict::Discrete => "Discrete",
+            AppGpuVerdict::Integrated => "Integrated",
+            AppGpuVerdict::Both => "Both GPUs",
+            AppGpuVerdict::NoGpuWork => "no GPU work seen (idle or hardware acceleration off)",
+            AppGpuVerdict::Unknown => "unknown",
+            AppGpuVerdict::NotRunning => "not running",
+        }
+    }
+}
+
+/// Parse (pid, adapter LUID) from one GPU Engine instance name.
+pub fn parse_gpu_engine_instance(name: &str) -> Option<(u32, (i32, u32))> {
+    let lower = name.to_ascii_lowercase();
+    let pid: u32 = lower
+        .strip_prefix("pid_")?
+        .split('_')
+        .next()?
+        .parse()
+        .ok()?;
+    let rest = lower.split("luid_").nth(1)?;
+    let mut parts = rest.split('_');
+    let hi = parts.next()?.strip_prefix("0x")?;
+    let lo = parts.next()?.strip_prefix("0x")?;
+    Some((
+        pid,
+        (
+            i32::from_str_radix(hi, 16).ok()?,
+            u32::from_str_radix(lo, 16).ok()?,
+        ),
+    ))
+}
+
+/// Verdict for one app from its PIDs and the GPU Engine instances.
+/// `discrete_drives_display` names the display LUIDs: on a classic
+/// hybrid the integrated GPU drives the panel, so display LUID =
+/// integrated and any other LUID = discrete; with a mux the roles
+/// swap. None = roles unknown, verdict stays Unknown. Only
+/// instances with real utilisation count: a zero instance is an
+/// engine that exists, not work on that adapter (Chromium keeps a
+/// compositing engine on the display adapter even when rendering
+/// discrete, so Both is an honest, common answer).
+pub fn app_gpu_verdict(
+    pids: &[u32],
+    instances: &[(String, f64)],
+    display_luids: Option<&[(i32, u32)]>,
+    discrete_drives_display: Option<bool>,
+) -> AppGpuVerdict {
+    if pids.is_empty() {
+        return AppGpuVerdict::NotRunning;
+    }
+    let (Some(display), Some(discrete_is_display)) = (display_luids, discrete_drives_display)
+    else {
+        return AppGpuVerdict::Unknown;
+    };
+    let (mut on_discrete, mut on_integrated) = (false, false);
+    for (name, value) in instances {
+        if !value.is_finite() || *value <= 0.05 {
+            continue;
+        }
+        let Some((pid, luid)) = parse_gpu_engine_instance(name) else {
+            continue;
+        };
+        if !pids.contains(&pid) {
+            continue;
+        }
+        let is_display = display.contains(&luid);
+        if is_display == discrete_is_display {
+            on_discrete = true;
+        } else {
+            on_integrated = true;
+        }
+    }
+    match (on_discrete, on_integrated) {
+        (true, true) => AppGpuVerdict::Both,
+        (true, false) => AppGpuVerdict::Discrete,
+        (false, true) => AppGpuVerdict::Integrated,
+        (false, false) => AppGpuVerdict::NoGpuWork,
+    }
+}
+
+/// Chromium/Electron launch switch that forces the discrete GPU,
+/// for apps launched from here. The registry preference is a
+/// request Chromium may not honour for its GPU process; the switch
+/// is Chromium's own. Only ever passed to an app proven Electron
+/// (resources\app.asar beside the exe) or a known Chromium browser
+/// exe name — an unknown program must never receive foreign args.
+pub fn chromium_gpu_switch(exe_name: &str, is_electron: bool, pref: u32) -> Option<&'static str> {
+    let name = exe_name.to_ascii_lowercase();
+    let chromium = is_electron
+        || matches!(
+            name.as_str(),
+            "chrome.exe"
+                | "brave.exe"
+                | "msedge.exe"
+                | "opera.exe"
+                | "opera_gx.exe"
+                | "vivaldi.exe"
+                | "arc.exe"
+        );
+    if !chromium {
+        return None;
+    }
+    match pref {
+        2 => Some("--force-high-performance-gpu"),
+        1 => Some("--force-low-power-gpu"),
+        _ => None,
+    }
+}
+
 /// User-editable rules. Lives in the config file beside the exe.
 /// Every field is range-validated; unsafe values are never applied.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3055,6 +3678,20 @@ pub struct Config {
     /// nothing. The table also caps it below the chosen Efficient
     /// battery brightness, so it can never brighten an idle screen.
     pub efficient_dimmed_brightness_percent: u32,
+    /// Browser GPU choice: 0 Smart (discrete in Maximum plugged in,
+    /// integrated on battery, system default in Efficient plugged
+    /// in), 1 discrete in Maximum on both sources, 2 integrated
+    /// always. Resolved at apply time; see browser_gpu_pref.
+    pub browser_gpu_preference: u32,
+    /// Force browser hardware acceleration on in both modes. Default
+    /// on: software rendering burns CPU. Off removes the policy and
+    /// returns the choice to the browser, for a driver that breaks
+    /// with acceleration on.
+    pub browser_hardware_acceleration: bool,
+    /// Efficient Memory Saver level: 0 moderate, 1 balanced
+    /// (default), 2 maximum savings. Maximum mode turns Memory
+    /// Saver off regardless.
+    pub efficient_memory_saver_level: u32,
     pub apply_browser_policies: bool,
     pub apply_startup_apps: bool,
     pub apply_gpu_preferences: bool,
@@ -3071,7 +3708,12 @@ pub struct Config {
     pub junk_startup_apps: Vec<String>,
     /// Exe file names pinned to the discrete GPU in both modes. Empty by
     /// default; discovered games and launchers are handled by category.
+    /// Legacy name-only list, kept working; new apps go in gpu_apps.
     pub high_performance_gpu_apps: Vec<String>,
+    /// Apps the user added by exact exe path for a per-app GPU
+    /// preference (Smart / Discrete / Integrated / Default). Empty by
+    /// default: nothing is guessed for the user.
+    pub gpu_apps: Vec<GpuApp>,
     /// Settings this version does not know, preserved exactly as written so
     /// saving from an older build never deletes a newer build's settings.
     #[serde(flatten)]
@@ -3099,6 +3741,9 @@ impl Default for Config {
             maximum_energy_saver_percent: 20,
             low_battery_warning_percent: 10,
             efficient_dimmed_brightness_percent: 40,
+            browser_gpu_preference: 0,
+            browser_hardware_acceleration: true,
+            efficient_memory_saver_level: 1,
             apply_browser_policies: true,
             apply_startup_apps: true,
             apply_gpu_preferences: true,
@@ -3109,6 +3754,7 @@ impl Default for Config {
             useful_startup_apps: Vec::new(),
             junk_startup_apps: Vec::new(),
             high_performance_gpu_apps: Vec::new(),
+            gpu_apps: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -3432,6 +4078,20 @@ impl Config {
             60,
             &mut fixed,
         );
+        clamp(
+            "browser_gpu_preference",
+            &mut self.browser_gpu_preference,
+            0,
+            2,
+            &mut fixed,
+        );
+        clamp(
+            "efficient_memory_saver_level",
+            &mut self.efficient_memory_saver_level,
+            0,
+            2,
+            &mut fixed,
+        );
         for (name, list) in [
             ("useful_startup_apps", &mut self.useful_startup_apps),
             ("junk_startup_apps", &mut self.junk_startup_apps),
@@ -3475,6 +4135,49 @@ impl Config {
                 ));
             }
             *list = cleaned;
+        }
+        // Added GPU apps: exact paths, deduplicated case-insensitively
+        // (Windows paths are), choice clamped to the four offered.
+        // A moved or deleted exe is kept and named in Settings, never
+        // silently dropped: the user may plug the drive back in.
+        {
+            let before = self.gpu_apps.len();
+            let mut seen: Vec<String> = Vec::new();
+            let mut cleaned: Vec<GpuApp> = Vec::new();
+            for app in self.gpu_apps.iter() {
+                let path = app.path.trim().trim_matches('"').to_string();
+                if path.is_empty() || path.len() > 512 {
+                    continue;
+                }
+                let key = path.to_ascii_lowercase();
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                cleaned.push(GpuApp {
+                    path,
+                    preference: app.preference.min(3),
+                });
+            }
+            if cleaned.len() > 64 {
+                fixed.push(format!(
+                    "gpu_apps had {} entries, kept the first 64",
+                    cleaned.len()
+                ));
+                cleaned.truncate(64);
+            }
+            if cleaned.len() != before {
+                fixed.push(format!(
+                    "gpu_apps: removed {} blank, duplicate or over-long entr{}",
+                    before - cleaned.len(),
+                    if before - cleaned.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
+                ));
+            }
+            self.gpu_apps = cleaned;
         }
         fixed
     }
@@ -3699,6 +4402,15 @@ impl Config {
             "efficient_dimmed_brightness_percent",
             cfg.efficient_dimmed_brightness_percent
         );
+        field!("browser_gpu_preference", cfg.browser_gpu_preference);
+        field!(
+            "browser_hardware_acceleration",
+            cfg.browser_hardware_acceleration
+        );
+        field!(
+            "efficient_memory_saver_level",
+            cfg.efficient_memory_saver_level
+        );
         field!("apply_browser_policies", cfg.apply_browser_policies);
         field!("apply_startup_apps", cfg.apply_startup_apps);
         field!("apply_gpu_preferences", cfg.apply_gpu_preferences);
@@ -3744,6 +4456,33 @@ impl Config {
         list_field!("useful_startup_apps", cfg.useful_startup_apps);
         list_field!("junk_startup_apps", cfg.junk_startup_apps);
         list_field!("high_performance_gpu_apps", cfg.high_performance_gpu_apps);
+        // Added GPU apps salvage per entry like the lists: one bad
+        // table must not drop every app the user added.
+        if let Some(v) = table.get("gpu_apps") {
+            match v.as_array() {
+                Some(items) => {
+                    let mut kept = Vec::new();
+                    let mut dropped = 0usize;
+                    for item in items {
+                        match item.clone().try_into::<GpuApp>() {
+                            Ok(app) if !app.path.trim().is_empty() => kept.push(app),
+                            _ => dropped += 1,
+                        }
+                    }
+                    if dropped > 0 {
+                        notes.push(format!(
+                            "Setting 'gpu_apps' had {} unusable entr{}; the rest was kept.",
+                            dropped,
+                            if dropped == 1 { "y" } else { "ies" }
+                        ));
+                    }
+                    cfg.gpu_apps = kept;
+                }
+                None => notes.push(
+                    "Setting 'gpu_apps' had an unusable value; its default is in use.".into(),
+                ),
+            }
+        }
         const KNOWN: &[&str] = &[
             "maximum_brightness",
             "maximum_brightness_battery",
@@ -3763,6 +4502,9 @@ impl Config {
             "maximum_energy_saver_percent",
             "low_battery_warning_percent",
             "efficient_dimmed_brightness_percent",
+            "browser_gpu_preference",
+            "browser_hardware_acceleration",
+            "efficient_memory_saver_level",
             "apply_browser_policies",
             "apply_startup_apps",
             "apply_gpu_preferences",
@@ -3772,6 +4514,7 @@ impl Config {
             "useful_startup_apps",
             "junk_startup_apps",
             "high_performance_gpu_apps",
+            "gpu_apps",
         ];
         for (key, v) in table {
             if key.len() == 14 && key.ends_with("deck_path") {
@@ -3895,6 +4638,18 @@ const SNAPSHOT_VALUE_ALLOWLIST: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "HKLM",
+        r"SOFTWARE\Policies\Google\Chrome",
+        "IntensiveWakeUpThrottlingEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Google\Chrome",
+        "HardwareAccelerationModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
         r"SOFTWARE\Policies\BraveSoftware\Brave",
         "HighEfficiencyModeEnabled",
         "dword",
@@ -3919,6 +4674,18 @@ const SNAPSHOT_VALUE_ALLOWLIST: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "HKLM",
+        r"SOFTWARE\Policies\BraveSoftware\Brave",
+        "IntensiveWakeUpThrottlingEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\BraveSoftware\Brave",
+        "HardwareAccelerationModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
         r"SOFTWARE\Policies\Microsoft\Edge",
         "SleepingTabsEnabled",
         "dword",
@@ -3939,6 +4706,18 @@ const SNAPSHOT_VALUE_ALLOWLIST: &[(&str, &str, &str, &str)] = &[
         "HKLM",
         r"SOFTWARE\Policies\Microsoft\Edge",
         "BackgroundModeEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "IntensiveWakeUpThrottlingEnabled",
+        "dword",
+    ),
+    (
+        "HKLM",
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        "HardwareAccelerationModeEnabled",
         "dword",
     ),
     (
@@ -4025,9 +4804,12 @@ pub fn validate_snapshot(
     }
     // Cap derived from the most this app can legitimately capture:
     // startup flips (128 listed apps x 4 approval targets) + GPU pins
-    // (64 names x 8 paths) + the fixed write plan. Never write a
-    // backup the loader would reject.
-    if registry.len() > 1200 {
+    // (64 legacy names x 8 paths + 64 added apps) + the fixed write
+    // plan, times preserving-merge accumulation across re-applies
+    // (obsolete targets are kept so rollback stays exact). The old
+    // 1600 cap eventually rejected the app's own preserved backup
+    // and blocked every apply. Allowlist + byte cap still bound it.
+    if registry.len() > 8192 {
         return Err("snapshot holds too many registry values".into());
     }
     let mut seen: Vec<(String, String, String)> = Vec::new();
@@ -4061,9 +4843,14 @@ pub fn validate_snapshot(
                 && value.eq_ignore_ascii_case(v)
                 && kind_ok(kind)
         });
-        // GPU pins: HKCU only, value is an exe path or the shared
+        // GPU pins: HKCU or the signed-in user's HKU\\<SID> hive,
+        // value is an exe path or the shared
         // DirectX global settings string, string values only.
-        let gpu_pin = hive.eq_ignore_ascii_case("HKCU")
+        let gpu_hive_ok = hive.eq_ignore_ascii_case("HKCU")
+            || (hive.len() > 4
+                && hive[..4].eq_ignore_ascii_case("HKU\\")
+                && is_plausible_sid(&hive[4..]));
+        let gpu_pin = gpu_hive_ok
             && key.eq_ignore_ascii_case(GPU_PREF_KEY)
             && (value.to_ascii_lowercase().ends_with(".exe")
                 || value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE))
@@ -4598,9 +5385,9 @@ impl AppCategory {
             AppCategory::Other => "Other",
         }
     }
-    /// Browsers and chat apps go to the integrated GPU in Efficient and stay
-    /// on the system default in Maximum. Launchers and games are pinned to
-    /// the discrete GPU in both modes.
+    /// Launchers and games are pinned to the discrete GPU in both
+    /// modes. Browsers follow the Settings GPU choice per mode and
+    /// power source; chat apps go integrated in Efficient.
     pub fn prefers_discrete(self) -> bool {
         matches!(self, AppCategory::Launcher | AppCategory::Game)
     }
@@ -5623,7 +6410,7 @@ impl Hardware {
         }
         if self.has_hybrid_graphics() {
             v.push(
-                "Hybrid graphics: browsers and chat can use the integrated GPU in Efficient while games stay on the discrete GPU."
+                "Hybrid graphics: browsers follow the Settings GPU choice (Smart by default: discrete in Maximum plugged in, integrated on battery), chat can use the integrated GPU in Efficient, and games stay on the discrete GPU."
                     .into(),
             );
         }
@@ -10127,9 +10914,17 @@ mod tests {
                         && x.value == "BatterySaverModeAvailability"
                         && x.val.is_some()
                 });
-                let expect = mode == Mode::Efficient;
-                assert_eq!(has_legacy, legacy && expect, "major {major:?} legacy");
-                assert_eq!(has_modern, modern && expect, "major {major:?} modern");
+                // Legacy efficiency values are set only in Efficient
+                // (Maximum removes them); the modern battery-saver
+                // value is explicit in both modes (0 Maximum, 1
+                // Efficient) so a user's own saver choice cannot
+                // throttle frame rate in Maximum.
+                assert_eq!(
+                    has_legacy,
+                    legacy && mode == Mode::Efficient,
+                    "major {major:?} legacy"
+                );
+                assert_eq!(has_modern, modern, "major {major:?} modern");
                 assert!(!(has_legacy && has_modern), "both generations set");
             }
         }
@@ -10225,7 +11020,7 @@ mod tests {
         for w in [&max, &eff] {
             for value in ["SystemResponsiveness", "NetworkThrottlingIndex"] {
                 let write = find(w, value);
-                assert_eq!(write.hive, "HKLM");
+                assert_eq!(&*write.hive, "HKLM");
                 assert!(write.key.ends_with(r"Multimedia\SystemProfile"), "{value}");
                 assert!(
                     !matches!(
@@ -10246,7 +11041,7 @@ mod tests {
         for w in [&max, &eff] {
             let write = find(w, "Win32PrioritySeparation");
             assert_eq!(write.val, Some(RegVal::Dword(2)));
-            assert_eq!(write.hive, "HKLM");
+            assert_eq!(&*write.hive, "HKLM");
             assert_eq!(write.key, PRIORITY_CONTROL_KEY);
             assert!(
                 !matches!(
@@ -10262,9 +11057,57 @@ mod tests {
         );
         assert_eq!(
             find(&max, "HighEfficiencyModeEnabled").val,
-            None,
-            "Maximum removes saver policies"
+            Some(RegVal::Dword(0)),
+            "Maximum turns Memory Saver off explicitly, so a user's own saver choice cannot discard tabs in Maximum"
         );
+        // Browser speed policies: Maximum stops intensive background
+        // timer throttling and battery-saver frame throttling,
+        // Efficient enables both savers at the balanced level, and
+        // hardware acceleration is on in both modes by default.
+        assert_eq!(
+            find(&max, "IntensiveWakeUpThrottlingEnabled").val,
+            Some(RegVal::Dword(0))
+        );
+        assert_eq!(
+            find(&eff, "IntensiveWakeUpThrottlingEnabled").val,
+            Some(RegVal::Dword(1))
+        );
+        assert_eq!(
+            find(&max, "BatterySaverModeAvailability").val,
+            Some(RegVal::Dword(0))
+        );
+        assert_eq!(
+            find(&eff, "BatterySaverModeAvailability").val,
+            Some(RegVal::Dword(1)),
+            "below-threshold value, never the deprecated 2"
+        );
+        assert_eq!(
+            find(&eff, "MemorySaverModeSavings").val,
+            Some(RegVal::Dword(1)),
+            "balanced by default, not maximum savings"
+        );
+        for w in [&max, &eff] {
+            assert_eq!(
+                find(w, "HardwareAccelerationModeEnabled").val,
+                Some(RegVal::Dword(1))
+            );
+        }
+        // Hardware acceleration off removes the policy instead of
+        // forcing software rendering.
+        let no_accel = Config {
+            browser_hardware_acceleration: false,
+            ..Config::default()
+        };
+        let w = registry_plan(
+            Mode::Maximum,
+            &no_accel,
+            Some(200),
+            BrowserPresence {
+                chrome: true,
+                brave: true,
+            },
+        );
+        assert_eq!(find(&w, "HardwareAccelerationModeEnabled").val, None);
         assert_eq!(
             find(&eff, "BackgroundModeEnabled").val,
             Some(RegVal::Dword(0))
@@ -10277,7 +11120,7 @@ mod tests {
         // that could clobber Auto HDR or variable refresh rate.
         for w in [&max, &eff] {
             let write = find(w, DIRECTX_GLOBAL_VALUE);
-            assert_eq!(write.hive, "HKCU");
+            assert_eq!(&*write.hive, "HKCU");
             assert_eq!(write.key, GPU_PREF_KEY);
             assert_eq!(
                 write.val,
@@ -10333,6 +11176,307 @@ mod tests {
             0
         )
         .is_ok());
+    }
+
+    #[test]
+    fn browser_gpu_pref_is_smart_per_source() {
+        let smart = Config::default();
+        // Smart: discrete only in Maximum plugged in; integrated on
+        // battery in both modes so the discrete GPU can sleep;
+        // system default in Efficient plugged in.
+        assert_eq!(browser_gpu_pref(Mode::Maximum, &smart, Some(true), true), 2);
+        assert_eq!(browser_gpu_pref(Mode::Maximum, &smart, None, true), 2);
+        assert_eq!(
+            browser_gpu_pref(Mode::Maximum, &smart, Some(false), true),
+            1
+        );
+        assert_eq!(
+            browser_gpu_pref(Mode::Efficient, &smart, Some(true), true),
+            0
+        );
+        assert_eq!(
+            browser_gpu_pref(Mode::Efficient, &smart, Some(false), true),
+            1
+        );
+        // Discrete in Maximum: battery too, by explicit choice.
+        let discrete = Config {
+            browser_gpu_preference: 1,
+            ..Config::default()
+        };
+        assert_eq!(
+            browser_gpu_pref(Mode::Maximum, &discrete, Some(false), true),
+            2
+        );
+        assert_eq!(
+            browser_gpu_pref(Mode::Efficient, &discrete, Some(true), true),
+            1
+        );
+        // Integrated always: never wakes the discrete GPU.
+        let integrated = Config {
+            browser_gpu_preference: 2,
+            ..Config::default()
+        };
+        assert_eq!(
+            browser_gpu_pref(Mode::Maximum, &integrated, Some(true), true),
+            1
+        );
+        // No hybrid pair: never a fake integrated pin.
+        assert_eq!(
+            browser_gpu_pref(Mode::Efficient, &smart, Some(false), false),
+            0
+        );
+        assert_eq!(
+            browser_gpu_pref(Mode::Maximum, &integrated, Some(true), false),
+            0
+        );
+        // Config bounds: out-of-range choices clamp, never apply raw.
+        let (cfg, _) =
+            Config::from_toml("browser_gpu_preference = 9\nefficient_memory_saver_level = 7\n")
+                .unwrap();
+        assert_eq!(cfg.browser_gpu_preference, 2);
+        assert_eq!(cfg.efficient_memory_saver_level, 2);
+        assert!(Config::default().browser_hardware_acceleration);
+    }
+
+    #[test]
+    fn app_gpu_pref_matrix_and_persistence() {
+        // Smart mirrors the browser rule.
+        assert_eq!(
+            app_gpu_pref(0, Mode::Maximum, Some(true), true, true),
+            Some(2)
+        );
+        assert_eq!(app_gpu_pref(0, Mode::Maximum, None, true, true), Some(2));
+        assert_eq!(
+            app_gpu_pref(0, Mode::Maximum, Some(false), true, true),
+            Some(1)
+        );
+        assert_eq!(
+            app_gpu_pref(0, Mode::Efficient, Some(true), true, true),
+            Some(0)
+        );
+        assert_eq!(
+            app_gpu_pref(0, Mode::Efficient, Some(false), true, true),
+            Some(1)
+        );
+        // Explicit choices hold in both modes and sources.
+        assert_eq!(
+            app_gpu_pref(1, Mode::Efficient, Some(false), true, true),
+            Some(2)
+        );
+        assert_eq!(
+            app_gpu_pref(2, Mode::Maximum, Some(true), true, true),
+            Some(1)
+        );
+        assert_eq!(
+            app_gpu_pref(3, Mode::Maximum, Some(true), true, true),
+            Some(0)
+        );
+        // No discrete GPU: nothing written, ever.
+        assert_eq!(
+            app_gpu_pref(1, Mode::Maximum, Some(true), false, false),
+            None
+        );
+        assert_eq!(
+            app_gpu_pref(0, Mode::Maximum, Some(true), false, false),
+            None
+        );
+        // Two discrete cards: no fake integrated pin.
+        assert_eq!(
+            app_gpu_pref(2, Mode::Maximum, Some(true), false, true),
+            Some(0)
+        );
+        assert_eq!(
+            app_gpu_pref(0, Mode::Efficient, Some(false), false, true),
+            Some(0)
+        );
+        // Persistence round-trip + salvage + dedup.
+        let text = "[[gpu_apps]]\npath = 'C:\\\\Apps\\\\Editor.exe'\npreference = 1\n\n[[gpu_apps]]\npath = 'c:\\\\apps\\\\editor.exe'\npreference = 9\n\n[[gpu_apps]]\npath = ''\npreference = 0\n";
+        let (cfg, _) = Config::from_toml(text).unwrap();
+        assert_eq!(cfg.gpu_apps.len(), 1);
+        assert_eq!(cfg.gpu_apps[0].preference, 1);
+        assert_eq!(cfg.gpu_apps[0].display_name(), "Editor");
+        let saved = cfg.to_toml();
+        let (again, _) = Config::from_toml(&saved).unwrap();
+        assert_eq!(again.gpu_apps, cfg.gpu_apps);
+        // Rollback snapshot accepts the exact-path GPU value, so the
+        // previous preference restores exactly.
+        let entry = (
+            "HKCU".to_string(),
+            GPU_PREF_KEY.to_string(),
+            r"C:\Apps\Editor.exe".to_string(),
+            Some(RegVal::Str("GpuPreference=1;".into())),
+        );
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "",
+            &[],
+            std::slice::from_ref(&entry),
+            0
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn squirrel_paths_resolve_to_newest_real_exe() {
+        let dirs = |dir: &str| -> Vec<String> {
+            match dir {
+                r"C:\Users\x\AppData\Local\Discord" => {
+                    vec!["app-1.0.9".into(), "app-1.0.10".into(), "packages".into()]
+                }
+                r"C:\Users\x\AppData\Local\Discord\app-1.0.10" => {
+                    vec!["Discord.exe".into(), "Squirrel.exe".into()]
+                }
+                _ => Vec::new(),
+            }
+        };
+        let exists = |p: &str| p.ends_with("Discord.exe");
+        // Picked the launcher: resolves to newest real exe.
+        assert_eq!(
+            squirrel_resolve(
+                r"C:\Users\x\AppData\Local\Discord\Update.exe",
+                &exists,
+                &dirs
+            )
+            .as_deref(),
+            Some(r"C:\Users\x\AppData\Local\Discord\app-1.0.10\Discord.exe")
+        );
+        // Picked an old version: follows the update.
+        assert_eq!(
+            squirrel_resolve(
+                r"C:\Users\x\AppData\Local\Discord\app-1.0.9\Discord.exe",
+                &exists,
+                &dirs
+            )
+            .as_deref(),
+            Some(r"C:\Users\x\AppData\Local\Discord\app-1.0.10\Discord.exe")
+        );
+        // Plain app: untouched.
+        assert_eq!(
+            squirrel_resolve(r"C:\Apps\Editor.exe", &exists, &dirs),
+            None
+        );
+        // Identity claims collide across spellings, so a category
+        // default can never overwrite the user's choice.
+        let user = gpu_app_claim_keys(r"C:\Users\x\AppData\Local\Discord\Update.exe");
+        let found = gpu_app_claim_keys(r"c:\users\x\appdata\local\discord\app-1.0.10\Discord.exe");
+        assert!(found.iter().any(|k| user.contains(k)));
+        assert_eq!(
+            normalize_windows_path(r#""C:/Apps//Editor.exe\""#),
+            r"C:\Apps\Editor.exe"
+        );
+        assert_eq!(parse_gpu_pref_value("GpuPreference=2;"), Some(2));
+        assert_eq!(
+            parse_gpu_pref_value("SwapEffectUpgradeEnable=1;GpuPreference=1;"),
+            Some(1)
+        );
+        assert_eq!(parse_gpu_pref_value("AppStatus=4096;"), None);
+    }
+
+    #[test]
+    fn gpu_pref_merge_hives_verdict_and_switch() {
+        // Sibling tokens survive a preference write, in order.
+        assert_eq!(
+            merge_gpu_pref_value(Some("AutoHDREnable=0;GpuPreference=1;"), 2),
+            "AutoHDREnable=0;GpuPreference=2;"
+        );
+        assert_eq!(
+            merge_gpu_pref_value(Some("SwapEffectUpgradeEnable=0;"), 2),
+            "SwapEffectUpgradeEnable=0;GpuPreference=2;"
+        );
+        assert_eq!(merge_gpu_pref_value(None, 2), "GpuPreference=2;");
+        assert_eq!(
+            merge_gpu_pref_value(Some("GpuPreference=1;GpuPreference=0;"), 2),
+            "GpuPreference=2;"
+        );
+        // Hive choice: same user HKCU only; different admin also
+        // writes the signed-in user's hive; junk SID never spliced.
+        assert_eq!(
+            gpu_pref_hives(Some("S-1-5-21-1-2-3-1001"), Some("S-1-5-21-1-2-3-1001")),
+            vec!["HKCU".to_string()]
+        );
+        assert_eq!(
+            gpu_pref_hives(Some("S-1-5-21-1-2-3-500"), Some("S-1-5-21-1-2-3-1001")),
+            vec!["HKCU".to_string(), "HKU\\S-1-5-21-1-2-3-1001".to_string()]
+        );
+        assert_eq!(
+            gpu_pref_hives(Some("S-1-5-21-1-2-3-500"), Some("evil\\..\\SAM")),
+            vec!["HKCU".to_string()]
+        );
+        assert_eq!(gpu_pref_hives(None, None), vec!["HKCU".to_string()]);
+        // Per-process verdict from PDH instance names.
+        let inst = |pid: u32, lo: u32, v: f64| {
+            (
+                format!("pid_{pid}_luid_0x00000000_0x{lo:08X}_phys_0_eng_0_engtype_3D"),
+                v,
+            )
+        };
+        let display = [(0, 0x1111)];
+        // Classic hybrid: display LUID is integrated.
+        assert_eq!(
+            app_gpu_verdict(
+                &[42],
+                &[inst(42, 0x2222, 30.0)],
+                Some(&display),
+                Some(false)
+            ),
+            AppGpuVerdict::Discrete
+        );
+        assert_eq!(
+            app_gpu_verdict(
+                &[42],
+                &[inst(42, 0x1111, 30.0)],
+                Some(&display),
+                Some(false)
+            ),
+            AppGpuVerdict::Integrated
+        );
+        assert_eq!(
+            app_gpu_verdict(
+                &[42],
+                &[inst(42, 0x1111, 5.0), inst(42, 0x2222, 30.0)],
+                Some(&display),
+                Some(false)
+            ),
+            AppGpuVerdict::Both
+        );
+        // Zero utilisation is an existing engine, not work.
+        assert_eq!(
+            app_gpu_verdict(&[42], &[inst(42, 0x2222, 0.0)], Some(&display), Some(false)),
+            AppGpuVerdict::NoGpuWork
+        );
+        // Another process's work never counts; mux swaps roles.
+        assert_eq!(
+            app_gpu_verdict(&[42], &[inst(7, 0x2222, 30.0)], Some(&display), Some(false)),
+            AppGpuVerdict::NoGpuWork
+        );
+        assert_eq!(
+            app_gpu_verdict(&[42], &[inst(42, 0x1111, 30.0)], Some(&display), Some(true)),
+            AppGpuVerdict::Discrete
+        );
+        assert_eq!(
+            app_gpu_verdict(&[], &[inst(42, 0x2222, 30.0)], Some(&display), Some(false)),
+            AppGpuVerdict::NotRunning
+        );
+        assert_eq!(
+            app_gpu_verdict(&[42], &[inst(42, 0x2222, 30.0)], None, None),
+            AppGpuVerdict::Unknown
+        );
+        assert_eq!(
+            parse_gpu_engine_instance("pid_42_luid_0x00000000_0x00002222_phys_0_eng_0_engtype_3D"),
+            Some((42, (0, 0x2222)))
+        );
+        // Chromium switch only for proven Chromium/Electron.
+        assert_eq!(
+            chromium_gpu_switch("Discord.exe", true, 2),
+            Some("--force-high-performance-gpu")
+        );
+        assert_eq!(
+            chromium_gpu_switch("chrome.exe", false, 1),
+            Some("--force-low-power-gpu")
+        );
+        assert_eq!(chromium_gpu_switch("Editor.exe", false, 2), None);
+        assert_eq!(chromium_gpu_switch("Discord.exe", true, 0), None);
     }
 
     #[test]
@@ -10423,17 +11567,103 @@ mod tests {
     }
 
     #[test]
+    fn gpu_pref_sibling_tokens_expand_strip_and_stale_original() {
+        let write = RegWrite {
+            hive: "HKCU".into(),
+            key: GPU_PREF_KEY.into(),
+            value: r"C:\Apps\Discord.exe".into(),
+            val: Some(RegVal::Str("GpuPreference=2;".into())),
+            label: "GPU preference 2".into(),
+        };
+        // Sibling tokens beside the written preference are not drift.
+        let drift = registry_drift(std::slice::from_ref(&write), &|_h, _k, _v| {
+            Ok(Some(RegVal::Str(
+                "AutoHDREnable=1;GpuPreference=2;SwapEffectUpgradeEnable=0;".into(),
+            )))
+        });
+        assert!(drift.is_empty(), "{drift:?}");
+        // A different preference beside siblings still is.
+        let drift = registry_drift(std::slice::from_ref(&write), &|_h, _k, _v| {
+            Ok(Some(RegVal::Str("AutoHDREnable=1;GpuPreference=1;".into())))
+        });
+        assert_eq!(drift.len(), 1);
+        // Expansion covers HKCU + signed-in HKU, global string stays.
+        let global = RegWrite {
+            value: DIRECTX_GLOBAL_VALUE.into(),
+            val: Some(RegVal::Str("SwapEffectUpgradeEnable=1;".into())),
+            ..write.clone()
+        };
+        let expanded = expand_gpu_pref_writes(
+            vec![write.clone(), global],
+            &["HKCU".to_string(), r"HKU\S-1-5-21-1-2-3-1001".to_string()],
+        );
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(&*expanded[1].hive, r"HKU\S-1-5-21-1-2-3-1001");
+        assert_eq!(&*expanded[2].hive, "HKCU");
+        // Snapshot validator accepts the HKU GPU pin, rejects junk SID.
+        let entry = |hive: &str| {
+            (
+                hive.to_string(),
+                GPU_PREF_KEY.to_string(),
+                r"C:\Apps\Discord.exe".to_string(),
+                Some(RegVal::Str("AutoHDREnable=1;".into())),
+            )
+        };
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "",
+            &[],
+            std::slice::from_ref(&entry(r"HKU\S-1-5-21-1-2-3-1001")),
+            60
+        )
+        .is_ok());
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            "",
+            &[],
+            std::slice::from_ref(&entry(r"HKU\evil")),
+            60
+        )
+        .is_err());
+        // Clearing strips only our token.
+        assert_eq!(
+            strip_gpu_pref_value(Some("AutoHDREnable=1;GpuPreference=2;")),
+            Some("AutoHDREnable=1;".to_string())
+        );
+        assert_eq!(strip_gpu_pref_value(Some("GpuPreference=2;")), None);
+        // Stale original: user changed it since our write.
+        assert_eq!(
+            gpu_original_to_snapshot(
+                Some("GpuPreference=1;"),
+                Some("GpuPreference=2;"),
+                Some("AutoHDREnable=1;GpuPreference=0;")
+            ),
+            Some("AutoHDREnable=1;GpuPreference=0;".to_string())
+        );
+        assert_eq!(
+            gpu_original_to_snapshot(
+                Some("GpuPreference=1;"),
+                Some("GpuPreference=2;"),
+                Some("GpuPreference=2;")
+            ),
+            Some("GpuPreference=1;".to_string())
+        );
+    }
+
+    #[test]
     fn registry_drift_checks_gpu_pref_zero_startup_and_read_errors() {
         let writes = vec![
             RegWrite {
-                hive: "HKCU",
+                hive: "HKCU".into(),
                 key: r"Software\Microsoft\DirectX\UserGpuPreferences".into(),
                 value: "C:\\x.exe".into(),
                 val: Some(RegVal::Str("GpuPreference=0;".into())),
                 label: "GPU preference 0".into(),
             },
             RegWrite {
-                hive: "HKCU",
+                hive: "HKCU".into(),
                 key: r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
                     .into(),
                 value: "ExampleApp".into(),
@@ -10441,7 +11671,7 @@ mod tests {
                 label: "Startup OFF: ExampleApp".into(),
             },
             RegWrite {
-                hive: "HKCU",
+                hive: "HKCU".into(),
                 key: r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
                     .into(),
                 value: "UsefulApp".into(),
@@ -13825,7 +15055,7 @@ mod tests {
         let writes = startup_writes(Mode::Maximum, &cfg, &|_, _, _| true);
         let mut keys: Vec<_> = writes
             .iter()
-            .map(|w| (w.hive, w.key.clone(), w.value.clone()))
+            .map(|w| (w.hive.clone(), w.key.clone(), w.value.clone()))
             .collect();
         keys.sort();
         keys.dedup();

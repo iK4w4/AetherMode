@@ -228,6 +228,65 @@ pub fn slider(
 pub const PAD_CARD: f32 = 20.0;
 pub const PAD_INSET: f32 = 12.0;
 
+// ------------------------------------------------------- atom grid
+/// Balanced-cards atom grid (Settings): every card, row and control
+/// below derives from these constants, so both columns share one
+/// geometry at any window width. Page padding insets the content,
+/// the gutter separates the two equal columns, cards pad by CARD_PAD
+/// and stack CARD_GAP apart, and every settings row is ROW_H tall
+/// with its label in a fixed LABEL_W column, its control in the
+/// flexible middle and its value in a fixed VALUE_W column, all on
+/// one centre line. Nothing is sized by its text, so nothing can
+/// drift, truncate or push a column edge.
+pub const PAGE_PAD: f32 = 24.0;
+pub const GUTTER: f32 = 16.0;
+pub const CARD_PAD: f32 = PAD_CARD;
+pub const CARD_GAP: f32 = 16.0;
+pub const ROW_H: f32 = 40.0;
+pub const LABEL_W: f32 = 184.0;
+pub const VALUE_W: f32 = 64.0;
+pub const CONTROL_H: f32 = H_CTRL;
+/// Switch rows carry a title plus one short description line, so
+/// they are two text lines tall; a description that wraps at a
+/// narrow width grows the row by whole lines, never clips.
+pub const SWITCH_ROW_H: f32 = 48.0;
+/// Card header block: title row plus the gap to the first row.
+/// Every card header is exactly this tall, so first rows in both
+/// columns start on the same line when cards top-align.
+pub const CARD_HEADER_H: f32 = 52.0;
+pub const CARD_HEADER_GAP: f32 = 12.0;
+/// At-a-glance label column; values wrap in what is left.
+pub const GLANCE_LABEL_W: f32 = 88.0;
+/// Two settings columns need at least this content width; below it
+/// the cards stack in reading order with the same row geometry.
+pub const TWO_COL_MIN_W: f32 = 980.0;
+
+/// Width of one of two equal columns inside `content_w`: the gutter
+/// comes out first, the rest splits exactly in half, so the left
+/// column's right edge and the right column's left edge are always
+/// GUTTER apart and both outer edges stay flush with the content.
+pub fn settings_col_width(content_w: f32) -> f32 {
+    ((content_w - GUTTER) * 0.5).max(0.0)
+}
+
+/// Slider track width inside a card of inner width `inner_w`: label
+/// column, gutter, track, gutter, value column. The track is the
+/// only flexible part, so every track in both columns starts and
+/// ends on the same two lines.
+pub fn slider_track_width(inner_w: f32) -> f32 {
+    (inner_w - LABEL_W - GUTTER - VALUE_W - GUTTER).max(0.0)
+}
+
+/// One segmented button width: the label column and gutter come
+/// out, the remaining control span splits into `count` equal
+/// buttons G2 apart, ending flush with the card's inner right edge
+/// (the same edge switches and values end on).
+pub fn segmented_btn_width(inner_w: f32, count: usize) -> f32 {
+    let span = (inner_w - LABEL_W - GUTTER).max(0.0);
+    let gaps = G2 * count.saturating_sub(1) as f32;
+    ((span - gaps) / count.max(1) as f32).max(0.0)
+}
+
 /// Sidebar width and the reserved scrollbar gutter.
 pub const SIDEBAR_W: f32 = 208.0;
 pub const SCROLL_GUTTER: f32 = 16.0;
@@ -515,11 +574,25 @@ pub enum F {
     Mono,
 }
 
+/// Font family names are Arc<str> in egui; building one from a string
+/// literal allocates on every call. Cache the four names once and
+/// clone the Arc (atomic increment only) per text call.
+fn family_name(slot: usize, name: &'static str) -> FontFamily {
+    use std::sync::OnceLock;
+    static NAMES: [OnceLock<std::sync::Arc<str>>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    FontFamily::Name(NAMES[slot].get_or_init(|| name.into()).clone())
+}
+
 pub fn font_id(kind: F, size: f32) -> FontId {
     match kind {
-        F::Reg => FontId::new(size, FontFamily::Name("Inter".into())),
-        F::Med => FontId::new(size, FontFamily::Name("Inter-Medium".into())),
-        F::Sb => FontId::new(size, FontFamily::Name("Inter-SemiBold".into())),
+        F::Reg => FontId::new(size, family_name(0, "Inter")),
+        F::Med => FontId::new(size, family_name(1, "Inter-Medium")),
+        F::Sb => FontId::new(size, family_name(2, "Inter-SemiBold")),
         F::Mono => FontId::new(size, FontFamily::Monospace),
     }
 }
@@ -531,13 +604,11 @@ pub fn rt(text: impl Into<String>, kind: F, size: f32, color: Color32) -> RichTe
 }
 
 pub fn icon_rt(glyph: &str, _fill: bool, size: f32, color: Color32) -> RichText {
-    RichText::new(glyph)
-        .font(FontId::new(size, FontFamily::Name("Phosphor".into())))
-        .color(color)
+    RichText::new(glyph).font(icon_font(size)).color(color)
 }
 
-fn icon_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("Phosphor".into()))
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, family_name(3, "Phosphor"))
 }
 
 /// Register Inter (3 weights) + Phosphor regular. Once at startup.
@@ -1012,7 +1083,7 @@ pub fn button_icon(
     } else {
         paint_centered(painter, rect.center(), label, label_font, fg);
     }
-    if hovered && kind != BtnKind::Ghost {
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -1060,6 +1131,21 @@ pub fn icon_button(
             if enabled { p.danger } else { p.faint },
             p.border,
         ),
+        BtnKind::Ghost => (
+            // Bare until hover/down, like the labelled ghost button:
+            // the old fall-through painted a raised box always.
+            if !enabled {
+                Color32::TRANSPARENT
+            } else if down {
+                p.pressed
+            } else if hovered {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            },
+            if enabled { p.dim } else { p.faint },
+            Color32::TRANSPARENT,
+        ),
         _ => (
             if !enabled {
                 p.inset
@@ -1074,7 +1160,6 @@ pub fn icon_button(
             p.border,
         ),
     };
-    let _ = down;
     let painter = ui.painter();
     // Ghost icon buttons stay bare until hover; others are flat fill+border.
     if fill.a() > 0 {
@@ -1132,10 +1217,9 @@ pub fn chip(ui: &mut Ui, p: &Palette, glyph: Option<&str>, text: &str) -> Respon
         .map(|g| text_width(ui, g, icon_font(14.0)))
         .unwrap_or(0.0);
     let icon_w = if glyph.is_some() { glyph_w + G2 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(text_w + icon_w + G3 * 2.0, H_CHIP),
-        Sense::hover(),
-    );
+    let w = (text_w + icon_w + G3 * 2.0).min(ui.available_width().max(0.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H_CHIP), Sense::hover());
+    let resp = resp.on_hover_text(text);
     let painter = ui.painter();
     inset_surface(painter, rect, H_CHIP * 0.5, p, p.card, p.border);
     let start_x = rect.left() + G3;
@@ -1147,16 +1231,28 @@ pub fn chip(ui: &mut Ui, p: &Palette, glyph: Option<&str>, text: &str) -> Respon
             icon_font(14.0),
             p.dim,
         );
-        paint_left_centered(
+        paint_elided(
             painter,
-            start_x + glyph_w + G2,
-            rect.center().y,
+            Rect::from_min_max(
+                Pos2::new(start_x + glyph_w + G2, rect.top()),
+                Pos2::new(rect.right() - G3, rect.bottom()),
+            ),
             text,
             font,
             p.dim,
+            false,
         );
-    } else {
+    } else if text_w + G3 * 2.0 <= rect.width() {
         paint_centered(painter, rect.center(), text, font, p.dim);
+    } else {
+        paint_elided(
+            painter,
+            rect.shrink2(Vec2::new(G3, 0.0)),
+            text,
+            font,
+            p.dim,
+            false,
+        );
     }
     resp
 }
@@ -1196,8 +1292,9 @@ fn chip_tone_sized(
     let icon_w = if glyph.is_some() { glyph_w + G2 } else { 0.0 };
     let w = fixed_w
         .unwrap_or(text_w + icon_w + G3 * 2.0)
-        .max(text_w + icon_w + G2 * 2.0);
+        .min(ui.available_width().max(0.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H_CHIP), Sense::hover());
+    let resp = resp.on_hover_text(text);
     let painter = ui.painter();
     painter.rect_filled(rect, H_CHIP * 0.5, tint(p, fg));
     painter.rect_stroke(
@@ -1214,16 +1311,28 @@ fn chip_tone_sized(
             icon_font(14.0),
             fg,
         );
-        paint_left_centered(
+        paint_elided(
             painter,
-            start_x + glyph_w + G2,
-            rect.center().y,
+            Rect::from_min_max(
+                Pos2::new(start_x + glyph_w + G2, rect.top()),
+                Pos2::new(rect.right() - G3, rect.bottom()),
+            ),
             text,
             font,
             fg,
+            false,
         );
-    } else {
+    } else if text_w + G3 * 2.0 <= rect.width() {
         paint_centered(painter, rect.center(), text, font, fg);
+    } else {
+        paint_elided(
+            painter,
+            rect.shrink2(Vec2::new(G3, 0.0)),
+            text,
+            font,
+            fg,
+            false,
+        );
     }
     resp
 }
@@ -1232,10 +1341,13 @@ fn chip_tone_sized(
 /// The skim hierarchy every page shares: title first, detail second.
 pub fn card_title(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, sub: &str) {
     let width = ui.available_width();
-    let h = if sub.is_empty() { 36.0 } else { 52.0 };
+    let h = if sub.is_empty() { 36.0 } else { CARD_HEADER_H };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
     let painter = ui.painter();
-    let chip = Rect::from_min_size(rect.min, Vec2::splat(36.0));
+    let chip = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.top() + (h - 36.0) / 2.0),
+        Vec2::splat(36.0),
+    );
     painter.rect_filled(chip, R_CTRL, tint(p, p.accent_text));
     painter.rect_stroke(chip, R_CTRL, Stroke::new(1.0_f32, p.border));
     paint_centered(
@@ -1247,9 +1359,10 @@ pub fn card_title(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, sub: &str)
     );
     let text_x = rect.left() + 36.0 + G3;
     let text_w = (rect.right() - text_x).max(0.0);
+    let text_top = rect.top() + if sub.is_empty() { 6.0 } else { 2.0 };
     paint_elided(
         painter,
-        Rect::from_min_size(Pos2::new(text_x, rect.top()), Vec2::new(text_w, 24.0)),
+        Rect::from_min_size(Pos2::new(text_x, text_top), Vec2::new(text_w, 24.0)),
         title,
         font_id(F::Sb, 17.0),
         p.text,
@@ -1258,10 +1371,7 @@ pub fn card_title(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, sub: &str)
     if !sub.is_empty() {
         paint_elided(
             painter,
-            Rect::from_min_size(
-                Pos2::new(text_x, rect.top() + 24.0),
-                Vec2::new(text_w, 24.0),
-            ),
+            Rect::from_min_size(Pos2::new(text_x, text_top + 24.0), Vec2::new(text_w, 24.0)),
             sub,
             font_id(F::Reg, 12.5),
             p.dim,
@@ -1340,7 +1450,7 @@ pub fn paint_elided(
     } else {
         rect.left()
     };
-    let y = rect.center().y - galley.size().y / 2.0;
+    let y = rect.center().y - galley.mesh_bounds.center().y;
     // Clip to the rect as a second guard: elision is the first, but a
     // glyph must never paint outside the box it was given.
     painter
@@ -1428,7 +1538,7 @@ pub fn paint_wrapped_rows(
     job.wrap = egui::text::TextWrapping {
         max_width: rect.width(),
         max_rows,
-        break_anywhere: true,
+        break_anywhere: false,
         overflow_character: Some('…'),
     };
     let galley = painter.layout_job(job);
@@ -1487,12 +1597,12 @@ pub fn paint_centered_wrapped(
 /// four sides, full available width.
 pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = ui.available_width();
-    let inner = (width - PAD_CARD * 2.0).max(0.0);
+    let inner = (width - CARD_PAD * 2.0).max(0.0);
     let resp = egui::Frame::none()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.border))
         .rounding(R_CARD)
-        .inner_margin(Margin::same(PAD_CARD))
+        .inner_margin(Margin::same(CARD_PAD))
         .shadow(Shadow::NONE)
         .show(ui, |ui| {
             ui.set_min_width(inner);
@@ -1500,6 +1610,25 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
             add(ui)
         });
     resp.inner
+}
+
+/// Same card, also returning its rendered height so a two-card row
+/// can pad the shorter card to match the taller next frame.
+pub fn card_measured<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> (R, f32) {
+    let width = ui.available_width();
+    let inner = (width - CARD_PAD * 2.0).max(0.0);
+    let resp = egui::Frame::none()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(R_CARD)
+        .inner_margin(Margin::same(CARD_PAD))
+        .shadow(Shadow::NONE)
+        .show(ui, |ui| {
+            ui.set_min_width(inner);
+            ui.set_max_width(inner);
+            add(ui)
+        });
+    (resp.inner, resp.response.rect.height())
 }
 
 /// Flat progress track with a flat fill.
@@ -1840,6 +1969,18 @@ mod tests {
             H_PROGRESS,
             PAD_CARD,
             PAD_INSET,
+            PAGE_PAD,
+            GUTTER,
+            CARD_PAD,
+            CARD_GAP,
+            ROW_H,
+            LABEL_W,
+            VALUE_W,
+            CONTROL_H,
+            SWITCH_ROW_H,
+            CARD_HEADER_H,
+            CARD_HEADER_GAP,
+            GLANCE_LABEL_W,
             SIDEBAR_W,
             SCROLL_GUTTER,
             H_STAT_CARD,
@@ -2015,6 +2156,42 @@ mod tests {
                 assert_eq!(p.border.a(), 255, "flat border must be solid");
             }
         }
+    }
+
+    #[test]
+    fn atom_grid_columns_rows_and_controls_line_up() {
+        // 1440 window: sidebar, page padding and scrollbar gutter
+        // leave 1168 of content; two equal columns plus one gutter
+        // fill it exactly, outer edges flush.
+        let content = 1440.0 - SIDEBAR_W - PAGE_PAD * 2.0 - SCROLL_GUTTER;
+        assert_eq!(content, 1168.0);
+        let col = settings_col_width(content);
+        assert_eq!(col, 576.0);
+        assert_eq!(col * 2.0 + GUTTER, content);
+        // Card inner width, then label + gutter + track + gutter +
+        // value fills it exactly; every track shares both edges.
+        let inner = col - CARD_PAD * 2.0;
+        assert_eq!(inner, 536.0);
+        let track = slider_track_width(inner);
+        assert_eq!(LABEL_W + GUTTER + track + GUTTER + VALUE_W, inner);
+        assert!(track >= 240.0, "track {track} too short to aim at");
+        // Segmented buttons are equal and end flush right.
+        let btn = segmented_btn_width(inner, 3);
+        assert_eq!(LABEL_W + GUTTER + btn * 3.0 + G2 * 2.0, inner);
+        assert!(btn >= 96.0, "segmented button {btn} too narrow");
+        // Narrowest two-column content still leaves a usable track,
+        // and stacked (940 window) cards keep the same row geometry
+        // with a longer track, never a clipped one.
+        let min_col = settings_col_width(TWO_COL_MIN_W);
+        assert!(slider_track_width(min_col - CARD_PAD * 2.0) >= 160.0);
+        let stacked = 940.0 - SIDEBAR_W - PAGE_PAD * 2.0 - SCROLL_GUTTER;
+        assert!(stacked < TWO_COL_MIN_W);
+        assert!(slider_track_width(stacked - CARD_PAD * 2.0) > track);
+        // Row and control heights stay on the 4 px grid.
+        for h in [ROW_H, SWITCH_ROW_H, CONTROL_H, CARD_HEADER_H] {
+            assert_eq!(h % G1, 0.0);
+        }
+        const { assert!(CONTROL_H < ROW_H) }
     }
 
     #[test]

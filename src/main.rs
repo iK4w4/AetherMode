@@ -15,9 +15,10 @@ use egui_phosphor::regular as icons;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use theme::{
-    BtnKind, Palette, ThemeKind, ThemePreference, F, G1, G2, G3, G4, G5, G6, H_CHIP, H_CTRL,
-    H_CTRL_SM, H_GRAPH_CARD, H_HEADER, H_MODE_CARD, H_STATUS, H_STAT_CARD, PAD_CARD, PAD_INSET,
-    R_CARD, R_CTRL, SIDEBAR_W,
+    BtnKind, Palette, ThemeKind, ThemePreference, CARD_GAP, CARD_HEADER_GAP, CONTROL_H, F, G1, G2,
+    G3, G4, G5, G6, GLANCE_LABEL_W, GUTTER, H_CHIP, H_CTRL, H_CTRL_SM, H_GRAPH_CARD, H_HEADER,
+    H_MODE_CARD, H_STATUS, H_STAT_CARD, LABEL_W, PAD_CARD, PAD_INSET, PAGE_PAD, ROW_H, R_CARD,
+    R_CTRL, SIDEBAR_W, SWITCH_ROW_H, TWO_COL_MIN_W, VALUE_W,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,30 +272,30 @@ fn guide_step_width(row_w: f32) -> f32 {
 /// Every keyboard shortcut in one list, page rows generated from the
 /// same sidebar order the keys follow, so the help can never name a
 /// page or a digit the app does not use.
-fn shortcut_help_rows() -> Vec<(String, String)> {
-    let mut rows = vec![("F1".to_string(), "Show this list".to_string())];
-    for tab in NAV_TABS {
-        rows.push((tab.shortcut().to_string(), format!("Go to {}", tab.title())));
-    }
-    rows.push(("Ctrl+Tab".into(), "Next page".into()));
-    rows.push(("Ctrl+Shift+Tab".into(), "Previous page".into()));
-    rows.push(("Ctrl+S".into(), "Save settings".into()));
-    rows.push(("Ctrl+F".into(), "Find in the live log".into()));
-    rows.push(("F5 / Ctrl+R".into(), "Re-scan this machine".into()));
-    rows.push(("Tab / Shift+Tab".into(), "Move between controls".into()));
-    rows.push((
-        "Enter / Space".into(),
-        "Use the focused button or mode card".into(),
-    ));
-    rows.push((
-        "Arrows / PgUp / PgDn / Home / End".into(),
-        "Adjust the focused slider".into(),
-    ));
-    rows.push((
-        "Esc".into(),
-        "Close a dialog, or clear the log filter".into(),
-    ));
-    rows
+fn shortcut_help_rows() -> &'static [(&'static str, &'static str)] {
+    // Page rows match NAV_TABS order; the unit test checks them
+    // against the real tabs so this list can never drift.
+    &[
+        ("F1", "Show this list"),
+        ("Ctrl+1", "Go to Dashboard"),
+        ("Ctrl+2", "Go to Scan"),
+        ("Ctrl+3", "Go to Settings"),
+        ("Ctrl+4", "Go to Live log"),
+        ("Ctrl+5", "Go to Diagnostics"),
+        ("Ctrl+6", "Go to About"),
+        ("Ctrl+Tab", "Next page"),
+        ("Ctrl+Shift+Tab", "Previous page"),
+        ("Ctrl+S", "Save settings"),
+        ("Ctrl+F", "Find in the live log"),
+        ("F5 / Ctrl+R", "Re-scan this machine"),
+        ("Tab / Shift+Tab", "Move between controls"),
+        ("Enter / Space", "Use the focused button or mode card"),
+        (
+            "Arrows / PgUp / PgDn / Home / End",
+            "Adjust the focused slider",
+        ),
+        ("Esc", "Close a dialog, or clear the log filter"),
+    ]
 }
 
 /// Short in-app help for the states a user can actually hit, one
@@ -320,6 +321,7 @@ enum Modal {
     CloseUnsaved,
     ReloadSettings,
     Shortcuts,
+    RestartApp,
 }
 
 enum Msg {
@@ -504,6 +506,9 @@ struct App {
     /// Cached self-diagnosis (recomputed at most every 2 s or when the
     /// diagnostic inputs change; never per animation frame).
     problems_cache: Option<(Instant, Vec<Problem>)>,
+    /// Cached settings warnings keyed by the exact config (with the
+    /// list texts folded in) they were computed from.
+    warnings_cache: Option<(Config, Vec<String>)>,
     /// Cached log filter rows + level counts, keyed by log length,
     /// filter text and level filter.
     log_rows_cache: Option<LogRowsCache>,
@@ -512,6 +517,18 @@ struct App {
     useful_text: String,
     junk_text: String,
     gpu_text: String,
+    /// Extracted exe icons for added GPU apps, keyed by path.
+    /// None = no icon in the exe; placeholder shows instead.
+    gpu_app_icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// Cached per-app adapter verdicts (path, verdict), refreshed
+    /// in the background at most every 10 s while Settings shows.
+    gpu_verdicts: Vec<(String, AppGpuVerdict)>,
+    gpu_verdict_at: Option<Instant>,
+    gpu_verdict_rx: Option<Receiver<Vec<(String, AppGpuVerdict)>>>,
+    /// Path of the app the Restart confirm dialog is about.
+    restart_target: Option<String>,
+    /// Result of a background app restart, for the toast.
+    notice_rx: Option<Receiver<(String, bool)>>,
     rx: Option<Receiver<Msg>>,
     /// Latest live sensor snapshot (real values only, fields may be empty).
     sensors: Sensors,
@@ -522,8 +539,6 @@ struct App {
     sensors_ever_polled: bool,
     sensor_started: Option<Instant>,
     last_sensor_poll: Option<Instant>,
-    /// When the vendor status source last answered. Older readings are
-    /// labelled stale instead of being presented as live.
     /// Modal that already received its initial focus.
     modal_focused: Option<Modal>,
     /// Tab press consumed for the modal this frame: Some(shift).
@@ -644,6 +659,12 @@ impl App {
             useful_text: list_to_text(&cfg.useful_startup_apps),
             junk_text: list_to_text(&cfg.junk_startup_apps),
             gpu_text: list_to_text(&cfg.high_performance_gpu_apps),
+            gpu_app_icons: std::collections::HashMap::new(),
+            gpu_verdicts: Vec::new(),
+            gpu_verdict_at: None,
+            gpu_verdict_rx: None,
+            restart_target: None,
+            notice_rx: None,
             cfg,
             tab: if first_run {
                 Tab::Scan
@@ -681,6 +702,7 @@ impl App {
             diag_cache: String::new(),
             diag_dirty: true,
             problems_cache: None,
+            warnings_cache: None,
             log_rows_cache: None,
             already_running,
             close_confirmed: false,
@@ -1127,6 +1149,25 @@ impl App {
                 ));
             }
         }
+        // Demo GPU apps for the Settings proof render: generic names,
+        // one with an icon texture, one placeholder, choices spread.
+        self.cfg.gpu_apps = vec![
+            GpuApp {
+                path: r"C:\Apps\Video Editor\VideoEditor.exe".into(),
+                preference: 0,
+            },
+            GpuApp {
+                path: r"C:\Games\Example Game\ExampleGame.exe".into(),
+                preference: 1,
+            },
+        ];
+        self.saved_cfg = self.cfg.clone();
+        self.gpu_app_icons.insert(
+            r"C:\Apps\Video Editor\VideoEditor.exe".into(),
+            Some(self.logo.clone()),
+        );
+        self.gpu_app_icons
+            .insert(r"C:\Games\Example Game\ExampleGame.exe".into(), None);
         // Grouped seed mirroring a real apply, so log/diagnostics
         // proof renders show the sections a user actually gets.
         for line in [
@@ -1194,6 +1235,10 @@ impl App {
         if self.log.len() > 2000 {
             let excess = self.log.len() - 2000;
             self.log.drain(..excess);
+            // Toggled-section seqs for pruned lines would otherwise
+            // accumulate for the whole session.
+            let first_seq = self.log.first().map(|l| l.seq).unwrap_or(self.log_seq);
+            self.log_toggled.retain(|seq| *seq >= first_seq);
         }
         self.diag_dirty = true;
     }
@@ -1451,6 +1496,126 @@ impl App {
         }
     }
 
+    /// Add one exe to the per-app GPU list. Smart by default, so it
+    /// uses the discrete GPU in Maximum plugged in and lets it sleep
+    /// on battery. Duplicates and non-exe files are named, not added.
+    /// Write one added app's GPU preference immediately and say
+    /// exactly what Windows now holds. Adding an app or changing
+    /// its choice used to do nothing until Save + a full mode
+    /// apply, and Smart in Efficient plugged in resolves to system
+    /// default: together that read as "it doesnt work". Now the
+    /// preference lands at once (HKCU, no admin), settings save
+    /// themselves, and the toast names the resolved value.
+    fn apply_gpu_app_now(&mut self, app: &GpuApp) -> (String, bool) {
+        let mode = match self.state.last_mode.as_deref() {
+            Some("Efficient") => Mode::Efficient,
+            Some("Maximum") => Mode::Maximum,
+            _ => self.target,
+        };
+        let (on_ac, hybrid, has_discrete) = match &self.hw {
+            Some(hw) => {
+                let real = real_gpus(&hw.gpus);
+                let hybrid = real.iter().any(|g| is_integrated_gpu(g))
+                    && real
+                        .iter()
+                        .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
+                (hw.on_ac, hybrid, hw.has_discrete_gpu())
+            }
+            None => (None, true, true),
+        };
+        if !self.cfg.apply_gpu_preferences {
+            return (
+                format!(
+                    "{} saved, but GPU preferences are turned off in Policies, so nothing was written.",
+                    app.display_name()
+                ),
+                false,
+            );
+        }
+        match platform::write_gpu_app_now(app, mode, on_ac, hybrid, has_discrete) {
+            Ok((resolved, pref)) => {
+                for line in platform::gpu_app_diagnostic_lines(app) {
+                    self.push_log(line, LogLevel::Info);
+                }
+                let smart_note = if app.preference == 0 && pref != 2 {
+                    " Smart is not Discrete here: pick Discrete to force the discrete GPU in every mode."
+                } else {
+                    ""
+                };
+                (
+                    format!(
+                        "{} set to {} ({pref}) now for {resolved}. Restart the app to move it.{smart_note}",
+                        app.display_name(),
+                        gpu_pref_label(pref)
+                    ),
+                    true,
+                )
+            }
+            Err(e) => (e, false),
+        }
+    }
+
+    fn add_gpu_app(&mut self, path: std::path::PathBuf) {
+        let picked = path.display().to_string();
+        // Discord and friends: the picked file is often Update.exe
+        // or an old version folder. Store the real program exe.
+        let path_text = platform::resolve_gpu_app_path(&picked);
+        let is_exe = std::path::Path::new(&path_text)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe || !std::path::Path::new(&path_text).is_file() {
+            self.toast(
+                format!("{picked} is not an app .exe file, so it was not added."),
+                false,
+            );
+            return;
+        }
+        if self.cfg.gpu_apps.iter().any(|a| {
+            gpu_app_claim_keys(&a.path)
+                .iter()
+                .any(|k| gpu_app_claim_keys(&path_text).contains(k))
+        }) {
+            self.toast("That app is already in the list.".into(), true);
+            return;
+        }
+        if self.cfg.gpu_apps.len() >= 64 {
+            self.toast("The list holds 64 apps. Remove one first.".into(), false);
+            return;
+        }
+        let app = GpuApp {
+            path: path_text,
+            preference: 0,
+        };
+        self.cfg.gpu_apps.push(app.clone());
+        if let Err(e) = self.save_settings() {
+            self.toast(format!("Save failed: {e}"), false);
+            return;
+        }
+        let (msg, ok) = self.apply_gpu_app_now(&app);
+        self.toast(msg, ok);
+    }
+
+    /// Restart an added app in the background: graceful close, wait,
+    /// relaunch. The result lands as a toast; the UI never freezes
+    /// waiting for another program to close.
+    fn restart_gpu_app(&mut self, path: String) {
+        let pref = platform::gpu_app_readback(&path);
+        let (tx, rx) = channel();
+        self.notice_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = platform::restart_app(std::path::Path::new(&path), pref);
+            let _ = tx.send(match result {
+                Ok(msg) => (msg, true),
+                Err(e) => (e, false),
+            });
+            ctx.request_repaint();
+        });
+        self.toast("Restarting the app...".into(), true);
+    }
+
     /// Save before a restart-style exit (admin relaunch, update
     /// install) that closes this window without a close prompt, so
     /// unsaved settings are never thrown away silently. A failed
@@ -1543,6 +1708,7 @@ impl App {
         self.busy_since = Some(Instant::now());
         self.busy_job = "Drift check";
         self.busy_warned = false;
+        self.progress = 0.0;
         self.progress_label = format!("Checking {} drift...", self.target.label());
         let cfg = self.cfg.clone();
         let mode = self.target;
@@ -1561,6 +1727,7 @@ impl App {
         self.busy_since = Some(Instant::now());
         self.busy_job = "Rollback";
         self.busy_warned = false;
+        self.progress = 0.0;
         self.progress_label = "Rolling back...".into();
         self.push_log("--- Roll back ---".into(), LogLevel::Info);
         self.spawn(move |tx, ctx| {
@@ -1572,6 +1739,13 @@ impl App {
 
     fn check_updates(&mut self, manual: bool) {
         if self.update_rx.is_some() || self.update_phase.busy() {
+            // A manual click during the startup check adopts that
+            // check: it shows Checking and reports its result,
+            // instead of looking dead.
+            if manual && self.update_rx.is_some() && !self.update_phase.busy() {
+                self.update_manual = true;
+                self.update_phase = UpdatePhase::Checking;
+            }
             return;
         }
         self.update_manual = manual;
@@ -1641,6 +1815,23 @@ impl App {
                     self.update_progress_rx = None;
                     self.update_ready_exe = Some(exe);
                     self.reopen_updated(ctx);
+                }
+                Ok(Err(e)) if e.starts_with("installed:") => {
+                    // Exe already replaced; only reopen. A retry
+                    // that reinstalled would destroy the .old
+                    // rollback copy of the previous version.
+                    self.update_install_rx = None;
+                    self.update_progress_rx = None;
+                    self.push_log(
+                        format!("Update {}.", e.trim_start_matches("installed:")),
+                        LogLevel::Warn,
+                    );
+                    if let Ok(exe) = std::env::current_exe() {
+                        self.update_ready_exe = Some(exe);
+                        self.reopen_updated(ctx);
+                    } else {
+                        self.update_phase = UpdatePhase::Failed(e);
+                    }
                 }
                 Ok(Err(e)) => {
                     self.update_install_rx = None;
@@ -1852,6 +2043,7 @@ impl App {
                     self.progress_label = label;
                 }
                 Ok(Msg::Done(report)) => {
+                    self.has_backup_cache = None;
                     self.busy = false;
                     self.busy_since = None;
                     self.progress = 1.0;
@@ -1955,6 +2147,7 @@ impl App {
                     self.drift = lines;
                 }
                 Ok(Msg::RolledBack(result)) => {
+                    self.has_backup_cache = None;
                     self.busy = false;
                     self.busy_since = None;
                     match result {
@@ -2083,7 +2276,10 @@ impl App {
                 self.apply_theme_kind(kind);
             }
         }
-        ctx.request_repaint_after(Duration::from_secs(5));
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !minimized {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
     }
 }
 
@@ -2134,7 +2330,7 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
         // instead of being cut off, and the chip row keeps its own
         // space below it. Same column math as card_row, gap G3.
         let total_w = ui.available_width();
-        let col_w = ((total_w - G3 * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
+        let col_w = ((total_w - G3 * (cols.saturating_sub(1)) as f32) / cols as f32).max(0.0);
         let inner_w = (col_w - PAD_CARD * 2.0).max(0.0);
         let detail_font = theme::font_id(F::Reg, 13.0);
         let line_h = theme::wrapped_height(ui, "Ag", detail_font.clone(), inner_w.max(40.0));
@@ -2151,9 +2347,9 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                 theme::hardware_tile_height(line_h * lines, !tile.chips.is_empty())
             })
             .fold(0.0_f32, f32::max);
-        // A short last row still spans the full width: tiles stretch
-        // instead of leaving a dead column on the right.
-        card_row(ui, p, count, row_h, G3, |ui, i| {
+        // Short last row keeps column width: tiles line up with the
+        // rows above instead of stretching into a dead slab.
+        card_row_cols(ui, p, count, cols, row_h, G3, |ui, i| {
             let tile = &tiles[start + i];
             let r = ui.max_rect();
             let painter = ui.painter();
@@ -2164,7 +2360,7 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                 painter,
                 chip.center(),
                 tile.glyph,
-                egui::FontId::new(17.0, egui::FontFamily::Name("Phosphor".into())),
+                theme::icon_font(17.0),
                 p.accent_text,
             );
             theme::paint_left_centered(
@@ -2296,7 +2492,7 @@ fn check_list(ui: &mut egui::Ui, p: &Palette, lines: &[impl AsRef<str>], size: f
                 text_y + text_h.min(theme::W_CHECK_ICON) / 2.0,
             ),
             icons::CHECK,
-            egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
+            theme::icon_font(16.0),
             p.success,
         );
         theme::paint_wrapped(
@@ -2323,7 +2519,7 @@ fn mini_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
         }
         let start = row * cols;
         let count = (tiles.len() - start).min(cols);
-        card_row(ui, p, count, 100.0, G3, |ui, i| {
+        card_row_cols(ui, p, count, cols, 100.0, G3, |ui, i| {
             let tile = &tiles[start + i];
             let r = ui.max_rect();
             let painter = ui.painter();
@@ -2337,7 +2533,7 @@ fn mini_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                 painter,
                 chip.center(),
                 tile.glyph,
-                egui::FontId::new(17.0, egui::FontFamily::Name("Phosphor".into())),
+                theme::icon_font(17.0),
                 p.accent_text,
             );
             let text_x = r.left() + 32.0 + G2;
@@ -2420,7 +2616,7 @@ fn plan_column(
             painter,
             egui::Pos2::new(rect.left() + 11.0, rect.center().y),
             icon,
-            egui::FontId::new(13.0, egui::FontFamily::Name("Phosphor".into())),
+            theme::icon_font(13.0),
             color,
         );
         let setting_w = 164.0_f32.min(width * 0.38);
@@ -2494,6 +2690,40 @@ where
         );
         let shape = theme::card_shape(rect, p);
         ui.painter().add(shape);
+        let inner = rect.shrink(PAD_CARD);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(ui.clip_rect().intersect(inner));
+        add(&mut child, i);
+    }
+}
+
+/// Card row where column width comes from the full grid (`cols`),
+/// so a short last row lines up under the rows above.
+fn card_row_cols<F>(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    n: usize,
+    cols: usize,
+    height: f32,
+    gap: f32,
+    mut add: F,
+) where
+    F: FnMut(&mut egui::Ui, usize),
+{
+    let total_w = ui.available_width();
+    let col_w = ((total_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(0.0);
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+    for i in 0..n {
+        let x = row_rect.left() + i as f32 * (col_w + gap);
+        let rect = egui::Rect::from_min_size(
+            egui::Pos2::new(x, row_rect.top()),
+            egui::vec2(col_w, height),
+        );
+        ui.painter().add(theme::card_shape(rect, p));
         let inner = rect.shrink(PAD_CARD);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -2592,6 +2822,33 @@ impl eframe::App for App {
             update::confirm_update_started();
         }
         self.poll();
+        if let Some(rx) = &self.notice_rx {
+            match rx.try_recv() {
+                Ok((msg, ok)) => {
+                    self.toast(msg, ok);
+                    self.notice_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.notice_rx = None,
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+            }
+        }
+        // Drag an app .exe onto the window to add it to the GPU list,
+        // the same gesture as dropping it on a shortcut.
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() && self.modal == Modal::None && !self.busy {
+            self.tab = Tab::Settings;
+            for path in dropped {
+                self.add_gpu_app(path);
+            }
+        }
         self.follow_reduced_motion(ctx);
         self.follow_system_theme(ctx);
         self.poll_update(ctx);
@@ -2679,10 +2936,10 @@ impl eframe::App for App {
                 egui::Frame::none()
                     .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin {
-                        left: G6,
-                        right: G6,
-                        top: G4,
-                        bottom: G4,
+                        left: PAGE_PAD,
+                        right: PAGE_PAD,
+                        top: CARD_GAP,
+                        bottom: CARD_GAP,
                     }),
             )
             .show(ctx, |ui| {
@@ -2742,7 +2999,7 @@ impl App {
             .frame(egui::Frame::none().fill(p.base))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
-                let card = egui::Rect::from_center_size(full.center(), egui::vec2(420.0, 260.0));
+                let card = egui::Rect::from_center_size(full.center(), egui::vec2(420.0, 320.0));
                 ui.painter().add(theme::card_shape(card, &p));
                 let inner = card.shrink(PAD_CARD * 2.0);
                 let mut c = ui.new_child(
@@ -2948,9 +3205,11 @@ impl App {
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter();
+                // Icon centre x matches nav rows (+22); label x
+                // matches nav labels (+44). One axis per column.
                 let badge = egui::Rect::from_min_size(
-                    brand.min + egui::vec2(0.0, G1),
-                    egui::vec2(36.0, 36.0),
+                    brand.min + egui::vec2(6.0, 6.0),
+                    egui::vec2(32.0, 32.0),
                 );
                 painter.image(
                     self.logo.id(),
@@ -2958,11 +3217,11 @@ impl App {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                let text_x = brand.left() + 36.0 + G3;
+                let text_x = brand.left() + 44.0;
                 theme::paint_left_centered(
                     painter,
                     text_x,
-                    brand.top() + 14.0,
+                    brand.top() + 13.0,
                     "AetherMode",
                     theme::font_id(F::Sb, 16.0),
                     p.text,
@@ -2970,7 +3229,7 @@ impl App {
                 theme::paint_left_centered(
                     painter,
                     text_x,
-                    brand.top() + 34.0,
+                    brand.top() + 31.0,
                     "by iK4w4",
                     theme::font_id(F::Reg, 11.5),
                     p.faint,
@@ -3122,7 +3381,7 @@ impl App {
                     .enumerate()
                     {
                         let rect = egui::Rect::from_min_size(
-                            egui::Pos2::new(crow.left() + G2 + i as f32 * (btn + G2), crow.top()),
+                            egui::Pos2::new(crow.left() + 6.0 + i as f32 * (btn + G2), crow.top()),
                             egui::vec2(btn, btn),
                         );
                         let mut child = ui.new_child(
@@ -3188,13 +3447,7 @@ impl App {
                     let font = theme::font_id(F::Med, 12.0);
                     let tw = theme::text_width(ui, text, font);
                     let gw = glyph
-                        .map(|g| {
-                            theme::text_width(
-                                ui,
-                                g,
-                                egui::FontId::new(14.0, egui::FontFamily::Name("Phosphor".into())),
-                            ) + G2
-                        })
+                        .map(|g| theme::text_width(ui, g, theme::icon_font(14.0)) + G2)
                         .unwrap_or(0.0);
                     tw + gw + G3 * 2.0
                 };
@@ -3393,7 +3646,7 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(
                 egui::Align2::CENTER_BOTTOM,
-                egui::vec2(0.0, -(H_STATUS + G4)),
+                egui::vec2(SIDEBAR_W / 2.0, -(H_STATUS + G4)),
             )
             .interactable(false)
             .show(ctx, |ui| {
@@ -3404,7 +3657,7 @@ impl App {
                     painter,
                     egui::Pos2::new(rect.left() + G4 + 8.0, rect.center().y),
                     glyph,
-                    egui::FontId::new(17.0, egui::FontFamily::Name("Phosphor".into())),
+                    theme::icon_font(17.0),
                     color,
                 );
                 let text_rect = egui::Rect::from_min_max(
@@ -3425,6 +3678,7 @@ impl App {
             Modal::Reset | Modal::ReloadSettings => self.busy || update_busy,
             Modal::CloseBusy => !self.busy && !update_busy,
             Modal::CloseUnsaved => self.busy || !self.settings_dirty(),
+            Modal::RestartApp => self.busy || self.restart_target.is_none(),
             Modal::Shortcuts => false,
             Modal::None => false,
         };
@@ -3495,6 +3749,22 @@ impl App {
                 "Reload and discard",
                 BtnKind::DangerFilled,
             ),
+            Modal::RestartApp => (
+                "Restart this app?",
+                format!(
+                    "{} will be asked to close, then launched again so the GPU choice takes effect. Save prompts still appear; nothing is force-closed. Save your work first.",
+                    self.restart_target
+                        .as_deref()
+                        .map(|p| GpuApp {
+                            path: p.to_string(),
+                            preference: 0
+                        }
+                        .display_name())
+                        .unwrap_or_else(|| "The app".into())
+                ),
+                "Restart app",
+                BtnKind::Primary,
+            ),
             Modal::Shortcuts => (
                 "Keyboard shortcuts",
                 String::new(),
@@ -3533,7 +3803,7 @@ impl App {
                 if self.modal == Modal::Shortcuts {
                     // Two exact columns: keys left, what they do right,
                     // same left edges on every row.
-                    for (key, action) in shortcut_help_rows() {
+                    for (key, action) in shortcut_help_rows().iter().copied() {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
                             ui.vertical(|ui| {
@@ -3552,6 +3822,9 @@ impl App {
                 }
                 ui.add_space(G5);
                 ui.horizontal(|ui| {
+                    // Explicit gaps only: default item spacing would
+                    // push the three-button row past the inner width.
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     if self.modal == Modal::Shortcuts {
                         // Nothing to confirm: one Close button, focused
                         // on open, Esc closes too.
@@ -3712,6 +3985,11 @@ impl App {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
+                    Modal::RestartApp => {
+                        if let Some(path) = self.restart_target.take() {
+                            self.restart_gpu_app(path);
+                        }
+                    }
                     Modal::Shortcuts | Modal::None => {}
                 }
             }
@@ -3774,7 +4052,7 @@ impl App {
                         painter,
                         badge_c,
                         icons::CHECK_CIRCLE,
-                        egui::FontId::new(20.0, egui::FontFamily::Name("Phosphor".into())),
+                        theme::icon_font(20.0),
                         p.success,
                     );
                 } else {
@@ -3833,12 +4111,11 @@ impl App {
     /// Full width at every window size; nothing is a paragraph wall.
     fn scan_page(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        let hw = self.hw.clone();
-        let scanning = self.detecting && hw.is_none();
+        let scanning = self.detecting && self.hw.is_none();
         let width = ui.available_width();
         self.first_apply_guide(ui);
 
-        let Some(hw) = hw else {
+        let Some(hw) = &self.hw else {
             theme::card(ui, &p, |ui| {
                 theme::card_title(
                     ui,
@@ -4303,8 +4580,8 @@ impl App {
             "Every row is derived from this scan. Skipped rows say why.",
         );
         ui.add_space(G3);
-        let max_rows = mode_plan(&hw, &self.cfg, Mode::Maximum);
-        let eff_rows = mode_plan(&hw, &self.cfg, Mode::Efficient);
+        let max_rows = mode_plan(hw, &self.cfg, Mode::Maximum);
+        let eff_rows = mode_plan(hw, &self.cfg, Mode::Efficient);
         let plan_h =
             PAD_CARD * 2.0 + 52.0 + G3 + max_rows.len().max(eff_rows.len()) as f32 * 36.0 + G2;
         if width >= 980.0 {
@@ -4371,7 +4648,7 @@ impl App {
         };
         let chips = plan_chips(&hw.power_plans, active_plan.as_deref());
         let categories = app_category_counts(&hw.discovered_apps);
-        let bottom = |ui: &mut egui::Ui, left: bool| {
+        let bottom = |ui: &mut egui::Ui, left: bool, pad: f32| {
             if left {
                 theme::card_title(
                     ui,
@@ -4483,24 +4760,40 @@ impl App {
                     });
                 }
             }
+            if pad > 0.0 {
+                ui.add_space(pad);
+            }
         };
         if width >= 980.0 {
+            // Equal bottoms: pad the shorter card by last frame's
+            // measured heights (content heights are stable per scan).
+            let stored: [f32; 2] = ui.ctx().data_mut(|d| {
+                d.get_temp(egui::Id::new("scan-bottom-h"))
+                    .unwrap_or([0.0, 0.0])
+            });
+            let target = stored[0].max(stored[1]);
+            let pads = [(target - stored[0]).max(0.0), (target - stored[1]).max(0.0)];
+            let mut heights = [0.0f32; 2];
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3) / 2.0;
+                let col_w = (width - G3 - G2) / 2.0;
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
-                    theme::card(ui, &p, |ui| bottom(ui, true));
+                    heights[0] =
+                        theme::card_measured(ui, &p, |ui| bottom(ui, true, pads[0])).1 - pads[0];
                 });
                 ui.add_space(G3);
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
-                    theme::card(ui, &p, |ui| bottom(ui, false));
+                    heights[1] =
+                        theme::card_measured(ui, &p, |ui| bottom(ui, false, pads[1])).1 - pads[1];
                 });
             });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("scan-bottom-h"), heights));
         } else {
-            theme::card(ui, &p, |ui| bottom(ui, true));
+            theme::card(ui, &p, |ui| bottom(ui, true, 0.0));
             ui.add_space(G3);
-            theme::card(ui, &p, |ui| bottom(ui, false));
+            theme::card(ui, &p, |ui| bottom(ui, false, 0.0));
         }
 
         ui.add_space(G5);
@@ -4563,9 +4856,11 @@ impl App {
             return;
         }
         let p = self.pal;
-        let Some(release) = self.update_release.clone() else {
+        let Some(release) = &self.update_release else {
             return;
         };
+        let version = release.version.clone();
+        let has_asset = release.asset.is_some();
         let busy = self.update_phase.busy();
         theme::card(ui, &p, |ui| {
             ui.horizontal(|ui| {
@@ -4573,13 +4868,13 @@ impl App {
                 ui.label(theme::icon_rt(icons::ARROW_CIRCLE_UP, false, 26.0, p.accent_text));
                 ui.vertical(|ui| {
                     ui.label(theme::rt(
-                        format!("Update {} available", release.version),
+                        format!("Update {} available", version),
                         F::Sb,
                         16.0,
                         p.text,
                     ));
                     ui.label(theme::rt(
-                        if release.asset.is_some() {
+                        if has_asset {
                             format!(
                                 "You have {APP_VERSION}. Downloads, verifies, installs and reopens by itself."
                             )
@@ -4605,7 +4900,7 @@ impl App {
                 theme::progress_bar(ui, &p, frac, p.accent);
                 ui.add_space(G2);
                 ui.label(theme::rt(
-                    self.update_phase.label(Some(&release.version)),
+                    self.update_phase.label(Some(&version)),
                     F::Reg,
                     12.5,
                     p.dim,
@@ -4622,7 +4917,7 @@ impl App {
                         "Update now",
                         0.0,
                         H_CTRL,
-                        !self.busy && release.asset.is_some(),
+                        !self.busy && has_asset,
                     )
                     .clicked()
                     {
@@ -4727,18 +5022,25 @@ impl App {
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        let hw = self.hw.clone();
-        let elevated = hw.as_ref().map(|h| h.elevated).unwrap_or(false);
-        let on_battery = hw.as_ref().map(|h| h.on_ac == Some(false)).unwrap_or(false);
-        let portable = hw
+        let has_hw = self.hw.is_some();
+        let elevated = self.hw.as_ref().map(|h| h.elevated).unwrap_or(false);
+        let on_battery = self
+            .hw
+            .as_ref()
+            .map(|h| h.on_ac == Some(false))
+            .unwrap_or(false);
+        let portable = self
+            .hw
             .as_ref()
             .map(|h| h.machine_kind().is_portable())
             .unwrap_or(true);
-        let desktop = hw
+        let desktop = self
+            .hw
             .as_ref()
             .map(|h| h.machine_kind() == ChassisKind::Desktop)
             .unwrap_or(false);
-        let hybrid = hw
+        let hybrid = self
+            .hw
             .as_ref()
             .map(|h| h.cpu_perf_cores.is_some() && h.cpu_eff_cores.is_some())
             .unwrap_or(false);
@@ -4748,10 +5050,12 @@ impl App {
         // Why-lines, derived from the real SmartSafe table (power_settings)
         // and this panel: boost/EPP AC-DC, parking, refresh, Energy Saver,
         // fans. Nothing here claims a value the apply does not write.
-        let max_hz = hw
+        let max_hz = self
+            .hw
             .as_ref()
             .and_then(|h| choose_refresh(Mode::Maximum, &self.cfg, &h.display_rates_hz));
-        let eff_hz = hw
+        let eff_hz = self
+            .hw
             .as_ref()
             .and_then(|h| choose_refresh(Mode::Efficient, &self.cfg, &h.display_rates_hz));
         let max_lines = mode_card_lines(Mode::Maximum, desktop, hybrid, max_hz, &self.cfg);
@@ -4908,7 +5212,7 @@ impl App {
 
         // ---- Full-width Apply, progress in place while busy.
         let apply_enabled =
-            !self.busy && !self.detecting && !self.update_phase.busy() && hw.is_some() && elevated;
+            !self.busy && !self.detecting && !self.update_phase.busy() && has_hw && elevated;
         let label = match self.target {
             Mode::Maximum => "Apply Maximum",
             Mode::Efficient => "Apply Efficient",
@@ -4919,9 +5223,9 @@ impl App {
             label,
             apply_enabled,
             if self.busy { Some(self.progress) } else { None },
-            &self.progress_label.clone(),
+            &self.progress_label,
         );
-        let resp = if hw.is_some() && !elevated {
+        let resp = if has_hw && !elevated {
             resp.on_hover_text("Relaunch as administrator first")
         } else {
             resp
@@ -4936,7 +5240,7 @@ impl App {
         }
         ui.add_space(G2);
         // Caption centred under the button, or the admin relaunch row.
-        if hw.is_some() && !elevated {
+        if has_hw && !elevated {
             let (row, _) =
                 ui.allocate_exact_size(egui::vec2(width, H_CTRL_SM), egui::Sense::hover());
             let warn = "Not administrator. Applying is blocked.";
@@ -5018,7 +5322,7 @@ impl App {
         ui.add_space(G4);
 
         // ---- Four flat stat cards, real data only.
-        self.gauge_strip(ui, &hw, width);
+        Self::gauge_strip(p, self.sensors, ui, &self.hw, width);
         ui.add_space(G4);
 
         // ---- Live graph + verified values.
@@ -5027,10 +5331,6 @@ impl App {
 
         // ---- Detected machine + last apply: full-width skim cards.
         // No label/value walls, no values stranded at the far right.
-        let hw_for_card = hw.clone();
-        let report_for_card = self.last_report.clone();
-        let state_last = self.state.last_mode.clone();
-        let state_time = self.state.last_apply_time.clone();
         let tile_cols = if width >= 1240.0 {
             4
         } else if width >= 860.0 {
@@ -5039,11 +5339,17 @@ impl App {
             2
         };
         theme::card(ui, &p, |ui| {
-            Self::detected_card(ui, &p, &hw_for_card, tile_cols)
+            Self::detected_card(ui, &p, &self.hw, tile_cols)
         });
         ui.add_space(G4);
         theme::card(ui, &p, |ui| {
-            Self::last_apply_card(ui, &p, &report_for_card, &state_last, &state_time)
+            Self::last_apply_card(
+                ui,
+                &p,
+                &self.last_report,
+                &self.state.last_mode,
+                &self.state.last_apply_time,
+            )
         });
         ui.add_space(G4);
 
@@ -5510,7 +5816,7 @@ impl App {
                         ui.painter(),
                         egui::Pos2::new(strip.left() + 28.0, strip.center().y),
                         icons::SHIELD_CHECK,
-                        egui::FontId::new(22.0, egui::FontFamily::Name("Phosphor".into())),
+                        theme::icon_font(22.0),
                         color,
                     );
                     theme::paint_left_centered(
@@ -5572,9 +5878,7 @@ impl App {
     /// a hybrid laptop shows temperatures and fan where the vendor
     /// source answers. GPU Asleep appears only on positive evidence
     /// (gpu_state); a display-driving GPU reads Active.
-    fn gauge_strip(&mut self, ui: &mut egui::Ui, hw: &Option<Hardware>, width: f32) {
-        let p = self.pal;
-        let s = self.sensors;
+    fn gauge_strip(p: Palette, s: Sensors, ui: &mut egui::Ui, hw: &Option<Hardware>, width: f32) {
         struct Gauge {
             label: String,
             value: String,
@@ -6272,7 +6576,7 @@ impl App {
             }
             // Column headers.
             let cols = [
-                (inner.left(), inner.width() * 0.44, "PARAMETER"),
+                (inner.left() + G1, inner.width() * 0.44 - G1, "PARAMETER"),
                 (
                     inner.left() + inner.width() * 0.46,
                     inner.width() * 0.20,
@@ -6315,7 +6619,7 @@ impl App {
                             painter,
                             egui::Rect::from_min_size(
                                 egui::Pos2::new(inner.left() + G1, y),
-                                egui::vec2(inner.width(), theme::H_TABLE_ROW),
+                                egui::vec2(inner.width() - G1, theme::H_TABLE_ROW),
                             ),
                             &format!("Skipped on this machine · {count}"),
                             theme::font_id(F::Sb, 11.5),
@@ -6337,7 +6641,7 @@ impl App {
                 theme::paint_elided(
                     painter,
                     egui::Rect::from_min_size(
-                        egui::Pos2::new(cols[0].0 + G1, y),
+                        egui::Pos2::new(cols[0].0, y),
                         egui::vec2(cols[0].1 - G2, theme::H_TABLE_ROW),
                     ),
                     &row.parameter,
@@ -6380,7 +6684,7 @@ impl App {
                     painter,
                     egui::Pos2::new(cols[3].0 + cols[3].1 * 0.5, y + theme::H_TABLE_ROW * 0.5),
                     glyph,
-                    egui::FontId::new(16.0, egui::FontFamily::Name("Phosphor".into())),
+                    theme::icon_font(16.0),
                     color,
                 );
                 y += theme::H_TABLE_ROW;
@@ -6467,6 +6771,20 @@ impl App {
 // ---------------------------------------------------------------- live log
 impl App {
     fn log_page(&mut self, ui: &mut egui::Ui) {
+        // Same content right edge as the scroll pages: reserve the
+        // scrollbar gutter instead of running 16 px wider. A child
+        // Ui with a capped max_rect is what actually constrains
+        // available_width; set_width alone does not.
+        let size = egui::vec2(
+            (ui.available_width() - theme::SCROLL_GUTTER).max(0.0),
+            ui.available_height(),
+        );
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            self.log_page_inner(ui);
+        });
+    }
+
+    fn log_page_inner(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
         // View model, cached: filtering lowercases every log line and
         // sectioning scans the log, neither may run per frame. Keyed
@@ -6756,7 +7074,7 @@ impl App {
             .as_ref()
             .map(|c| c.rows.len())
             .unwrap_or(0);
-        let avail_h = (ui.available_height() - G2).max(160.0);
+        let avail_h = ui.available_height().max(160.0);
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, avail_h), egui::Sense::hover());
         theme::inset_surface(ui.painter(), rect, R_CARD, &p, p.inset, p.inset_border);
@@ -6767,17 +7085,19 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         child.set_clip_rect(ui.clip_rect().intersect(inner));
-        if self.log.is_empty() {
-            child.label(theme::rt("Log is empty.", F::Reg, 14.0, p.faint));
-            return;
-        }
-        if rows_len == 0 {
-            child.label(theme::rt(
-                "No log line matches the filter.",
-                F::Reg,
-                14.0,
+        if self.log.is_empty() || rows_len == 0 {
+            let msg = if self.log.is_empty() {
+                "Log is empty."
+            } else {
+                "No log line matches the filter."
+            };
+            theme::paint_centered(
+                child.painter(),
+                inner.center(),
+                msg,
+                theme::font_id(F::Reg, 14.0),
                 p.faint,
-            ));
+            );
             return;
         }
         // Virtualized by viewport over cached prefix heights: with
@@ -6996,39 +7316,425 @@ impl App {
 
 // ---------------------------------------------------------------- settings
 impl App {
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    /// Apps on GPU: the user adds an exe, sees its real icon, and
+    /// picks Smart / Discrete / Integrated / Default. Smart is the
+    /// standard choice: discrete in Maximum plugged in, integrated
+    /// on battery so the discrete GPU can sleep. The preference is
+    /// written on mode apply and read by Windows at app launch, so
+    /// the app must restart to move GPUs; Launch and Restart here
+    /// make that one click. Some apps choose their own GPU and may
+    /// ignore the preference; that limit is named, never hidden.
+    fn gpu_apps_card(&mut self, ui: &mut egui::Ui) {
+        // Adapter verdicts refresh in the background (passive PDH
+        // counters, no GPU wake), at most every 10 s.
+        if let Some(rx) = &self.gpu_verdict_rx {
+            if let Ok(verdicts) = rx.try_recv() {
+                self.gpu_verdicts = verdicts;
+                self.gpu_verdict_at = Some(Instant::now());
+                self.gpu_verdict_rx = None;
+            }
+        }
+        let stale = self
+            .gpu_verdict_at
+            .map(|at| at.elapsed() >= Duration::from_secs(10))
+            .unwrap_or(true);
+        if stale && self.gpu_verdict_rx.is_none() && !self.cfg.gpu_apps.is_empty() {
+            let apps = self.cfg.gpu_apps.clone();
+            let (tx, rx) = channel();
+            self.gpu_verdict_rx = Some(rx);
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let verdicts = apps
+                    .iter()
+                    .map(|app| {
+                        (
+                            app.path.clone(),
+                            platform::gpu_app_running_verdict(&app.path),
+                        )
+                    })
+                    .collect();
+                let _ = tx.send(verdicts);
+                ctx.request_repaint();
+            });
+        }
         let p = self.pal;
         let busy = self.busy;
-        if self.settings_dirty() {
-            self.diag_dirty = true;
+        let has_discrete = self.hw.as_ref().map(|h| h.has_discrete_gpu());
+        let mut add_clicked = false;
+        let mut remove_at: Option<usize> = None;
+        let mut launch_at: Option<usize> = None;
+        let mut restart_at: Option<usize> = None;
+        let mut choice_at: Option<usize> = None;
+        theme::card(ui, &p, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            theme::card_title(
+                ui,
+                &p,
+                icons::GRAPHICS_CARD,
+                "Apps on GPU",
+                "Smart: discrete in Maximum plugged in, integrated on battery.",
+            );
+            ui.add_space(CARD_HEADER_GAP);
+            match has_discrete {
+                Some(false) => {
+                    wrapped_note(ui,
+                        "This machine has one GPU, so there is nothing to choose. Apps already run on it.",
+                        13.0,
+                        p.dim,
+                    );
+                    ui.add_space(G2);
+                }
+                None => {
+                    wrapped_note(ui, "Scanning this machine for its GPUs...", 13.0, p.dim);
+                    ui.add_space(G2);
+                }
+                Some(true) => {}
+            }
+            if self.cfg.gpu_apps.is_empty() {
+                wrapped_note(
+                    ui,
+                    "No apps added yet. Add a game or editor exe, or drag it onto this window.",
+                    13.0,
+                    p.dim,
+                );
+                ui.add_space(G3);
+            }
+            let choices_enabled = !busy && has_discrete == Some(true);
+            for index in 0..self.cfg.gpu_apps.len() {
+                if index > 0 {
+                    ui.add_space(G2);
+                    let width = ui.available_width();
+                    let (line, _) =
+                        ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+                    ui.painter().rect_filled(line, 0.0, p.border);
+                    ui.add_space(G2);
+                }
+                let app = self.cfg.gpu_apps[index].clone();
+                let exists = std::path::Path::new(&app.path).is_file() || self.demo_seed;
+                // Real exe icon, extracted once and cached. No icon in
+                // the exe means a plain placeholder, never a fake one.
+                if !self.gpu_app_icons.contains_key(&app.path) {
+                    let texture = platform::exe_icon_rgba(std::path::Path::new(&app.path)).map(
+                        |(w, h, rgba)| {
+                            self.ctx.load_texture(
+                                format!("gpu-app-icon-{index}"),
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [w as usize, h as usize],
+                                    &rgba,
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        },
+                    );
+                    self.gpu_app_icons.insert(app.path.clone(), texture);
+                }
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    match self.gpu_app_icons.get(&app.path) {
+                        Some(Some(texture)) => {
+                            ui.painter().image(
+                                texture.id(),
+                                icon_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        _ => {
+                            theme::raised_surface(
+                                ui.painter(),
+                                icon_rect,
+                                R_CTRL,
+                                &p,
+                                p.inset,
+                                p.border,
+                                0.0,
+                            );
+                            theme::paint_centered(
+                                ui.painter(),
+                                icon_rect.center(),
+                                icons::APP_WINDOW,
+                                theme::icon_font(20.0),
+                                p.dim,
+                            );
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        let text_w = ui.available_width() - 92.0 - G2;
+                        ui.set_width(text_w.max(120.0));
+                        let (name_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(text_w.max(120.0), 20.0),
+                            egui::Sense::hover(),
+                        );
+                        theme::paint_elided(
+                            ui.painter(),
+                            name_rect,
+                            &app.display_name(),
+                            theme::font_id(F::Sb, 15.0),
+                            p.text,
+                            false,
+                        );
+                        let (path_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(text_w.max(120.0), 18.0),
+                            egui::Sense::hover(),
+                        );
+                        theme::paint_elided(
+                            ui.painter(),
+                            path_rect,
+                            if exists {
+                                &app.path
+                            } else {
+                                "Not found. Moved or deleted; remove it or add it again."
+                            },
+                            theme::font_id(F::Reg, 12.5),
+                            if exists { p.dim } else { p.warning },
+                            false,
+                        );
+                    });
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::TRASH),
+                        "Remove",
+                        92.0,
+                        H_CTRL_SM,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        remove_at = Some(index);
+                    }
+                });
+                ui.add_space(G2);
+                // Four equal choices spanning the exact card width,
+                // same geometry as every other segmented row.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                    let btn_w = (ui.available_width() - G2 * 3.0) / 4.0;
+                    for (value, label) in [
+                        (0, "Smart"),
+                        (1, "Discrete"),
+                        (2, "Integrated"),
+                        (3, "Default"),
+                    ] {
+                        let kind = if app.preference == value {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Secondary
+                        };
+                        if theme::button(ui, &p, kind, label, btn_w, H_CTRL_SM, choices_enabled)
+                            .clicked()
+                        {
+                            self.cfg.gpu_apps[index].preference = value;
+                            choice_at = Some(index);
+                        }
+                    }
+                });
+                ui.add_space(G2);
+                // Readback: what Windows actually holds for this
+                // exe right now, never a promise. Running apps
+                // keep their GPU until a real restart (tray quit).
+                let running = platform::app_running(std::path::Path::new(&app.path));
+                let status = match platform::gpu_app_readback(&app.path) {
+                    Some(pref) => format!(
+                        "Windows preference now: {} ({pref}){}",
+                        gpu_pref_label(pref),
+                        if running {
+                            " \u{b7} app is running, restart it to move GPU"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => format!(
+                        "Windows preference now: none (system default){}",
+                        if running {
+                            " \u{b7} app is running, restart it to move GPU"
+                        } else {
+                            ""
+                        }
+                    ),
+                };
+                wrapped_note(ui, &status, 12.5, p.dim);
+                if running {
+                    let verdict = self
+                        .gpu_verdicts
+                        .iter()
+                        .find(|(path, _)| path == &app.path)
+                        .map(|(_, v)| v.label())
+                        .unwrap_or("measuring...");
+                    wrapped_note(ui, &format!("Running on: {verdict}"), 12.5, p.dim);
+                }
+                ui.add_space(G2);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                    let btn_w = (ui.available_width() - G2) / 2.0;
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::PLAY),
+                        "Launch",
+                        btn_w,
+                        H_CTRL_SM,
+                        !busy && exists,
+                    )
+                    .on_hover_text("Start the app. Windows reads the GPU choice at launch.")
+                    .clicked()
+                    {
+                        launch_at = Some(index);
+                    }
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::ARROW_CLOCKWISE),
+                        "Restart",
+                        btn_w,
+                        H_CTRL_SM,
+                        !busy && exists,
+                    )
+                    .on_hover_text(
+                        "Close and relaunch the app so the GPU choice takes effect. Asks first.",
+                    )
+                    .clicked()
+                    {
+                        restart_at = Some(index);
+                    }
+                });
+            }
+            ui.add_space(G3);
+            if theme::button_icon(
+                ui,
+                &p,
+                BtnKind::Primary,
+                Some(icons::PLUS),
+                "Add app...",
+                ui.available_width(),
+                CONTROL_H,
+                !busy,
+            )
+            .on_hover_text("Pick the app .exe, or drag it onto this window.")
+            .clicked()
+            {
+                add_clicked = true;
+            }
+            ui.add_space(G2);
+            wrapped_note(ui,
+                "Choice writes at once and saves itself. Restart the app (tray quit for chat apps) to move it. Smart is Discrete only in Maximum plugged in; pick Discrete to force it. Some apps pick their own GPU and may ignore this.",
+                12.5,
+                p.faint,
+            );
+        });
+        if add_clicked {
+            if let Some(path) = platform::pick_exe_file() {
+                self.add_gpu_app(path);
+            }
         }
-        let width = ui.available_width();
-        ui.label(theme::rt(
-            "Rules for both modes. Apply saves first, so what you see is what runs.",
-            F::Reg,
-            14.0,
-            p.dim,
-        ));
-        ui.add_space(G4);
+        if let Some(index) = choice_at {
+            if let Some(app) = self.cfg.gpu_apps.get(index).cloned() {
+                match self.save_settings() {
+                    Ok(_) => {
+                        let (msg, ok) = self.apply_gpu_app_now(&app);
+                        self.toast(msg, ok);
+                    }
+                    Err(e) => self.toast(format!("Save failed: {e}"), false),
+                }
+            }
+        }
+        if let Some(index) = remove_at {
+            if index < self.cfg.gpu_apps.len() {
+                let removed = self.cfg.gpu_apps.remove(index);
+                self.gpu_app_icons.remove(&removed.path);
+                let cleared = platform::clear_gpu_app_pref(&removed.path);
+                let _ = self.save_settings();
+                match cleared {
+                    Ok(()) => self.toast(
+                        format!(
+                            "{} removed and its GPU preference cleared.",
+                            removed.display_name()
+                        ),
+                        true,
+                    ),
+                    Err(e) => self.toast(
+                        format!("{} removed, but {e}", removed.display_name()),
+                        false,
+                    ),
+                }
+            }
+        }
+        if let Some(index) = launch_at {
+            if let Some(app) = self.cfg.gpu_apps.get(index).cloned() {
+                if platform::app_running(std::path::Path::new(&app.path)) {
+                    self.toast(
+                        format!(
+                            "{} is already running, so launching again cannot move its GPU. Use Restart (tray quit for chat apps).",
+                            app.display_name()
+                        ),
+                        false,
+                    );
+                } else {
+                    let (msg, ok) = self.apply_gpu_app_now(&app);
+                    if !ok {
+                        self.toast(msg, false);
+                    } else {
+                        match platform::launch_app(
+                            std::path::Path::new(&app.path),
+                            platform::gpu_app_readback(&app.path),
+                        ) {
+                            Ok(()) => {
+                                self.toast(format!("{} launched. {msg}", app.display_name()), true)
+                            }
+                            Err(e) => self.toast(e, false),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(index) = restart_at {
+            if let Some(app) = self.cfg.gpu_apps.get(index).cloned() {
+                let (msg, ok) = self.apply_gpu_app_now(&app);
+                if !ok {
+                    self.toast(msg, false);
+                } else if false {
+                    unreachable!()
+                } else if platform::app_running(std::path::Path::new(&app.path)) {
+                    self.restart_target = Some(app.path);
+                    self.modal = Modal::RestartApp;
+                } else {
+                    self.restart_gpu_app(app.path);
+                }
+            }
+        }
+    }
 
-        // Presets: one click fills the numeric values below. Nothing is
-        // saved or applied until the usual Save / Apply, lists and
-        // switches are untouched, and tweaking a slider afterwards
-        // renames the set Custom.
+    /// Preset card: five equal buttons filling the card width.
+    /// One click fills the numeric values; nothing saves or applies
+    /// until the usual Save / Apply, lists and switches stay as they
+    /// are, and tweaking a slider afterwards renames the set Custom
+    /// (the subtitle says so, no button stays lit).
+    fn preset_card(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal;
+        let busy = self.busy;
         let current_preset = SettingsPreset::matching(&self.cfg);
         let mut picked_preset: Option<SettingsPreset> = None;
         theme::card(ui, &p, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             theme::card_title(
                 ui,
                 &p,
                 icons::SQUARES_FOUR,
-                "Presets",
+                "Preset",
                 match current_preset {
                     Some(preset) => preset.summary(),
                     None => "Custom values. Pick a preset to start from a known set.",
                 },
             );
-            ui.add_space(G3);
+            ui.add_space(CARD_HEADER_GAP);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
                 let btn_w = (ui.available_width() - G2 * (SettingsPreset::ALL.len() - 1) as f32)
@@ -7039,7 +7745,7 @@ impl App {
                     } else {
                         BtnKind::Secondary
                     };
-                    if theme::button(ui, &p, kind, preset.label(), btn_w, H_CTRL, !busy)
+                    if theme::button(ui, &p, kind, preset.label(), btn_w, CONTROL_H, !busy)
                         .on_hover_text(preset.summary())
                         .clicked()
                     {
@@ -7048,25 +7754,12 @@ impl App {
                 }
             });
             ui.add_space(G2);
-            theme::chip_tone(
+            wrapped_note(
                 ui,
-                &p,
-                None,
-                &format!(
-                    "Current: {}",
-                    current_preset
-                        .map(|preset| preset.label())
-                        .unwrap_or("Custom")
-                ),
-                p.text,
-            );
-            ui.add_space(G2);
-            ui.label(theme::rt(
-                "Sets brightness, refresh, timers, Energy Saver, battery warning and idle dim only. App lists and switches stay as they are.",
-                F::Reg,
-                13.0,
+                "Sets brightness, refresh, timers, Energy Saver, warning and idle dim only.",
+                12.5,
                 p.faint,
-            ));
+            );
         });
         if let Some(preset) = picked_preset {
             preset.apply_to(&mut self.cfg);
@@ -7078,10 +7771,161 @@ impl App {
                 true,
             );
         }
-        ui.add_space(G4);
+    }
 
-        let display_card = |ui: &mut egui::Ui, cfg: &mut Config, desktop: bool| {
+    /// Files card: where the config lives, open it, reload it, or
+    /// reset everything. Four equal buttons in a 2x2 grid at column
+    /// width; the path wraps whole, never elides.
+    fn files_card(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal;
+        let busy = self.busy;
+        let mut open_config = false;
+        let mut open_folder = false;
+        let mut reload = false;
+        let mut reset = false;
+        theme::card(ui, &p, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            theme::card_title(
+                ui,
+                &p,
+                icons::FOLDER_OPEN,
+                "Files",
+                if platform::using_fallback_home() {
+                    "Plain text config in %LOCALAPPDATA%. Edit by hand any time."
+                } else {
+                    "Plain text config beside the exe. Edit by hand any time."
+                },
+            );
+            ui.add_space(CARD_HEADER_GAP);
+            wrapped_note(
+                ui,
+                &format!("Config: {}", platform::config_path().display()),
+                12.5,
+                p.dim,
+            );
+            ui.add_space(G1);
+            wrapped_note(
+                ui,
+                "Out-of-range values are clamped to safe ranges when loaded.",
+                12.5,
+                p.faint,
+            );
+            ui.add_space(G3);
+            let btn_w = (ui.available_width() - G2) / 2.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                if theme::button_icon(
+                    ui,
+                    &p,
+                    BtnKind::Secondary,
+                    Some(icons::FILE_TEXT),
+                    "Open config",
+                    btn_w,
+                    CONTROL_H,
+                    true,
+                )
+                .clicked()
+                {
+                    open_config = true;
+                }
+                if theme::button_icon(
+                    ui,
+                    &p,
+                    BtnKind::Secondary,
+                    Some(icons::FOLDER_OPEN),
+                    "Open folder",
+                    btn_w,
+                    CONTROL_H,
+                    true,
+                )
+                .clicked()
+                {
+                    open_folder = true;
+                }
+            });
+            ui.add_space(G2);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                if theme::button_icon(
+                    ui,
+                    &p,
+                    BtnKind::Secondary,
+                    Some(icons::ARROW_CLOCKWISE),
+                    "Reload from file",
+                    btn_w,
+                    CONTROL_H,
+                    !busy && !self.update_phase.busy(),
+                )
+                .clicked()
+                {
+                    reload = true;
+                }
+                if theme::button_icon(
+                    ui,
+                    &p,
+                    BtnKind::Danger,
+                    Some(icons::ARROW_COUNTER_CLOCKWISE),
+                    "Reset to defaults",
+                    btn_w,
+                    CONTROL_H,
+                    !busy && !self.update_phase.busy(),
+                )
+                .clicked()
+                {
+                    reset = true;
+                }
+            });
+        });
+        if open_config {
+            if let Err(e) = platform::open_path(&platform::config_path()) {
+                self.toast(e, false);
+            }
+        }
+        if open_folder {
+            let dir = platform::config_path()
+                .parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            if let Err(e) = platform::open_path(&dir) {
+                self.toast(e, false);
+            }
+        }
+        if reload {
+            if self.settings_dirty() {
+                self.modal = Modal::ReloadSettings;
+            } else {
+                self.reload_settings_from_file();
+            }
+        }
+        if reset {
+            self.modal = Modal::Reset;
+        }
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal;
+        let busy = self.busy;
+        if self.settings_dirty() {
+            self.diag_dirty = true;
+        }
+        let width = ui.available_width();
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        ui.label(theme::rt(
+            "Rules for both modes. Apply saves first, so what you see is what runs.",
+            F::Reg,
+            14.0,
+            p.dim,
+        ));
+        ui.add_space(CARD_GAP);
+
+        let desktop = self
+            .hw
+            .as_ref()
+            .map(|h| !h.machine_kind().is_portable())
+            .unwrap_or(false);
+        let display_card = |ui: &mut egui::Ui, cfg: &mut Config| {
             theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 theme::card_title(
                     ui,
                     &p,
@@ -7090,15 +7934,15 @@ impl App {
                     if desktop {
                         "Desktop: brightness is kept, not applied here."
                     } else {
-                        "Brightness and refresh per mode."
+                        "Brightness per mode and source, plus refresh."
                     },
                 );
-                ui.add_space(G3);
+                ui.add_space(CARD_HEADER_GAP);
                 slider_row(
                     ui,
                     &p,
-                    "Maximum brightness plugged in",
-                    "Plugged-in level.",
+                    "Maximum plugged",
+                    "Maximum brightness plugged in.",
                     &mut cfg.maximum_brightness,
                     10..=100,
                     "%",
@@ -7107,8 +7951,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Maximum brightness on battery",
-                    "Battery level.",
+                    "Maximum battery",
+                    "Maximum brightness on battery.",
                     &mut cfg.maximum_brightness_battery,
                     10..=100,
                     "%",
@@ -7117,8 +7961,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient brightness plugged in",
-                    "Plugged-in level.",
+                    "Efficient plugged",
+                    "Efficient brightness plugged in.",
                     &mut cfg.efficient_brightness_plugged,
                     10..=100,
                     "%",
@@ -7127,8 +7971,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient brightness on battery",
-                    "Battery level.",
+                    "Efficient battery",
+                    "Efficient brightness on battery.",
                     &mut cfg.efficient_brightness,
                     10..=100,
                     "%",
@@ -7163,19 +8007,20 @@ impl App {
         // corrects it to 0.
         let timers_card = |ui: &mut egui::Ui, cfg: &mut Config| {
             theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 theme::card_title(
                     ui,
                     &p,
                     icons::TIMER,
                     "Timers",
-                    "Both modes per power source.",
+                    "Sleep and screen-off, both modes per source.",
                 );
-                ui.add_space(G3);
+                ui.add_space(CARD_HEADER_GAP);
                 slider_row(
                     ui,
                     &p,
-                    "Maximum sleep plugged in",
-                    "Plugged in. 0 = never.",
+                    "Maximum sleep plugged",
+                    "Maximum sleep timer plugged in. 0 = never.",
                     &mut cfg.maximum_standby_minutes,
                     0..=240,
                     " min",
@@ -7184,8 +8029,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Maximum screen plugged in",
-                    "Plugged in. 0 = stays on.",
+                    "Maximum screen plugged",
+                    "Maximum screen-off timer plugged in. 0 = stays on.",
                     &mut cfg.maximum_monitor_minutes,
                     0..=120,
                     " min",
@@ -7194,8 +8039,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Maximum sleep on battery",
-                    "Battery. Sooner only, never later.",
+                    "Maximum sleep battery",
+                    "Maximum sleep timer on battery. Sooner only, never later.",
                     &mut cfg.maximum_standby_battery_minutes,
                     5..=30,
                     " min",
@@ -7204,8 +8049,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Maximum screen on battery",
-                    "Battery. Sooner only, never later.",
+                    "Maximum screen battery",
+                    "Maximum screen-off timer on battery. Sooner only, never later.",
                     &mut cfg.maximum_monitor_battery_minutes,
                     1..=10,
                     " min",
@@ -7214,8 +8059,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient sleep plugged in",
-                    "Plugged-in sleep timer.",
+                    "Efficient sleep plugged",
+                    "Efficient sleep timer plugged in.",
                     &mut cfg.efficient_standby_plugged_minutes,
                     1..=240,
                     " min",
@@ -7224,8 +8069,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient screen plugged in",
-                    "Plugged-in screen timer.",
+                    "Efficient screen plugged",
+                    "Efficient screen-off timer plugged in.",
                     &mut cfg.efficient_monitor_plugged_minutes,
                     1..=120,
                     " min",
@@ -7234,8 +8079,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient sleep on battery",
-                    "Battery sleep timer.",
+                    "Efficient sleep battery",
+                    "Efficient sleep timer on battery.",
                     &mut cfg.efficient_standby_minutes,
                     1..=240,
                     " min",
@@ -7244,8 +8089,8 @@ impl App {
                 slider_row(
                     ui,
                     &p,
-                    "Efficient screen on battery",
-                    "Battery screen timer.",
+                    "Efficient screen battery",
+                    "Efficient screen-off timer on battery.",
                     &mut cfg.efficient_monitor_minutes,
                     1..=120,
                     " min",
@@ -7253,11 +8098,118 @@ impl App {
                 );
             });
         };
+        let battery_card = |ui: &mut egui::Ui, cfg: &mut Config| {
+            theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                theme::card_title(
+                    ui,
+                    &p,
+                    icons::BATTERY_HIGH,
+                    "Battery",
+                    "Energy Saver, warning and idle dim. Battery only.",
+                );
+                ui.add_space(CARD_HEADER_GAP);
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient Energy Saver",
+                    "Efficient Energy Saver from this level. Battery only, never plugged in.",
+                    &mut cfg.efficient_energy_saver_percent,
+                    10..=50,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Maximum guard",
+                    "Maximum Energy Saver guard from this level. Battery only, last-charge guard.",
+                    &mut cfg.maximum_energy_saver_percent,
+                    10..=30,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Low warning",
+                    "Low battery warning at this level. Both modes, earlier only.",
+                    &mut cfg.low_battery_warning_percent,
+                    10..=30,
+                    "%",
+                    !busy,
+                );
+                slider_row(
+                    ui,
+                    &p,
+                    "Efficient idle dim",
+                    "Efficient idle dim to this level. Battery only, before screen off.",
+                    &mut cfg.efficient_dimmed_brightness_percent,
+                    20..=60,
+                    "%",
+                    !busy,
+                );
+            });
+        };
         let live_speed = self.live_speed;
         let reduced_motion = self.reduced_motion;
+        let browser_card = |ui: &mut egui::Ui, cfg: &mut Config| {
+            theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                theme::card_title(
+                    ui,
+                    &p,
+                    icons::GLOBE,
+                    "Browser",
+                    "Fast plugged in, safe on battery.",
+                );
+                ui.add_space(CARD_HEADER_GAP);
+                switch_row(
+                    ui,
+                    &p,
+                    "pol-browser",
+                    "Browser saver policies",
+                    "Maximum unthrottled; Efficient sleeps tabs.",
+                    "Restart browsers after changing this.",
+                    &mut cfg.apply_browser_policies,
+                    !busy,
+                    reduced_motion,
+                );
+                segmented_row(
+                    ui,
+                    &p,
+                    "Browser GPU",
+                    "Smart: discrete in Maximum plugged in, integrated on battery.",
+                    &mut cfg.browser_gpu_preference,
+                    ["Smart", "Discrete", "Integrated"],
+                    !busy,
+                );
+                switch_row(
+                    ui,
+                    &p,
+                    "pol-browser-accel",
+                    "Hardware acceleration",
+                    "On in both modes; software rendering burns CPU.",
+                    "Browser hardware acceleration. Turn off only for a driver that breaks with it.",
+                    &mut cfg.browser_hardware_acceleration,
+                    !busy,
+                    reduced_motion,
+                );
+                segmented_row(
+                    ui,
+                    &p,
+                    "Memory saver",
+                    "Efficient memory saver: how soon inactive tabs sleep in Efficient. Maximum keeps tabs awake.",
+                    &mut cfg.efficient_memory_saver_level,
+                    ["Moderate", "Balanced", "Maximum"],
+                    !busy,
+                );
+            });
+        };
         let policies_card = |ui: &mut egui::Ui, cfg: &mut Config| -> Option<LiveUpdateSpeed> {
             let mut picked_speed: Option<LiveUpdateSpeed> = None;
             theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 theme::card_title(
                     ui,
                     &p,
@@ -7265,23 +8217,14 @@ impl App {
                     "Policies",
                     "What else follows the mode.",
                 );
-                ui.add_space(G3);
-                switch_row(
-                    ui,
-                    &p,
-                    "pol-browser",
-                    "Browser saver policies",
-                    "Tab sleeping and battery saver follow the mode. Restart browsers after switching.",
-                    &mut cfg.apply_browser_policies,
-                    !busy,
-                    reduced_motion,
-                );
+                ui.add_space(CARD_HEADER_GAP);
                 switch_row(
                     ui,
                     &p,
                     "pol-startup",
                     "Startup apps per mode",
-                    "Useful apps stay on in both modes; junk stays off in both. Junk stays off in both.",
+                    "Useful apps stay on, junk stays off, in both modes.",
+                    "Startup apps per mode, from the lists below.",
                     &mut cfg.apply_startup_apps,
                     !busy,
                     reduced_motion,
@@ -7291,7 +8234,8 @@ impl App {
                     &p,
                     "pol-gpu",
                     "Per-app GPU preferences",
-                    "On hybrid machines, browsers and chat use the integrated GPU in Efficient. Pinned apps prefer the discrete GPU where one exists.",
+                    "Browsers, chat and pinned apps follow the mode.",
+                    "Browsers follow the Browser GPU choice; chat uses integrated in Efficient; pinned apps prefer discrete.",
                     &mut cfg.apply_gpu_preferences,
                     !busy,
                     reduced_motion,
@@ -7301,284 +8245,190 @@ impl App {
                     &p,
                     "pol-updates",
                     "Check for updates",
-                    "Ask GitHub at startup if a newer release exists. Check only: installing always needs your click in About.",
+                    "Ask GitHub at startup. Installing needs your click.",
+                    "Check only: installing always needs your click in About.",
                     &mut cfg.check_updates,
                     !busy,
                     reduced_motion,
-                );
-                slider_row(
-                    ui,
-                    &p,
-                    "Efficient Energy Saver from",
-                    "Battery only, never plugged in.",
-                    &mut cfg.efficient_energy_saver_percent,
-                    10..=50,
-                    "%",
-                    !busy,
-                );
-                slider_row(
-                    ui,
-                    &p,
-                    "Maximum Energy Saver guard from",
-                    "Battery only, last-charge guard.",
-                    &mut cfg.maximum_energy_saver_percent,
-                    10..=30,
-                    "%",
-                    !busy,
-                );
-                slider_row(
-                    ui,
-                    &p,
-                    "Low battery warning at",
-                    "Both modes, earlier only.",
-                    &mut cfg.low_battery_warning_percent,
-                    10..=30,
-                    "%",
-                    !busy,
-                );
-                slider_row(
-                    ui,
-                    &p,
-                    "Efficient idle dim to",
-                    "Battery only, before screen off.",
-                    &mut cfg.efficient_dimmed_brightness_percent,
-                    20..=60,
-                    "%",
-                    !busy,
                 );
                 switch_row(
                     ui,
                     &p,
                     "pol-vendor",
                     "Vendor guidance",
+                    "Manual profile and fan steps. Calls no other app.",
                     "Exact manual profile and fan steps for your brand. This app calls no other app.",
                     &mut cfg.show_vendor_guidance,
                     !busy,
                     reduced_motion,
                 );
                 // Live update speed: a display preference like the
-                // theme, so it applies at once and is not part of the
-                // Save flow above it. Three equal buttons spanning the
-                // exact card width, same shape as the theme row.
-                ui.add_space(G2);
-                ui.label(theme::rt("Live update speed", F::Med, 15.0, p.text));
-                ui.label(theme::rt(
+                // theme, so it applies at once and is not part of
+                // the Save flow. Same segmented atom as Browser.
+                let mut speed_index = LiveUpdateSpeed::ALL
+                    .iter()
+                    .position(|speed| *speed == live_speed)
+                    .unwrap_or(0) as u32;
+                segmented_row(
+                    ui,
+                    &p,
+                    "Live update speed",
                     "Dashboard gauges and graph. Applies at once, no Save needed. Low or Paused wakes the machine less.",
-                    F::Reg,
-                    13.0,
-                    p.dim,
-                ));
-                ui.add_space(G2);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
-                    let btn_w = (ui.available_width() - G2 * 2.0) / 3.0;
-                    for speed in LiveUpdateSpeed::ALL {
-                        let kind = if live_speed == speed {
-                            BtnKind::Primary
-                        } else {
-                            BtnKind::Secondary
-                        };
-                        if theme::button(ui, &p, kind, speed.title(), btn_w, H_CTRL_SM, true)
-                            .on_hover_text(speed.summary())
-                            .clicked()
-                        {
-                            picked_speed = Some(speed);
-                        }
-                    }
-                });
+                    &mut speed_index,
+                    ["Normal", "Low", "Paused"],
+                    true,
+                );
+                if speed_index as usize
+                    != LiveUpdateSpeed::ALL
+                        .iter()
+                        .position(|speed| *speed == live_speed)
+                        .unwrap_or(0)
+                {
+                    picked_speed = LiveUpdateSpeed::ALL.get(speed_index as usize).copied();
+                }
             });
             picked_speed
         };
-        let mut picked_live_speed: Option<LiveUpdateSpeed> = None;
-        let desktop = self
-            .hw
-            .as_ref()
-            .map(|h| !h.machine_kind().is_portable())
-            .unwrap_or(false);
-        if width >= 980.0 {
-            ui.horizontal_top(|ui| {
-                let col_w = (width - G3) / 2.0;
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    display_card(ui, &mut self.cfg, desktop);
-                    ui.add_space(G3);
-                    timers_card(ui, &mut self.cfg);
-                });
-                ui.add_space(G3);
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    if let Some(speed) = policies_card(ui, &mut self.cfg) {
-                        picked_live_speed = Some(speed);
+        // Five rows on one label/value grid. Values wrap whole:
+        // nothing elides, so the glance never hides a number.
+        let glance: Vec<(&str, String)> = vec![
+            (
+                "Maximum",
+                format!(
+                    "{}% plugged in \u{b7} {}% battery \u{b7} {}",
+                    self.cfg.maximum_brightness,
+                    self.cfg.maximum_brightness_battery,
+                    if self.cfg.maximum_refresh_hz == 0 {
+                        "display max".to_string()
+                    } else {
+                        format!("{} Hz", self.cfg.maximum_refresh_hz)
                     }
-                    ui.add_space(G3);
+                ),
+            ),
+            (
+                "Efficient",
+                format!(
+                    "{}% plugged in \u{b7} {}% battery \u{b7} {}",
+                    self.cfg.efficient_brightness_plugged,
+                    self.cfg.efficient_brightness,
+                    if self.cfg.efficient_refresh_hz == 0 {
+                        "smart refresh".to_string()
+                    } else {
+                        format!("{} Hz", self.cfg.efficient_refresh_hz)
+                    }
+                ),
+            ),
+            (
+                "Timers",
+                format!(
+                    "Maximum sleep {}/{} \u{b7} screen {}/{} \u{b7} Efficient sleep {}/{} \u{b7} screen {}/{} min (plugged in/battery)",
+                    self.cfg.maximum_standby_minutes,
+                    self.cfg.maximum_standby_battery_minutes,
+                    self.cfg.maximum_monitor_minutes,
+                    self.cfg.maximum_monitor_battery_minutes,
+                    self.cfg.efficient_standby_plugged_minutes,
+                    self.cfg.efficient_standby_minutes,
+                    self.cfg.efficient_monitor_plugged_minutes,
+                    self.cfg.efficient_monitor_minutes
+                ),
+            ),
+            (
+                "Battery",
+                format!(
+                    "Energy Saver {}% Efficient \u{b7} {}% Maximum guard \u{b7} warning {}% \u{b7} idle dim {}%",
+                    self.cfg.efficient_energy_saver_percent,
+                    self.cfg.maximum_energy_saver_percent,
+                    self.cfg.low_battery_warning_percent,
+                    self.cfg.efficient_dimmed_brightness_percent
+                ),
+            ),
+            (
+                "Browser",
+                format!(
+                    "GPU {} \u{b7} saver {} \u{b7} {}",
+                    ["Smart", "Discrete", "Integrated"]
+                        [self.cfg.browser_gpu_preference.min(2) as usize],
+                    ["Moderate", "Balanced", "Maximum"]
+                        [self.cfg.efficient_memory_saver_level.min(2) as usize],
+                    self.fan_label()
+                ),
+            ),
+        ];
+        let glance_card = |ui: &mut egui::Ui| {
+            theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                theme::card_title(
+                    ui,
+                    &p,
+                    icons::GAUGE,
+                    "At a glance",
+                    "Both modes, no truncation.",
+                );
+                ui.add_space(CARD_HEADER_GAP);
+                for (label, value) in &glance {
+                    let row_w = ui.available_width();
+                    let value_w = (row_w - GLANCE_LABEL_W - GUTTER).max(0.0);
+                    let value_font = theme::font_id(F::Reg, 13.0);
+                    let value_h = theme::wrapped_height(ui, value, value_font.clone(), value_w);
+                    let row_h = (value_h + G2).max(28.0);
+                    let (row, _) =
+                        ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
+                    theme::paint_left_centered(
+                        ui.painter(),
+                        row.left(),
+                        row.top() + G1 + 9.0,
+                        label,
+                        theme::font_id(F::Med, 13.0),
+                        p.dim,
+                    );
+                    theme::paint_wrapped(
+                        ui.painter(),
+                        egui::Rect::from_min_max(
+                            egui::Pos2::new(row.left() + GLANCE_LABEL_W + GUTTER, row.top() + G1),
+                            egui::Pos2::new(row.right(), row.bottom()),
+                        ),
+                        value,
+                        value_font,
+                        p.text,
+                    );
+                }
+            });
+        };
+        let mut picked_live_speed: Option<LiveUpdateSpeed> = None;
+        // Balanced cards: two equal columns, heights matched by
+        // assignment (measured on the demo seed, two GPU apps).
+        // Left Preset + Display + Timers + Battery + GPU pinned
+        // list + Files; right Browser + Apps on GPU + At a glance
+        // + Policies + Startup lists. Every setting stays
+        // reachable; only variable-height cards (apps found,
+        // warnings, save bar) span the full width below, so neither
+        // column can leave a dead stretch beside the other.
+        if width >= TWO_COL_MIN_W {
+            let col_w = theme::settings_col_width(width);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    self.preset_card(ui);
+                    ui.add_space(CARD_GAP);
+                    display_card(ui, &mut self.cfg);
+                    ui.add_space(CARD_GAP);
+                    timers_card(ui, &mut self.cfg);
+                    ui.add_space(CARD_GAP);
+                    battery_card(ui, &mut self.cfg);
+                    ui.add_space(CARD_GAP);
                     theme::card(ui, &p, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                         theme::card_title(
                             ui,
                             &p,
-                            icons::GAUGE,
-                            "At a glance",
-                            "The values both modes will use.",
+                            icons::GRAPHICS_CARD,
+                            "GPU pinned apps",
+                            "One entry per line. Only entries that already exist are touched.",
                         );
-                        ui.add_space(G3);
-                        // Aligned label/value rows, not wrapped chips
-                        // with ragged right edges.
-                        let glance: Vec<(&str, String)> = vec![
-                            (
-                                "Maximum",
-                                format!(
-                                    "{}% plugged in · {}% battery · {}",
-                                    self.cfg.maximum_brightness,
-                                    self.cfg.maximum_brightness_battery,
-                                    if self.cfg.maximum_refresh_hz == 0 {
-                                        "display max".to_string()
-                                    } else {
-                                        format!("{} Hz", self.cfg.maximum_refresh_hz)
-                                    }
-                                ),
-                            ),
-                            (
-                                "Efficient",
-                                format!(
-                                    "{}% plugged in · {}% battery · {}",
-                                    self.cfg.efficient_brightness_plugged,
-                                    self.cfg.efficient_brightness,
-                                    if self.cfg.efficient_refresh_hz == 0 {
-                                        "smart refresh".to_string()
-                                    } else {
-                                        format!("{} Hz", self.cfg.efficient_refresh_hz)
-                                    }
-                                ),
-                            ),
-                            (
-                                "Maximum timers",
-                                format!(
-                                    "sleep {} · screen {} plugged in · sleep {} min · screen {} min battery",
-                                    if self.cfg.maximum_standby_minutes == 0 {
-                                        "never".to_string()
-                                    } else {
-                                        format!("{} min", self.cfg.maximum_standby_minutes)
-                                    },
-                                    if self.cfg.maximum_monitor_minutes == 0 {
-                                        "never".to_string()
-                                    } else {
-                                        format!("{} min", self.cfg.maximum_monitor_minutes)
-                                    },
-                                    self.cfg.maximum_standby_battery_minutes,
-                                    self.cfg.maximum_monitor_battery_minutes
-                                ),
-                            ),
-                            (
-                                "Efficient timers",
-                                format!(
-                                    "sleep {}/{} min · screen {}/{} min (plugged in/battery)",
-                                    self.cfg.efficient_standby_plugged_minutes,
-                                    self.cfg.efficient_standby_minutes,
-                                    self.cfg.efficient_monitor_plugged_minutes,
-                                    self.cfg.efficient_monitor_minutes
-                                ),
-                            ),
-                            (
-                                "Energy Saver",
-                                format!(
-                                    "from {}% Efficient · {}% Maximum guard (battery)",
-                                    self.cfg.efficient_energy_saver_percent,
-                                    self.cfg.maximum_energy_saver_percent
-                                ),
-                            ),
-                            (
-                                "Battery warning",
-                                format!("at {}%", self.cfg.low_battery_warning_percent),
-                            ),
-                            (
-                                "Idle dim",
-                                format!(
-                                    "Efficient to {}% (battery)",
-                                    self.cfg.efficient_dimmed_brightness_percent
-                                ),
-                            ),
-                            ("Fans", self.fan_label()),
-                        ];
-                        for (label, value) in glance {
-                            let row_w = ui.available_width();
-                            let (row, _) = ui.allocate_exact_size(
-                                egui::vec2(row_w, 26.0),
-                                egui::Sense::hover(),
-                            );
-                            theme::paint_left_centered(
-                                ui.painter(),
-                                row.left(),
-                                row.center().y,
-                                label,
-                                theme::font_id(F::Med, 13.0),
-                                p.dim,
-                            );
-                            theme::paint_elided(
-                                ui.painter(),
-                                egui::Rect::from_min_max(
-                                    egui::Pos2::new(row.left() + 132.0, row.top()),
-                                    row.max,
-                                ),
-                                &value,
-                                theme::font_id(F::Reg, 13.0),
-                                p.text,
-                                false,
-                            );
-                        }
-                    });
-                });
-            });
-        } else {
-            display_card(ui, &mut self.cfg, desktop);
-            ui.add_space(G3);
-            timers_card(ui, &mut self.cfg);
-            ui.add_space(G3);
-            if let Some(speed) = policies_card(ui, &mut self.cfg) {
-                picked_live_speed = Some(speed);
-            }
-        }
-        if let Some(speed) = picked_live_speed {
-            self.set_live_speed(speed);
-        }
-        ui.add_space(G4);
-
-        theme::card(ui, &p, |ui| {
-            theme::card_title(
-                ui,
-                &p,
-                icons::LIST_BULLETS,
-                "App lists",
-                "One entry per line. Only entries that already exist are touched.",
-            );
-            ui.add_space(G3);
-            if width >= 1100.0 {
-                ui.horizontal_top(|ui| {
-                    let col_w = (ui.available_width() - G3 * 2.0) / 3.0;
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
-                        list_editor(
-                            ui,
-                            &p,
-                            "Useful startup apps",
-                            "Stays on in both modes.",
-                            &mut self.useful_text,
-                            !busy,
-                        );
-                    });
-                    ui.add_space(G3);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
-                        list_editor(
-                            ui,
-                            &p,
-                            "Junk startup apps",
-                            "Off in both modes.",
-                            &mut self.junk_text,
-                            !busy,
-                        );
-                    });
-                    ui.add_space(G3);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
+                        ui.add_space(CARD_HEADER_GAP);
                         list_editor(
                             ui,
                             &p,
@@ -7588,8 +8438,84 @@ impl App {
                             !busy,
                         );
                     });
+                    ui.add_space(CARD_GAP);
+                    self.files_card(ui);
                 });
-            } else {
+                ui.add_space(GUTTER);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    browser_card(ui, &mut self.cfg);
+                    ui.add_space(CARD_GAP);
+                    self.gpu_apps_card(ui);
+                    ui.add_space(CARD_GAP);
+                    glance_card(ui);
+                    ui.add_space(CARD_GAP);
+                    if let Some(speed) = policies_card(ui, &mut self.cfg) {
+                        picked_live_speed = Some(speed);
+                    }
+                    ui.add_space(CARD_GAP);
+                    theme::card(ui, &p, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        theme::card_title(
+                            ui,
+                            &p,
+                            icons::LIST_BULLETS,
+                            "Startup app lists",
+                            "One entry per line. Only entries that already exist are touched.",
+                        );
+                        ui.add_space(CARD_HEADER_GAP);
+                        list_editor(
+                            ui,
+                            &p,
+                            "Useful startup apps",
+                            "Stays on in both modes.",
+                            &mut self.useful_text,
+                            !busy,
+                        );
+                        list_editor(
+                            ui,
+                            &p,
+                            "Junk startup apps",
+                            "Off in both modes.",
+                            &mut self.junk_text,
+                            !busy,
+                        );
+                    });
+                });
+            });
+        } else {
+            // Narrow: same cards, same row geometry, stacked in
+            // reading order. Nothing shrinks or clips.
+            self.preset_card(ui);
+            ui.add_space(CARD_GAP);
+            display_card(ui, &mut self.cfg);
+            ui.add_space(CARD_GAP);
+            timers_card(ui, &mut self.cfg);
+            ui.add_space(CARD_GAP);
+            battery_card(ui, &mut self.cfg);
+            ui.add_space(CARD_GAP);
+            browser_card(ui, &mut self.cfg);
+            ui.add_space(CARD_GAP);
+            self.gpu_apps_card(ui);
+            ui.add_space(CARD_GAP);
+            glance_card(ui);
+            ui.add_space(CARD_GAP);
+            if let Some(speed) = policies_card(ui, &mut self.cfg) {
+                picked_live_speed = Some(speed);
+            }
+            ui.add_space(CARD_GAP);
+            theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                theme::card_title(
+                    ui,
+                    &p,
+                    icons::LIST_BULLETS,
+                    "Startup app lists",
+                    "One entry per line. Only entries that already exist are touched.",
+                );
+                ui.add_space(CARD_HEADER_GAP);
                 list_editor(
                     ui,
                     &p,
@@ -7606,6 +8532,18 @@ impl App {
                     &mut self.junk_text,
                     !busy,
                 );
+            });
+            ui.add_space(CARD_GAP);
+            theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                theme::card_title(
+                    ui,
+                    &p,
+                    icons::GRAPHICS_CARD,
+                    "GPU pinned apps",
+                    "One entry per line. Only entries that already exist are touched.",
+                );
+                ui.add_space(CARD_HEADER_GAP);
                 list_editor(
                     ui,
                     &p,
@@ -7614,13 +8552,19 @@ impl App {
                     &mut self.gpu_text,
                     !busy,
                 );
-            }
-        });
+            });
+            ui.add_space(CARD_GAP);
+            self.files_card(ui);
+        }
+        if let Some(speed) = picked_live_speed {
+            self.set_live_speed(speed);
+        }
 
-        if let Some(hw) = self.hw.clone() {
+        if let Some(hw) = &self.hw {
             if !hw.discovered_apps.is_empty() {
-                ui.add_space(G4);
+                ui.add_space(CARD_GAP);
                 theme::card(ui, &p, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     theme::card_title(
                         ui,
                         &p,
@@ -7628,7 +8572,7 @@ impl App {
                         "Apps found on this machine",
                         "Browsers and chat go integrated in Efficient. Launchers stay discrete.",
                     );
-                    ui.add_space(G3);
+                    ui.add_space(CARD_HEADER_GAP);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
                         theme::chip_tone(
@@ -7659,10 +8603,18 @@ impl App {
         warn_cfg.useful_startup_apps = text_to_list(&self.useful_text);
         warn_cfg.junk_startup_apps = text_to_list(&self.junk_text);
         warn_cfg.high_performance_gpu_apps = text_to_list(&self.gpu_text);
-        let warnings = warn_cfg.warnings();
+        let warnings = match &self.warnings_cache {
+            Some((cached_cfg, cached)) if *cached_cfg == warn_cfg => cached.clone(),
+            _ => {
+                let fresh = warn_cfg.warnings();
+                self.warnings_cache = Some((warn_cfg, fresh.clone()));
+                fresh
+            }
+        };
         if !warnings.is_empty() {
-            ui.add_space(G4);
+            ui.add_space(CARD_GAP);
             theme::card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 theme::card_title(
                     ui,
                     &p,
@@ -7673,6 +8625,7 @@ impl App {
                 ui.add_space(G2);
                 for w in &warnings {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                         ui.label(theme::icon_rt(icons::WARNING, false, 16.0, p.warning));
                         ui.add_space(G1);
                         ui.label(theme::rt(w, F::Med, 13.5, p.warning));
@@ -7681,111 +8634,9 @@ impl App {
                 }
             });
         }
-        ui.add_space(G4);
-
-        theme::card(ui, &p, |ui| {
-            theme::card_title(
-                ui,
-                &p,
-                icons::FOLDER_OPEN,
-                "Files",
-                if platform::using_fallback_home() {
-                    "Plain text config in %LOCALAPPDATA% (folder beside the exe is not writable). Edit by hand any time."
-                } else {
-                    "Plain text config beside the exe. Edit by hand any time."
-                },
-            );
-            ui.add_space(G3);
-            ui.label(theme::rt(
-                format!("Config: {}", platform::config_path().display()),
-                F::Mono,
-                12.5,
-                p.dim,
-            ));
-            ui.add_space(G1);
-            ui.label(theme::rt(
-                "Out-of-range values are clamped to safe ranges when loaded.",
-                F::Reg,
-                13.0,
-                p.faint,
-            ));
-            ui.add_space(G3);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
-                let btn_w = (ui.available_width() - G2 * 3.0) / 4.0;
-                if theme::button_icon(
-                    ui,
-                    &p,
-                    BtnKind::Secondary,
-                    Some(icons::FILE_TEXT),
-                    "Open config",
-                    btn_w,
-                    H_CTRL,
-                    true,
-                )
-                .clicked()
-                {
-                    if let Err(e) = platform::open_path(&platform::config_path()) {
-                        self.toast(e, false);
-                    }
-                }
-                if theme::button_icon(
-                    ui,
-                    &p,
-                    BtnKind::Secondary,
-                    Some(icons::FOLDER_OPEN),
-                    "Open folder",
-                    btn_w,
-                    H_CTRL,
-                    true,
-                )
-                .clicked()
-                {
-                    let dir = platform::config_path()
-                        .parent()
-                        .map(|d| d.to_path_buf())
-                        .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    if let Err(e) = platform::open_path(&dir) {
-                        self.toast(e, false);
-                    }
-                }
-                if theme::button_icon(
-                    ui,
-                    &p,
-                    BtnKind::Secondary,
-                    Some(icons::ARROW_CLOCKWISE),
-                    "Reload from file",
-                    btn_w,
-                    H_CTRL,
-                    !busy && !self.update_phase.busy(),
-                )
-                .clicked()
-                {
-                    if self.settings_dirty() {
-                        self.modal = Modal::ReloadSettings;
-                    } else {
-                        self.reload_settings_from_file();
-                    }
-                }
-                if theme::button_icon(
-                    ui,
-                    &p,
-                    BtnKind::Danger,
-                    Some(icons::ARROW_COUNTER_CLOCKWISE),
-                    "Reset to defaults",
-                    btn_w,
-                    H_CTRL,
-                    !busy && !self.update_phase.busy(),
-                )
-                .clicked()
-                {
-                    self.modal = Modal::Reset;
-                }
-            });
-        });
 
         if self.settings_dirty() {
-            ui.add_space(G4);
+            ui.add_space(CARD_GAP);
             let width = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 64.0), egui::Sense::hover());
             theme::raised_surface(
@@ -7813,7 +8664,7 @@ impl App {
                     BtnKind::Primary,
                     "Save settings (Ctrl+S)",
                     0.0,
-                    H_CTRL,
+                    CONTROL_H,
                     !busy,
                 )
                 .clicked()
@@ -7821,7 +8672,8 @@ impl App {
                     self.save_settings_ui();
                 }
                 ui.add_space(G2);
-                if theme::button(ui, &p, BtnKind::Secondary, "Revert", 0.0, H_CTRL, !busy).clicked()
+                if theme::button(ui, &p, BtnKind::Secondary, "Revert", 0.0, CONTROL_H, !busy)
+                    .clicked()
                 {
                     self.cfg = self.saved_cfg.clone();
                     self.useful_text = list_to_text(&self.cfg.useful_startup_apps);
@@ -7833,11 +8685,22 @@ impl App {
     }
 }
 
-/// One settings slider, same geometry in every card: label left and
-/// value right on one line, full-width track under it, help under
-/// the track. Track start/end, value right edge and help left edge
-/// are identical for every row at any card width; the old side-by-
-/// side layout let long labels run into the track and truncated help.
+/// Wrapped note at exact measured height: text wraps whole inside
+/// the card width, never elides, and the card reserves exactly the
+/// lines it paints.
+fn wrapped_note(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32) {
+    let width = ui.available_width();
+    let font = theme::font_id(F::Reg, size);
+    let height = theme::wrapped_height(ui, text, font.clone(), width).max(size + 4.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    theme::paint_wrapped(ui.painter(), rect, text, font, color);
+}
+
+/// One settings slider on the atom grid: label in the fixed LABEL_W
+/// column, track in the flexible middle, value right-aligned in the
+/// fixed VALUE_W column, all dead-centred on one ROW_H line. Help
+/// rides the label tooltip, so rows stay one line and no text
+/// truncates. Keyboard steps live in theme::slider, unchanged.
 #[allow(clippy::too_many_arguments)]
 fn slider_row(
     ui: &mut egui::Ui,
@@ -7850,35 +8713,28 @@ fn slider_row(
     enabled: bool,
 ) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 68.0), egui::Sense::hover());
-    let value_w = 76.0;
-    let painter = ui.painter();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::hover());
+    let label_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::Pos2::new(rect.left() + LABEL_W, rect.bottom()),
+    );
+    ui.interact(label_rect, ui.id().with(label), egui::Sense::hover())
+        .on_hover_text(help);
     theme::paint_elided(
-        painter,
-        egui::Rect::from_min_max(
-            rect.min,
-            egui::Pos2::new(rect.right() - value_w - G2, rect.top() + 20.0),
-        ),
+        ui.painter(),
+        label_rect,
         label,
-        theme::font_id(F::Med, 14.5),
+        theme::font_id(F::Med, 13.5),
         if enabled { p.text } else { p.faint },
         false,
     );
-    let text = format!("{value}{unit}");
-    theme::paint_elided(
-        painter,
-        egui::Rect::from_min_max(
-            egui::Pos2::new(rect.right() - value_w, rect.top()),
-            egui::Pos2::new(rect.right(), rect.top() + 20.0),
-        ),
-        &text,
-        theme::font_id(F::Sb, 17.0),
-        if enabled { p.text } else { p.faint },
-        true,
-    );
+    let track_w = theme::slider_track_width(width);
     let slider_rect = egui::Rect::from_min_max(
-        egui::Pos2::new(rect.left(), rect.top() + 22.0),
-        egui::Pos2::new(rect.right(), rect.top() + 48.0),
+        egui::Pos2::new(rect.left() + LABEL_W + GUTTER, rect.center().y - 12.0),
+        egui::Pos2::new(
+            rect.left() + LABEL_W + GUTTER + track_w,
+            rect.center().y + 12.0,
+        ),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -7894,19 +8750,25 @@ fn slider_row(
         *range.end(),
         enabled,
     );
+    let text = format!("{value}{unit}");
     theme::paint_elided(
         ui.painter(),
         egui::Rect::from_min_max(
-            egui::Pos2::new(rect.left(), rect.top() + 50.0),
-            egui::Pos2::new(rect.right(), rect.bottom()),
+            egui::Pos2::new(rect.right() - VALUE_W, rect.top()),
+            rect.max,
         ),
-        help,
-        theme::font_id(F::Reg, 12.0),
-        p.faint,
-        false,
+        &text,
+        theme::font_id(F::Sb, 15.0),
+        if enabled { p.text } else { p.faint },
+        true,
     );
 }
 
+/// Switch row on the atom grid: title and one short description
+/// line left, switch dead-centred vertically with its right edge
+/// flush with the card inner edge (the same edge values and
+/// segmented buttons end on). A description that wraps at a narrow
+/// width grows the row by whole lines; full detail is the tooltip.
 #[allow(clippy::too_many_arguments)]
 fn switch_row(
     ui: &mut egui::Ui,
@@ -7914,15 +8776,16 @@ fn switch_row(
     id: &str,
     title: &str,
     desc: &str,
+    help: &str,
     on: &mut bool,
     enabled: bool,
     reduced_motion: bool,
 ) {
     let width = ui.available_width();
-    let desc_font = theme::font_id(F::Reg, 13.0);
-    let text_w = (width - theme::W_SWITCH - G3).max(120.0);
+    let desc_font = theme::font_id(F::Reg, 12.5);
+    let text_w = (width - theme::W_SWITCH - GUTTER).max(120.0);
     let desc_h = theme::wrapped_height(ui, desc, desc_font.clone(), text_w);
-    let row_h = (G2 * 2.0 + 20.0 + G1 + desc_h).max(56.0);
+    let row_h = (G1 + 20.0 + desc_h + G1).max(SWITCH_ROW_H);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
     let sw_rect = egui::Rect::from_min_size(
         egui::Pos2::new(
@@ -7948,6 +8811,16 @@ fn switch_row(
         ui.ctx().animate_bool(egui::Id::new(id), *on),
         reduced_motion,
     );
+    let text_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::Pos2::new(rect.right() - theme::W_SWITCH - GUTTER, rect.bottom()),
+    );
+    ui.interact(
+        text_rect,
+        ui.id().with(id).with("help"),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(help);
     let painter = ui.painter();
     if sw.hovered() && enabled {
         painter.rect_filled(rect, R_CTRL, p.hover);
@@ -7955,19 +8828,16 @@ fn switch_row(
     theme::paint_left_centered(
         painter,
         rect.left(),
-        rect.top() + G2 + 10.0,
+        rect.top() + G1 + 10.0,
         title,
-        theme::font_id(F::Med, 15.0),
+        theme::font_id(F::Med, 14.5),
         if enabled { p.text } else { p.faint },
     );
     theme::paint_wrapped(
-        &painter.with_clip_rect(egui::Rect::from_min_max(
-            egui::Pos2::new(rect.left(), rect.top() + G2 + 20.0 + G1),
-            egui::Pos2::new(rect.right() - theme::W_SWITCH - G3, rect.bottom()),
-        )),
+        painter,
         egui::Rect::from_min_max(
-            egui::Pos2::new(rect.left(), rect.top() + G2 + 20.0 + G1),
-            egui::Pos2::new(rect.right() - theme::W_SWITCH - G3, rect.bottom()),
+            egui::Pos2::new(rect.left(), rect.top() + G1 + 20.0),
+            egui::Pos2::new(rect.right() - theme::W_SWITCH - GUTTER, rect.bottom()),
         ),
         desc,
         desc_font,
@@ -7977,7 +8847,61 @@ fn switch_row(
     if enabled && sw.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui.add_space(G1);
+}
+
+/// Segmented choice on the atom grid: label in the fixed LABEL_W
+/// column, equal buttons filling the rest of the row at CONTROL_H,
+/// dead-centred in ROW_H and ending flush with the card inner
+/// right edge. Help rides the label tooltip.
+fn segmented_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    help: &str,
+    value: &mut u32,
+    options: [&str; 3],
+    enabled: bool,
+) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::hover());
+    let label_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::Pos2::new(rect.left() + LABEL_W, rect.bottom()),
+    );
+    ui.interact(label_rect, ui.id().with(label), egui::Sense::hover())
+        .on_hover_text(help);
+    theme::paint_elided(
+        ui.painter(),
+        label_rect,
+        label,
+        theme::font_id(F::Med, 13.5),
+        if enabled { p.text } else { p.faint },
+        false,
+    );
+    let btn_w = theme::segmented_btn_width(width, options.len());
+    let buttons_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(
+            rect.left() + LABEL_W + GUTTER,
+            rect.center().y - CONTROL_H * 0.5,
+        ),
+        rect.max,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(buttons_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+    for (i, option) in options.iter().enumerate() {
+        let kind = if *value == i as u32 {
+            BtnKind::Primary
+        } else {
+            BtnKind::Secondary
+        };
+        if theme::button(&mut child, p, kind, option, btn_w, CONTROL_H, enabled).clicked() {
+            *value = i as u32;
+        }
+    }
 }
 
 fn list_editor(
@@ -7988,8 +8912,9 @@ fn list_editor(
     text: &mut String,
     enabled: bool,
 ) {
-    // Fixed title and two-line description heights: in the three-
-    // column layout every field starts on the same line.
+    // Fixed title height and measured description height: editors
+    // in one card start their fields on the same line, and a
+    // description that wraps grows instead of clipping.
     let width = ui.available_width();
     let (title_rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
     theme::paint_left_centered(
@@ -8001,14 +8926,10 @@ fn list_editor(
         p.text,
     );
     ui.add_space(G1);
-    let (desc_rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
-    theme::paint_wrapped(
-        ui.painter(),
-        desc_rect,
-        desc,
-        theme::font_id(F::Reg, 12.5),
-        p.dim,
-    );
+    let desc_font = theme::font_id(F::Reg, 12.5);
+    let desc_h = theme::wrapped_height(ui, desc, desc_font.clone(), width).max(18.0);
+    let (desc_rect, _) = ui.allocate_exact_size(egui::vec2(width, desc_h), egui::Sense::hover());
+    theme::paint_wrapped(ui.painter(), desc_rect, desc, desc_font, p.dim);
     ui.add_space(G2);
     // Same hand-painted surface as the log filter, so the field
     // follows the app theme instead of the OS-reset egui visuals.
@@ -8069,6 +8990,19 @@ impl App {
             unsaved,
             omitted,
         );
+        if force && !cfg.gpu_apps.is_empty() {
+            let mut section = String::from("\n## Apps on GPU (proof)\n");
+            for app in &cfg.gpu_apps {
+                for line in platform::gpu_app_diagnostic_lines(app) {
+                    section.push_str(&format!("- {line}\n"));
+                }
+            }
+            // Before the support notes, after the session log.
+            match self.diag_cache.find("\n## Notes for support") {
+                Some(at) => self.diag_cache.insert_str(at, &section),
+                None => self.diag_cache.push_str(&section),
+            }
+        }
         self.diag_dirty = false;
     }
 
@@ -8140,11 +9074,10 @@ impl App {
                         .as_ref()
                         .map(|(at, _)| at.elapsed() >= Duration::from_secs(2))
                         .unwrap_or(true);
-                    if stale || self.diag_dirty {
-                        // Clone only on the 2 s recompute, never per frame.
-                        let problems = match self.hw.clone() {
+                    if stale {
+                        let problems = match &self.hw {
                             Some(hw_now) => diagnose(
-                                &hw_now,
+                                hw_now,
                                 &self.cfg,
                                 self.last_report.as_ref(),
                                 self.sensors_ever_polled.then_some(&self.sensors),
@@ -8375,8 +9308,8 @@ impl App {
             return;
         }
         ui.add_space(G3);
-        let avail_h = (ui.available_height() - G2).max(110.0);
-        let width = ui.available_width();
+        let avail_h = ui.available_height().max(110.0);
+        let width = (ui.available_width() - theme::SCROLL_GUTTER).max(0.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, avail_h), egui::Sense::hover());
         theme::inset_surface(ui.painter(), rect, R_CARD, &p, p.inset, p.inset_border);
         let inner = rect.shrink(PAD_INSET);
@@ -8737,7 +9670,7 @@ impl App {
         ];
         if width >= 980.0 {
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3) / 2.0;
+                let col_w = (width - G3 - G2) / 2.0;
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     mode_card(
@@ -8802,8 +9735,8 @@ impl App {
             ];
             if width >= 980.0 {
                 ui.horizontal_top(|ui| {
-                    let col_w = (ui.available_width() - G3 - G2 * 2.0) / 2.0;
-                    for (i, chunk) in rules.chunks(3).enumerate() {
+                    let col_w = (ui.available_width() - G3 - G2) / 2.0;
+                    for (i, chunk) in rules.chunks(4).enumerate() {
                         if i > 0 {
                             ui.add_space(G3);
                         }
@@ -8832,7 +9765,7 @@ impl App {
             ui.add_space(G3);
             if width >= 980.0 {
                 ui.horizontal_top(|ui| {
-                    let col_w = (ui.available_width() - G3 - G2 * 2.0) / 2.0;
+                    let col_w = (ui.available_width() - G3 - G2) / 2.0;
                     for (i, chunk) in HELP_LINES.chunks(3).enumerate() {
                         if i > 0 {
                             ui.add_space(G3);
@@ -9069,12 +10002,10 @@ mod nav_tests {
         let rows = shortcut_help_rows();
         // Every page key is listed with its real page, in sidebar order.
         for (i, tab) in NAV_TABS.into_iter().enumerate() {
-            assert_eq!(
-                rows[i + 1],
-                (tab.shortcut().to_string(), format!("Go to {}", tab.title()))
-            );
+            assert_eq!(rows[i + 1].0, tab.shortcut());
+            assert_eq!(rows[i + 1].1, format!("Go to {}", tab.title()));
         }
-        let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = rows.iter().map(|(k, _)| *k).collect();
         for key in [
             "F1",
             "Ctrl+Tab",
