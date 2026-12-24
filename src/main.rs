@@ -414,7 +414,6 @@ impl UpdatePhase {
 const LOG_TIME_W: f32 = 40.0;
 const LOG_CHIP_W: f32 = 44.0;
 const LOG_HEADER_H: f32 = 28.0;
-const LOG_LINE_H: f32 = 15.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum LogRow {
@@ -559,6 +558,10 @@ struct App {
     /// Cached verified-table rows: parsing report lines every animation
     /// frame was pure waste. Keyed by a hash of report + drift text.
     verify_cache: Option<(u64, Vec<VerifyRow>, Vec<VerifyRow>, usize)>,
+    /// Cached diagnostic-preview row offsets, keyed by a hash of
+    /// the report text and the measured width. Exact wrapped
+    /// heights, measured once per report/width, never per frame.
+    diag_preview_cache: Option<(u64, i32, Vec<f32>)>,
     /// Cached backup existence (filesystem check at most every 2 s,
     /// never per animation frame).
     has_backup_cache: Option<(Instant, bool)>,
@@ -725,6 +728,7 @@ impl App {
             graph_last_frame: None,
             sensor_sample_t: 0.0,
             verify_cache: None,
+            diag_preview_cache: None,
             has_backup_cache: None,
             verify_expanded: false,
             demo_seed: false,
@@ -824,12 +828,14 @@ impl App {
             self.modal = Modal::CloseUnsaved;
         }
         // Proof render of the update banner / About card on request:
-        // generic notes in the real release format, phase selectable.
+        // notes in the real release format with real-length bullets,
+        // phase selectable. Long bullets are the point: short demo
+        // notes hid the bullet overflow that shipped in 0.3.2.
         if std::env::var("AETHERMODE_DEMO_UPDATE").as_deref() == Ok("1") {
-            let notes = "## What's different since 0.3.1\n\n### Added\n\n- **Update banner** \u{2014} a new version is announced on the Dashboard with Update now, What's new and Later.\n- **Rendered release notes** \u{2014} headings, sections and bold leads, never raw markdown.\n\n### Changed\n\n- **Download progress** \u{2014} real megabytes and percent while the update downloads, then verifying and reopening.\n\n### Fixed\n\n- **Update reopen** \u{2014} the updated copy waits for the old window to close instead of landing on already running.\n";
+            let notes = "## What's different since 0.3.2\n\n### Fixed\n\n- **Release notes wrap** \u{2014} update notes in About wrap inside their box at every window width, bullets hang under their text, the first line is never half-cut, and long words break instead of painting past the card edge.\n- **Settings warnings wrap** \u{2014} a long warning in Settings, the vendor notice on the Dashboard and the guide sentence all wrap inside their own column instead of running under the next control or past the card.\n- **Log and diagnostics rows** \u{2014} wrapped lines are measured with the real font at the exact painted width, rows end before the scrollbar gutter, and a long section summary elides instead of painting over its counts.\n- **Tile values stay inside** \u{2014} a long hardware or gauge value shrinks, then elides at the floor size, and a long tile detail grows its row instead of being cut at two lines.\n";
             self.update_notes = update::parse_notes(notes);
             self.update_release = Some(update::Release {
-                version: "0.3.2".into(),
+                version: "0.3.3".into(),
                 notes: notes.into(),
                 html_url: update::RELEASES_PAGE.into(),
                 asset: Some(update::ReleaseAsset {
@@ -2337,14 +2343,16 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
         let row_h = tiles[start..start + count]
             .iter()
             .map(|tile| {
-                let lines = if tile.detail.contains('\n')
-                    || theme::text_width(ui, &tile.detail, detail_font.clone()) > inner_w
-                {
-                    2.0
+                // Measured detail height, uncapped: capping at two
+                // lines elided a long storage/battery detail at
+                // narrow tile widths instead of growing the row.
+                let detail_h = if tile.detail.is_empty() {
+                    line_h
                 } else {
-                    1.0
+                    theme::wrapped_height(ui, &tile.detail, detail_font.clone(), inner_w)
+                        .max(line_h)
                 };
-                theme::hardware_tile_height(line_h * lines, !tile.chips.is_empty())
+                theme::hardware_tile_height(detail_h, !tile.chips.is_empty())
             })
             .fold(0.0_f32, f32::max);
         // Short last row keeps column width: tiles line up with the
@@ -2374,9 +2382,13 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
             if let Some(warn) = &tile.warn {
                 let font = theme::font_id(F::Sb, 11.0);
                 let tw = theme::text_width(ui, warn, font.clone());
+                // Badge capped clear of the label column; a long
+                // warning elides inside it instead of painting
+                // over the label or past the tile edge.
+                let badge_w = (tw + G4).min((r.width() - 32.0 - G2 - G2).max(0.0));
                 let badge = egui::Rect::from_min_size(
-                    egui::Pos2::new(r.right() - tw - G4, r.top() + G1),
-                    egui::vec2(tw + G4, 24.0),
+                    egui::Pos2::new(r.right() - badge_w, r.top() + G1),
+                    egui::vec2(badge_w, 24.0),
                 );
                 painter.rect_filled(badge, 12.0, theme::tint(p, p.warning));
                 painter.rect_stroke(
@@ -2384,25 +2396,34 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                     12.0,
                     Stroke::new(1.0_f32, p.warning.gamma_multiply(0.4)),
                 );
-                theme::paint_centered(painter, badge.center(), warn, font, p.warning);
+                theme::paint_elided(
+                    painter,
+                    badge.shrink2(egui::vec2(G2, 0.0)),
+                    warn,
+                    font,
+                    p.warning,
+                    false,
+                );
             }
-            // Big value, shrunk to the tile instead of elided.
-            let vbase = 24.0;
-            let vw = theme::text_width(ui, &tile.value, theme::font_id(F::Sb, vbase));
-            let vsize = (vbase * (r.width() / vw.max(1.0)).min(1.0)).max(15.0);
-            theme::paint_left_centered(
+            // Big value, shrunk to the tile, elided only at the
+            // floor size so it never paints past the tile edge.
+            theme::paint_shrunk_left(
+                ui,
                 painter,
                 r.left(),
                 r.top() + theme::HW_TILE_VALUE_CY,
                 &tile.value,
-                theme::font_id(F::Sb, vsize),
+                24.0,
+                15.0,
+                r.width(),
                 p.text,
             );
             if !tile.detail.is_empty() {
-                // Two wrapped lines at most, top-aligned on the shared
-                // tile grid; elided only past the second line. The
-                // chip row below keeps its reserved space, so detail
-                // and chips never touch.
+                // Wrapped detail, top-aligned on the shared tile
+                // grid; the row height was measured from this same
+                // text, so every line fits. The chip row below
+                // keeps its reserved space, so detail and chips
+                // never touch.
                 let chips_h = if tile.chips.is_empty() {
                     0.0
                 } else {
@@ -2410,7 +2431,7 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                 };
                 let detail_h =
                     (r.bottom() - chips_h - (r.top() + theme::HW_TILE_DETAIL_TOP)).max(0.0);
-                theme::paint_wrapped_rows(
+                theme::paint_wrapped(
                     painter,
                     egui::Rect::from_min_size(
                         egui::Pos2::new(r.left(), r.top() + theme::HW_TILE_DETAIL_TOP),
@@ -2419,7 +2440,6 @@ fn hardware_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                     &tile.detail,
                     theme::font_id(F::Reg, 13.0),
                     p.dim,
-                    2,
                 );
             }
             if !tile.chips.is_empty() {
@@ -2549,15 +2569,15 @@ fn mini_tiles(ui: &mut egui::Ui, p: &Palette, tiles: &[Tile], cols: usize) {
                 p.dim,
                 false,
             );
-            let vbase = 17.0;
-            let vw = theme::text_width(ui, &tile.value, theme::font_id(F::Sb, vbase));
-            let vsize = (vbase * (text_w / vw.max(1.0)).min(1.0)).max(13.0);
-            theme::paint_left_centered(
+            theme::paint_shrunk_left(
+                ui,
                 painter,
                 text_x,
                 r.top() + 32.0,
                 &tile.value,
-                theme::font_id(F::Sb, vsize),
+                17.0,
+                13.0,
+                text_w,
                 p.text,
             );
             let detail = match &tile.warn {
@@ -4082,16 +4102,29 @@ impl App {
                 );
             }
             ui.add_space(G3);
-            ui.horizontal(|ui| {
-                ui.label(theme::rt(
-                    match current {
-                        0 => "Step 1 of 3: check this scan, then continue to the Dashboard.",
-                        _ => "Steps 2 and 3 of 3: pick a mode card below, then press Apply.",
-                    },
-                    F::Reg,
-                    13.0,
-                    p.dim,
-                ));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                // Exact label column: row width minus the Hide guide
+                // button (its measured label plus button padding)
+                // and one gap, so the sentence wraps inside its
+                // column instead of running under the button.
+                let hide_w = (theme::text_width(ui, "Hide guide", theme::font_id(F::Med, 13.0))
+                    + G3 * 2.0)
+                    .max(H_CTRL);
+                let label_w = (ui.available_width() - hide_w - G2).max(0.0);
+                ui.vertical(|ui| {
+                    ui.set_width(label_w);
+                    ui.label(theme::rt(
+                        match current {
+                            0 => "Step 1 of 3: check this scan, then continue to the Dashboard.",
+                            _ => "Steps 2 and 3 of 3: pick a mode card below, then press Apply.",
+                        },
+                        F::Reg,
+                        13.0,
+                        p.dim,
+                    ));
+                });
+                ui.add_space(G2);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::button(ui, &p, BtnKind::Ghost, "Hide guide", 0.0, H_CTRL_SM, true)
                         .clicked()
@@ -4949,75 +4982,180 @@ impl App {
     /// Release notes rendered as styled text: headings, section
     /// labels, bullets with bold leads. Raw markdown never reaches
     /// the screen.
-    /// Notes box height from content, clamped: short notes get no
-    /// dead space, long notes scroll inside 300 px.
-    fn update_notes_height(&self, width: f32) -> f32 {
-        let chars_per_line = (width / 6.6).clamp(40.0, 220.0);
-        let mut h = 0.0f32;
-        for block in &self.update_notes {
-            h += match block {
-                update::NoteBlock::Heading(_) => 30.0,
-                update::NoteBlock::Section(_) => 32.0,
-                update::NoteBlock::Bullet(spans) | update::NoteBlock::Para(spans) => {
-                    let chars: usize = spans.iter().map(|s| s.text.chars().count()).sum();
-                    let lines = (chars as f32 / chars_per_line).ceil().max(1.0);
-                    lines * 19.0 + 6.0
-                }
+    ///
+    /// Exact geometry, measured with the real fonts: the caller
+    /// passes the notes content width (card inner minus box padding
+    /// and the scrollbar gutter, see theme::notes_content_width),
+    /// bullet text wraps at that width minus the measured bullet
+    /// glyph and one gap, and every block is allocated its measured
+    /// galley height and painted clipped to its own rect. The old
+    /// code put bullets in a horizontal layout, where egui labels
+    /// default to Extend and overwrite the job wrap width with
+    /// infinity: bullets ran in one line past the box, the card and
+    /// the window edge, clipped mid-word.
+    fn note_span_job(
+        spans: &[update::NoteSpan],
+        size: f32,
+        wrap_w: f32,
+        p: &Palette,
+    ) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_w.max(0.0);
+        // Word wrap, never break-anywhere: break_anywhere filled
+        // each line by splitting ordinary words mid-word at the
+        // edge. A single token longer than the line still breaks
+        // inside the box (covered by the bullet wrap test).
+        for span in spans {
+            let (kind, color) = if span.bold {
+                (F::Sb, p.text)
+            } else if span.code {
+                (F::Mono, p.accent_text)
+            } else {
+                (F::Reg, p.dim)
             };
+            job.append(
+                &span.text,
+                0.0,
+                egui::TextFormat {
+                    font_id: theme::font_id(kind, size),
+                    color,
+                    ..Default::default()
+                },
+            );
         }
-        h.clamp(90.0, 300.0)
+        job
     }
 
-    fn release_notes_ui(&self, ui: &mut egui::Ui, p: &Palette) {
-        let wrap_w = (ui.available_width() - G5).max(0.0);
-        let span_job = |spans: &[update::NoteSpan], size: f32| {
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = wrap_w;
-            for span in spans {
-                let (kind, color) = if span.bold {
-                    (F::Sb, p.text)
-                } else if span.code {
-                    (F::Mono, p.accent_text)
-                } else {
-                    (F::Reg, p.dim)
-                };
-                job.append(
-                    &span.text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: theme::font_id(kind, size),
-                        color,
-                        ..Default::default()
-                    },
-                );
+    /// Measured height of one notes block at the content width,
+    /// plus the exact gaps before and after it. Height and render
+    /// share this, so the box height can never drift from the
+    /// painted rows.
+    fn note_block_metrics(
+        &self,
+        ui: &egui::Ui,
+        block: &update::NoteBlock,
+        content_w: f32,
+        p: &Palette,
+    ) -> (f32, f32, f32) {
+        match block {
+            update::NoteBlock::Heading(text) => {
+                let h = theme::wrapped_height(ui, text, theme::font_id(F::Sb, 15.0), content_w);
+                (h.max(20.0), 0.0, G2)
             }
-            job
-        };
-        for block in &self.update_notes {
-            match block {
-                update::NoteBlock::Heading(text) => {
-                    ui.label(theme::rt(text.clone(), F::Sb, 15.0, p.text));
-                    ui.add_space(G2);
-                }
-                update::NoteBlock::Section(text) => {
-                    ui.add_space(G2);
-                    ui.label(theme::rt(text.to_uppercase(), F::Sb, 11.5, p.accent_text));
-                    ui.add_space(G1);
-                }
-                update::NoteBlock::Bullet(spans) => {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
-                        ui.label(theme::rt("\u{2022}", F::Reg, 13.0, p.accent_text));
-                        ui.label(span_job(spans, 13.0));
-                    });
-                    ui.add_space(G1);
-                }
-                update::NoteBlock::Para(spans) => {
-                    ui.label(span_job(spans, 13.0));
-                    ui.add_space(G2);
-                }
+            update::NoteBlock::Section(text) => {
+                let h = theme::wrapped_height(
+                    ui,
+                    &text.to_uppercase(),
+                    theme::font_id(F::Sb, 11.5),
+                    content_w,
+                );
+                (h.max(16.0), G2, G1)
+            }
+            update::NoteBlock::Bullet(spans) => {
+                let bullet_w = theme::text_width(ui, "\u{2022}", theme::font_id(F::Reg, 13.0));
+                let text_w = theme::notes_bullet_text_width(content_w, bullet_w);
+                let h = ui
+                    .painter()
+                    .layout_job(Self::note_span_job(spans, 13.0, text_w, p))
+                    .size()
+                    .y;
+                (h.max(17.0), 0.0, G1)
+            }
+            update::NoteBlock::Para(spans) => {
+                let h = ui
+                    .painter()
+                    .layout_job(Self::note_span_job(spans, 13.0, content_w, p))
+                    .size()
+                    .y;
+                (h.max(17.0), 0.0, G2)
             }
         }
+    }
+
+    /// Notes box inner height from measured content, capped at
+    /// 300 px: short notes get no dead space, long notes scroll
+    /// inside the cap. The first block carries no gap before it,
+    /// so the top line is never half-cut at rest.
+    fn update_notes_height(&self, ui: &egui::Ui, content_w: f32, p: &Palette) -> f32 {
+        let mut h = 0.0f32;
+        for (i, block) in self.update_notes.iter().enumerate() {
+            let (block_h, gap_before, gap_after) = self.note_block_metrics(ui, block, content_w, p);
+            if i > 0 {
+                h += gap_before;
+            }
+            h += block_h;
+            if i + 1 < self.update_notes.len() {
+                h += gap_after;
+            }
+        }
+        h.min(300.0)
+    }
+
+    fn release_notes_ui(&self, ui: &mut egui::Ui, p: &Palette, content_w: f32) {
+        let saved_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        for (i, block) in self.update_notes.iter().enumerate() {
+            let (block_h, gap_before, gap_after) = self.note_block_metrics(ui, block, content_w, p);
+            if i > 0 && gap_before > 0.0 {
+                ui.add_space(gap_before);
+            }
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(content_w, block_h), egui::Sense::hover());
+            let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+            match block {
+                update::NoteBlock::Heading(text) => {
+                    theme::paint_wrapped(&painter, rect, text, theme::font_id(F::Sb, 15.0), p.text);
+                }
+                update::NoteBlock::Section(text) => {
+                    theme::paint_wrapped(
+                        &painter,
+                        rect,
+                        &text.to_uppercase(),
+                        theme::font_id(F::Sb, 11.5),
+                        p.accent_text,
+                    );
+                }
+                update::NoteBlock::Bullet(spans) => {
+                    let bullet_w = theme::text_width(ui, "\u{2022}", theme::font_id(F::Reg, 13.0));
+                    let text_w = theme::notes_bullet_text_width(content_w, bullet_w);
+                    let galley = ui
+                        .painter()
+                        .layout_job(Self::note_span_job(spans, 13.0, text_w, p));
+                    let first_line_h = galley
+                        .rows
+                        .first()
+                        .map(|row| row.rect.height())
+                        .unwrap_or(17.0);
+                    theme::paint_centered(
+                        &painter,
+                        egui::pos2(
+                            rect.left() + bullet_w * 0.5,
+                            rect.top() + first_line_h * 0.5,
+                        ),
+                        "\u{2022}",
+                        theme::font_id(F::Reg, 13.0),
+                        p.accent_text,
+                    );
+                    let text_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + bullet_w + G2, rect.top()),
+                        egui::vec2(text_w, block_h),
+                    );
+                    painter
+                        .with_clip_rect(ui.clip_rect().intersect(text_rect))
+                        .galley(text_rect.min, galley, p.dim);
+                }
+                update::NoteBlock::Para(spans) => {
+                    let galley = ui
+                        .painter()
+                        .layout_job(Self::note_span_job(spans, 13.0, content_w, p));
+                    painter.galley(rect.min, galley, p.dim);
+                }
+            }
+            if i + 1 < self.update_notes.len() && gap_after > 0.0 {
+                ui.add_space(gap_after);
+            }
+        }
+        ui.spacing_mut().item_spacing = saved_spacing;
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
@@ -5417,12 +5555,23 @@ impl App {
         if self.busy {
             ui.add_space(G4);
             theme::card(ui, &p, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
                     ui.add(egui::Spinner::new().color(p.accent).size(18.0));
-                    ui.label(theme::rt(&self.progress_label, F::Med, 13.5, p.text));
+                    // Exact label column between spinner and the
+                    // elapsed time, so a long step name wraps in
+                    // its column instead of running under the time.
+                    let elapsed = self.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    let elapsed_text = format!("{elapsed} s");
+                    let elapsed_w =
+                        theme::text_width(ui, &elapsed_text, theme::font_id(F::Reg, 12.5));
+                    let label_w = (ui.available_width() - elapsed_w - G2).max(0.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(label_w);
+                        ui.label(theme::rt(&self.progress_label, F::Med, 13.5, p.text));
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let elapsed = self.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        ui.label(theme::rt(format!("{elapsed} s"), F::Reg, 12.5, p.faint));
+                        ui.label(theme::rt(elapsed_text, F::Reg, 12.5, p.faint));
                     });
                 });
                 ui.add_space(G3);
@@ -5471,9 +5620,18 @@ impl App {
                             s.name == "Vendor profile" || s.name == "Vendor profile (manual)"
                         });
                         if vendor_manual {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
                                 ui.label(theme::icon_rt(icons::INFO, false, 14.0, p.warning));
-                                ui.label(theme::rt(brand.manual_notice(), F::Med, 12.5, p.warning));
+                                ui.add(
+                                    egui::Label::new(theme::rt(
+                                        brand.manual_notice(),
+                                        F::Med,
+                                        12.5,
+                                        p.warning,
+                                    ))
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
                             });
                             ui.add_space(G2);
                             // The banner already says it; do not
@@ -6151,16 +6309,17 @@ impl App {
                     theme::font_id(F::Sb, 11.0),
                     p.dim,
                 );
-                // Big value shrinks to the card instead of eliding.
-                let vbase = 28.0;
-                let vw = theme::text_width(ui, &g.value, theme::font_id(F::Sb, vbase));
-                let vsize = (vbase * (r.width() / vw.max(1.0)).min(1.0)).max(16.0);
-                theme::paint_left_centered(
+                // Big value shrinks to the card, elided only at
+                // the floor size.
+                theme::paint_shrunk_left(
+                    ui,
                     painter,
                     r.left(),
                     r.top() + theme::STAT_VALUE_CY,
                     &g.value,
-                    theme::font_id(F::Sb, vsize),
+                    28.0,
+                    16.0,
+                    r.width(),
                     p.text,
                 );
                 theme::paint_elided(
@@ -6722,12 +6881,13 @@ impl App {
                 );
                 painter.rect_stroke(btn_rect, R_CTRL, Stroke::new(1.0_f32, p.border));
                 theme::focus_ring(painter, btn_rect, R_CTRL, resp.has_focus(), &p);
-                theme::paint_centered(
+                theme::paint_elided(
                     painter,
-                    btn_rect.center(),
+                    btn_rect.shrink2(egui::vec2(G5, 0.0)),
                     &toggle_label,
                     theme::font_id(F::Med, 12.5),
                     p.text,
+                    false,
                 );
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -6848,24 +7008,27 @@ impl App {
                     }
                 }
             }
-            // Row heights from text length only (mono font): exact
-            // enough for wrap counts, zero text layout per rebuild.
-            // Measure at the rendered size with the exact row
-            // geometry (shrink, time, gap, chip, gap, scrollbar):
-            // under-measuring wrapped lines overlapped the next row.
-            let char_w = theme::text_width(ui, "MMMMMMMMMM", theme::font_id(F::Mono, 12.5)) / 10.0;
-            let text_w =
-                (inner_w - theme::SCROLL_GUTTER - G2 * 2.0 - LOG_TIME_W - G2 - LOG_CHIP_W - G2)
-                    .max(80.0);
+            // Row heights measured with the real font at the exact
+            // painted text width (inner minus scrollbar gutter,
+            // row shrink, time, chip and gaps). Estimating lines
+            // from character count under-measured word-wrapped
+            // rows, so wrapped text overlapped the next row; the
+            // painted row also used the full inner width, running
+            // text under the scrollbar handle. Both now share
+            // theme::log_text_width. Measured once per cache
+            // rebuild, never per frame.
+            let text_w = theme::log_text_width(inner_w, LOG_TIME_W, LOG_CHIP_W).max(80.0);
+            let mono = theme::font_id(F::Mono, 12.5);
             let mut offsets = Vec::with_capacity(rows.len() + 1);
             offsets.push(0.0f32);
             for row in &rows {
                 let h = match row {
                     LogRow::Header(_) => LOG_HEADER_H,
                     LogRow::Line(i) => {
-                        let chars = self.log[*i].text.chars().count() as f32;
-                        let lines = (chars * char_w / text_w).ceil().max(1.0);
-                        (lines * LOG_LINE_H + 4.0).max(20.0)
+                        let text_h =
+                            theme::wrapped_height(ui, &self.log[*i].text, mono.clone(), text_w);
+                        // Row shrink is 3 px top and bottom.
+                        (text_h + 6.0).max(20.0)
                     }
                 };
                 offsets.push(offsets.last().unwrap() + h);
@@ -7111,7 +7274,10 @@ impl App {
             .show_viewport(&mut child, |ui, viewport| {
                 let cache = self.log_rows_cache.as_ref().unwrap();
                 let total_h = *cache.offsets.last().unwrap_or(&0.0);
-                ui.set_width(inner.width());
+                // Rows end before the reserved scrollbar gutter,
+                // exactly where the height measurement assumed.
+                let row_w = (inner.width() - theme::SCROLL_GUTTER).max(0.0);
+                ui.set_width(row_w);
                 ui.set_height(total_h);
                 let origin = ui.min_rect().min;
                 let first = cache
@@ -7125,10 +7291,8 @@ impl App {
                 for idx in first..last {
                     let y = origin.y + cache.offsets[idx];
                     let h = cache.offsets[idx + 1] - cache.offsets[idx];
-                    let row_rect = egui::Rect::from_min_size(
-                        egui::pos2(origin.x, y),
-                        egui::vec2(inner.width(), h),
-                    );
+                    let row_rect =
+                        egui::Rect::from_min_size(egui::pos2(origin.x, y), egui::vec2(row_w, h));
                     match cache.rows[idx] {
                         LogRow::Header(si) => {
                             let section = &cache.sections[si];
@@ -7191,12 +7355,19 @@ impl App {
                             }
                             let summary_x = label_x + label_w + G3;
                             if summary_x < right - G2 {
-                                painter.text(
-                                    egui::pos2(summary_x, cy),
-                                    egui::Align2::LEFT_CENTER,
+                                // Elided inside the space the counts
+                                // leave: a long summary used to paint
+                                // over the counts and past the bar.
+                                theme::paint_elided(
+                                    painter,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(summary_x, bar.top()),
+                                        egui::pos2(right - G2, bar.bottom()),
+                                    ),
                                     &section.summary,
                                     theme::font_id(F::Reg, 12.5),
                                     p.dim,
+                                    false,
                                 );
                             }
                             if resp.hovered() {
@@ -7464,7 +7635,12 @@ impl App {
                         }
                     }
                     ui.vertical(|ui| {
-                        let text_w = ui.available_width() - 92.0 - G2;
+                        // Row spacing is G3 on both sides of this
+                        // column: icon + G3 + text + G3 + Remove
+                        // fills the card inner width exactly.
+                        // Subtracting G2 here ran the row 4 px past
+                        // the card edge.
+                        let text_w = ui.available_width() - 92.0 - G3;
                         ui.set_width(text_w.max(120.0));
                         let (name_rect, _) = ui.allocate_exact_size(
                             egui::vec2(text_w.max(120.0), 20.0),
@@ -7700,8 +7876,6 @@ impl App {
                 let (msg, ok) = self.apply_gpu_app_now(&app);
                 if !ok {
                     self.toast(msg, false);
-                } else if false {
-                    unreachable!()
                 } else if platform::app_running(std::path::Path::new(&app.path)) {
                     self.restart_target = Some(app.path);
                     self.modal = Modal::RestartApp;
@@ -8624,11 +8798,19 @@ impl App {
                 );
                 ui.add_space(G2);
                 for w in &warnings {
-                    ui.horizontal(|ui| {
+                    // Explicit Wrap: a plain horizontal layout makes
+                    // egui labels Extend, so a long warning ran in
+                    // one line past the card edge (the release-notes
+                    // overflow class). Wrapped lines hang under the
+                    // text, beside the icon column.
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                         ui.label(theme::icon_rt(icons::WARNING, false, 16.0, p.warning));
                         ui.add_space(G1);
-                        ui.label(theme::rt(w, F::Med, 13.5, p.warning));
+                        ui.add(
+                            egui::Label::new(theme::rt(w, F::Med, 13.5, p.warning))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
                     });
                     ui.add_space(G1);
                 }
@@ -9321,28 +9503,59 @@ impl App {
         child.set_clip_rect(ui.clip_rect().intersect(inner));
         // Grouped report preview: section headers stand out, body
         // wraps inside the card, only visible lines are laid out.
+        // Row heights are measured with the real fonts at the
+        // exact painted width (inner minus the scrollbar gutter)
+        // and cached by report hash + width: character-count
+        // estimates under-measured word-wrapped lines so rows
+        // overlapped, and the full inner width ran text under
+        // the scrollbar handle.
         let report_lines: Vec<&str> = self.diag_cache.lines().collect();
-        let char_w = theme::text_width(&child, "MMMMMMMMMM", theme::font_id(F::Mono, 12.5)) / 10.0;
-        let text_w = inner.width().max(80.0);
-        let mut offsets = Vec::with_capacity(report_lines.len() + 1);
-        offsets.push(0.0f32);
-        for line in &report_lines {
-            let h = if line.starts_with('#') {
-                30.0
-            } else if line.is_empty() {
-                10.0
-            } else {
-                let wrapped = (line.chars().count() as f32 * char_w / text_w)
-                    .ceil()
-                    .max(1.0);
-                wrapped * LOG_LINE_H + 3.0
-            };
-            offsets.push(offsets.last().unwrap() + h);
+        let text_w = theme::diag_text_width(inner.width()).max(80.0);
+        let width_key = text_w.round() as i32;
+        let cache_key = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            self.diag_cache.hash(&mut h);
+            h.finish()
+        };
+        if self
+            .diag_preview_cache
+            .as_ref()
+            .map(|(k, w, _)| *k != cache_key || *w != width_key)
+            .unwrap_or(true)
+        {
+            let mut offsets = Vec::with_capacity(report_lines.len() + 1);
+            offsets.push(0.0f32);
+            for line in &report_lines {
+                let h = if line.is_empty() {
+                    10.0
+                } else if let Some(head) = line.strip_prefix("## ") {
+                    theme::wrapped_height(&child, head, theme::font_id(F::Sb, 15.0), text_w)
+                        .max(20.0)
+                        + 10.0
+                } else if let Some(head) = line.strip_prefix("### ") {
+                    theme::wrapped_height(&child, head, theme::font_id(F::Sb, 13.5), text_w)
+                        .max(18.0)
+                        + 8.0
+                } else if let Some(head) = line.strip_prefix("# ") {
+                    theme::wrapped_height(&child, head, theme::font_id(F::Sb, 16.0), text_w)
+                        .max(22.0)
+                        + 10.0
+                } else {
+                    theme::wrapped_height(&child, line, theme::font_id(F::Mono, 12.5), text_w)
+                        .max(15.0)
+                        + 3.0
+                };
+                offsets.push(offsets.last().unwrap() + h);
+            }
+            self.diag_preview_cache = Some((cache_key, width_key, offsets));
         }
+        let offsets = &self.diag_preview_cache.as_ref().unwrap().2;
         egui::ScrollArea::vertical()
             .id_salt("diagnostic-scroll")
             .show_viewport(&mut child, |ui, viewport| {
-                ui.set_width(inner.width());
+                ui.set_width(text_w);
                 ui.set_height(*offsets.last().unwrap_or(&0.0));
                 let origin = ui.min_rect().min;
                 let first = offsets
@@ -9358,7 +9571,7 @@ impl App {
                     }
                     let rect = egui::Rect::from_min_size(
                         egui::pos2(origin.x, origin.y + offsets[idx]),
-                        egui::vec2(inner.width(), offsets[idx + 1] - offsets[idx]),
+                        egui::vec2(text_w, offsets[idx + 1] - offsets[idx]),
                     );
                     let mut row = ui.new_child(
                         egui::UiBuilder::new()
@@ -9531,9 +9744,13 @@ impl App {
             }
             if self.update_release.is_some() && !self.update_notes.is_empty() {
                 ui.add_space(G3);
-                // Exact height from content: ScrollArea sizing inside
-                // the page scroll collapsed the box to a slit.
-                let notes_h = self.update_notes_height(ui.available_width()) + PAD_INSET * 2.0;
+                // Exact height from measured content: ScrollArea
+                // sizing inside the page scroll collapsed the box
+                // to a slit. Content width is the card inner width
+                // minus box padding and the scrollbar gutter, and
+                // bullets wrap at exactly that width.
+                let content_w = theme::notes_content_width(ui.available_width());
+                let notes_h = self.update_notes_height(ui, content_w, &p) + PAD_INSET * 2.0;
                 let (notes_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), notes_h),
                     egui::Sense::hover(),
@@ -9546,12 +9763,24 @@ impl App {
                         .max_rect(notes_rect.shrink(PAD_INSET))
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                // Clip to the box itself: without this the scroll
+                // content painted past the box and card edges.
+                notes_ui.set_clip_rect(ui.clip_rect().intersect(notes_rect));
+                // A new version starts at the top of its notes,
+                // never at the previous version's scroll offset
+                // with the first line half-cut.
+                let notes_version = self
+                    .update_release
+                    .as_ref()
+                    .map(|r| r.version.clone())
+                    .unwrap_or_default();
                 egui::ScrollArea::vertical()
-                    .id_salt("update-notes")
+                    .id_salt(("update-notes", notes_version))
                     .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(&mut notes_ui, |ui| {
-                        ui.set_width(ui.available_width() - theme::SCROLL_GUTTER);
-                        self.release_notes_ui(ui, &p);
+                        ui.set_width(content_w);
+                        self.release_notes_ui(ui, &p, content_w);
                     });
             }
             ui.add_space(G3);
@@ -9869,6 +10098,65 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod nav_tests {
     use super::*;
+
+    #[test]
+    fn release_note_bullets_wrap_inside_the_box() {
+        // The 0.3.2 overflow, reproduced as geometry: a real-length
+        // bullet at minimum, laptop and wide card widths must wrap
+        // to multiple rows, every row inside the exact bullet text
+        // width (content minus glyph and gap), never one long line.
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = theme::palette(ThemeKind::Dark);
+            let notes = "## What's different since 0.3.2\n\n### Fixed\n\n- **Apps on GPU actually applies** \u{2014} adding an app or changing its choice writes the Windows preference at once and saves itself instead of waiting for Save plus a full mode apply, the card shows the preference Windows actually holds, and Smart resolving to system default in Efficient plugged in is named with the Discrete fix instead of looking dead.\n- **Long token** \u{2014} C:\\Users\\Example\\AppData\\Local\\Programs\\SomeVeryLongApplicationName\\SomeVeryLongApplicationName.exe must break inside the box too.\n";
+            let blocks = update::parse_notes(notes);
+            let bullets: Vec<&Vec<update::NoteSpan>> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    update::NoteBlock::Bullet(spans) => Some(spans),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bullets.len(), 2);
+            for card_inner in [612.0, 1128.0, 1648.0] {
+                let content_w = theme::notes_content_width(card_inner);
+                let bullet_w = ctx.fonts(|f| {
+                    f.layout_no_wrap(
+                        "\u{2022}".to_string(),
+                        theme::font_id(F::Reg, 13.0),
+                        p.accent_text,
+                    )
+                    .size()
+                    .x
+                });
+                let text_w = theme::notes_bullet_text_width(content_w, bullet_w);
+                assert_eq!(bullet_w + G2 + text_w, content_w);
+                for (bi, spans) in bullets.iter().enumerate() {
+                    let job = App::note_span_job(spans, 13.0, text_w, &p);
+                    let galley = ctx.fonts(|f| f.layout_job(job));
+                    // The long bullet wraps at every width; the
+                    // long-token bullet wraps at the narrow width
+                    // and fits one line when wide, inside the box
+                    // either way.
+                    if bi == 0 || card_inner < 1000.0 {
+                        assert!(
+                            galley.rows.len() > 1,
+                            "bullet must wrap at card inner {card_inner}"
+                        );
+                    }
+                    assert!(
+                        galley.size().x <= text_w + 0.5,
+                        "galley {} wider than text width {text_w} at {card_inner}",
+                        galley.size().x
+                    );
+                    for row in &galley.rows {
+                        assert!(row.rect.width() <= text_w + 0.5);
+                    }
+                }
+            }
+        });
+    }
 
     #[test]
     fn digits_follow_sidebar_order() {

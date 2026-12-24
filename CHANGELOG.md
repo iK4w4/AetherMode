@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+### Fixed
+
+- **Release notes wrap** — update notes in About wrap inside their box at every window width, bullets hang under their text, the first line is never half-cut, and long words break instead of painting past the card edge.
+- **Settings warnings wrap** — a long warning in Settings, the vendor notice on the Dashboard and the guide sentence all wrap inside their own column instead of running under the next control or past the card.
+- **Log and diagnostics rows** — wrapped lines are measured with the real font at the exact painted width, rows end before the scrollbar gutter, and a long section summary elides instead of painting over its counts.
+- **Tile values stay inside** — a long hardware or gauge value shrinks, then elides at the floor size, a long tile detail grows its row instead of being cut at two lines, and fixed-width buttons and chips elide inside themselves instead of painting past their edges.
+- **Apps on GPU row alignment** — the app name, path and Remove button fill the card width exactly instead of running 4 px past its edge.
+
 ## 0.3.2
 
 ### Added

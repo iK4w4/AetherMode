@@ -393,6 +393,39 @@ pub fn check_row_height(text_h: f32) -> f32 {
     (h / G1).ceil() * G1
 }
 
+/// Release-notes text width inside the About Updates card: the card
+/// inner width minus the notes box padding on both sides and the
+/// reserved scrollbar gutter. This is the width bullets wrap at;
+/// giving them the card width (or the box width) painted them past
+/// the box, the card and the window edge.
+pub fn notes_content_width(card_inner_w: f32) -> f32 {
+    (card_inner_w - PAD_INSET * 2.0 - SCROLL_GUTTER).max(0.0)
+}
+
+/// Bullet text width beside the measured bullet glyph and one G2
+/// gap, inside the notes content width. Wrapped lines hang under
+/// the text, never under the bullet, and the text right edge ends
+/// exactly on the notes content edge.
+pub fn notes_bullet_text_width(content_w: f32, bullet_w: f32) -> f32 {
+    (content_w - bullet_w - G2).max(0.0)
+}
+
+/// Log line text width: the log card inner width minus the reserved
+/// scrollbar gutter, the row shrink on both sides, the time and
+/// severity columns and the two gaps between the three columns.
+/// Row height is measured at exactly this width, and the painted
+/// row is the inner width minus the gutter, so text can never run
+/// under the scrollbar handle.
+pub fn log_text_width(inner_w: f32, time_w: f32, chip_w: f32) -> f32 {
+    (inner_w - SCROLL_GUTTER - G2 * 2.0 - time_w - G2 - chip_w - G2).max(0.0)
+}
+
+/// Diagnostic preview text width: the preview inner width minus the
+/// reserved scrollbar gutter, same rule as the log.
+pub fn diag_text_width(inner_w: f32) -> f32 {
+    (inner_w - SCROLL_GUTTER).max(0.0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeKind {
     Dark,
@@ -791,6 +824,41 @@ pub fn paint_left_centered(
     w
 }
 
+/// Big value that shrinks to its box instead of eliding, and
+/// elides at the floor size when even that is too wide. Shrinking
+/// alone painted a long value past the tile edge once the floor
+/// size was reached.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_shrunk_left(
+    ui: &Ui,
+    painter: &egui::Painter,
+    x: f32,
+    cy: f32,
+    text: &str,
+    base_size: f32,
+    min_size: f32,
+    max_w: f32,
+    color: Color32,
+) {
+    if text.is_empty() || max_w <= 0.0 {
+        return;
+    }
+    let vw = text_width(ui, text, font_id(F::Sb, base_size));
+    let size = (base_size * (max_w / vw.max(1.0)).min(1.0)).max(min_size);
+    if text_width(ui, text, font_id(F::Sb, size)) <= max_w {
+        paint_left_centered(painter, x, cy, text, font_id(F::Sb, size), color);
+    } else {
+        paint_elided(
+            painter,
+            Rect::from_min_size(Pos2::new(x, cy - 12.0), Vec2::new(max_w, 24.0)),
+            text,
+            font_id(F::Sb, size),
+            color,
+            false,
+        );
+    }
+}
+
 /// Width of a single-line label, for sizing chips and buttons before layout.
 pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
     if text.is_empty() {
@@ -1070,18 +1138,52 @@ pub fn button_icon(
 
     let cy = rect.center().y;
     let total = text_w + icon_w;
-    let start_x = rect.center().x - total / 2.0;
-    if let Some(g) = glyph {
-        paint_centered(
+    // Fixed-width button too narrow for its label: elide inside
+    // the button (icon only when it still leaves room for text)
+    // instead of painting the label past both button edges.
+    if total > rect.width() {
+        let show_glyph = glyph.is_some() && rect.width() > glyph_w + G2 + G4;
+        let text_x = if show_glyph {
+            rect.left() + G2 + glyph_w + G2
+        } else {
+            rect.left() + G2
+        };
+        if show_glyph {
+            if let Some(g) = glyph {
+                paint_centered(
+                    painter,
+                    Pos2::new(rect.left() + G2 + glyph_w * 0.5, cy),
+                    g,
+                    icon_font(16.0),
+                    fg,
+                );
+            }
+        }
+        paint_elided(
             painter,
-            Pos2::new(start_x + glyph_w * 0.5, cy),
-            g,
-            icon_font(16.0),
+            Rect::from_min_max(
+                Pos2::new(text_x, rect.top()),
+                Pos2::new(rect.right() - G2, rect.bottom()),
+            ),
+            label,
+            label_font,
             fg,
+            false,
         );
-        paint_left_centered(painter, start_x + glyph_w + G2, cy, label, label_font, fg);
     } else {
-        paint_centered(painter, rect.center(), label, label_font, fg);
+        let start_x = rect.center().x - total / 2.0;
+        if let Some(g) = glyph {
+            paint_centered(
+                painter,
+                Pos2::new(start_x + glyph_w * 0.5, cy),
+                g,
+                icon_font(16.0),
+                fg,
+            );
+            paint_left_centered(painter, start_x + glyph_w + G2, cy, label, label_font, fg);
+        } else {
+            paint_centered(painter, rect.center(), label, label_font, fg);
+        }
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1223,7 +1325,9 @@ pub fn chip(ui: &mut Ui, p: &Palette, glyph: Option<&str>, text: &str) -> Respon
     let painter = ui.painter();
     inset_surface(painter, rect, H_CHIP * 0.5, p, p.card, p.border);
     let start_x = rect.left() + G3;
-    if let Some(g) = glyph {
+    // Glyph only when the capped chip still leaves room for text;
+    // otherwise the glyph painted past the chip's right edge.
+    if let Some(g) = glyph.filter(|_| rect.width() > glyph_w + G2 + G3 * 2.0) {
         paint_centered(
             painter,
             Pos2::new(start_x + glyph_w * 0.5, rect.center().y),
@@ -1242,7 +1346,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, glyph: Option<&str>, text: &str) -> Respon
             p.dim,
             false,
         );
-    } else if text_w + G3 * 2.0 <= rect.width() {
+    } else if glyph.is_none() && text_w + G3 * 2.0 <= rect.width() {
         paint_centered(painter, rect.center(), text, font, p.dim);
     } else {
         paint_elided(
@@ -1303,7 +1407,9 @@ fn chip_tone_sized(
         Stroke::new(1.0_f32, fg.gamma_multiply(0.4)),
     );
     let start_x = rect.left() + G3;
-    if let Some(g) = glyph {
+    // Glyph only when the capped chip still leaves room for text;
+    // otherwise the glyph painted past the chip's right edge.
+    if let Some(g) = glyph.filter(|_| rect.width() > glyph_w + G2 + G3 * 2.0) {
         paint_centered(
             painter,
             Pos2::new(start_x + glyph_w * 0.5, rect.center().y),
@@ -1322,7 +1428,7 @@ fn chip_tone_sized(
             fg,
             false,
         );
-    } else if text_w + G3 * 2.0 <= rect.width() {
+    } else if glyph.is_none() && text_w + G3 * 2.0 <= rect.width() {
         paint_centered(painter, rect.center(), text, font, fg);
     } else {
         paint_elided(
@@ -1511,38 +1617,6 @@ pub fn paint_wrapped(
     let h = galley.size().y;
     painter.with_clip_rect(rect).galley(rect.min, galley, color);
     h
-}
-
-/// Paint text wrapped to at most `max_rows` lines inside `rect`,
-/// top-left aligned, elided only past the last row. Never overflows
-/// the rect it is given.
-pub fn paint_wrapped_rows(
-    painter: &egui::Painter,
-    rect: Rect,
-    text: &str,
-    font: FontId,
-    color: Color32,
-    max_rows: usize,
-) {
-    if text.is_empty() || rect.width() <= 0.0 || max_rows == 0 {
-        return;
-    }
-    let mut job = egui::text::LayoutJob::single_section(
-        text.to_string(),
-        egui::TextFormat {
-            font_id: font,
-            color,
-            ..Default::default()
-        },
-    );
-    job.wrap = egui::text::TextWrapping {
-        max_width: rect.width(),
-        max_rows,
-        break_anywhere: false,
-        overflow_character: Some('…'),
-    };
-    let galley = painter.layout_job(job);
-    painter.with_clip_rect(rect).galley(rect.min, galley, color);
 }
 
 /// Exact rect for a centred wrapped line: `width` wide and `height`
@@ -2100,6 +2174,43 @@ mod tests {
         assert_eq!(check_row_height(17.0), W_CHECK_ICON);
         assert_eq!(check_row_height(34.0), 36.0);
         assert_eq!(check_row_height(51.0), 52.0);
+    }
+
+    #[test]
+    fn notes_log_and_diag_widths_are_exact() {
+        // Release notes: card inner minus box padding and the
+        // scrollbar gutter is the wrap width; bullet text beside
+        // the glyph and one gap ends exactly on that edge. This
+        // is the geometry the bullet overflow broke.
+        for card_inner in [612.0, 1128.0, 1648.0] {
+            let content = notes_content_width(card_inner);
+            assert_eq!(content + PAD_INSET * 2.0 + SCROLL_GUTTER, card_inner);
+            let bullet_w = 10.0;
+            assert_eq!(
+                bullet_w + G2 + notes_bullet_text_width(content, bullet_w),
+                content
+            );
+        }
+        assert_eq!(notes_content_width(20.0), 0.0);
+        assert_eq!(notes_bullet_text_width(10.0, 10.0), 0.0);
+        // Live log: gutter + row shrink + time + gap + chip + gap
+        // + text = inner width exactly, so measured row heights
+        // and painted rows share one right edge, clear of the
+        // scrollbar handle.
+        for inner in [644.0, 1144.0] {
+            let text_w = log_text_width(inner, 40.0, 44.0);
+            assert_eq!(
+                SCROLL_GUTTER + G2 * 2.0 + 40.0 + G2 + 44.0 + G2 + text_w,
+                inner
+            );
+        }
+        assert_eq!(log_text_width(60.0, 40.0, 44.0), 0.0);
+        // Diagnostic preview: text ends one gutter before the
+        // inner edge, same rule as the log.
+        for inner in [644.0, 1144.0] {
+            assert_eq!(diag_text_width(inner) + SCROLL_GUTTER, inner);
+        }
+        assert_eq!(diag_text_width(8.0), 0.0);
     }
 
     #[test]

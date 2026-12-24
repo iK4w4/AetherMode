@@ -1,6 +1,6 @@
 [package]
 name = "aethermode"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "One-switch Maximum / Efficient power modes for any laptop, desktop or handheld. Pure Rust."
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
