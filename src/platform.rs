@@ -185,6 +185,69 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     result
 }
 
+/// A `write_atomic` temp file left by a dead process:
+/// `<file>.tmp-<pid>-<n>`. Only a pid other than this process's own
+/// counts: this process may still be writing one on another thread
+/// (concurrent writers exist), and a temp from a crashed earlier copy
+/// always carries another pid. A reused pid is skipped instead of
+/// deleted — a harmless leftover, never a live file.
+fn stale_atomic_temp(name: &str) -> bool {
+    // Only this app's own atomic-write targets: a user file that
+    // merely matches the temp pattern beside the exe is not ours.
+    let known = [
+        "AetherMode.toml",
+        "config.toml",
+        "state.json",
+        "aethermode-state.json",
+        "gpu-pref-originals.json",
+        "current.json",
+    ];
+    if !known.iter().any(|base| {
+        name.strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with(".tmp-"))
+    }) && !(name.starts_with("backup") && name.contains(".json.tmp-"))
+        && !(name.starts_with("snapshot") && name.contains(".tmp-"))
+    {
+        return false;
+    }
+    let Some((_, tail)) = name.rsplit_once(".tmp-") else {
+        return false;
+    };
+    let Some((pid, n)) = tail.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !n.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && pid.parse::<u32>().ok() != Some(std::process::id())
+}
+
+/// Remove orphaned atomic-write temps in `dir`, best effort, and
+/// return how many went. A crash or power cut between temp creation
+/// and publish used to leave one behind forever, so repeated cuts
+/// piled junk beside the config, state and backups. Called at
+/// startup load, when the single-instance mutex already guarantees
+/// no other copy is writing.
+pub fn cleanup_stale_atomic_temps(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !stale_atomic_temp(&name) {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Transient Windows publish failures worth a short bounded retry: an
 /// antivirus or indexer briefly holding the file open reports sharing
 /// violation (32) or access denied (5), and one instant failure used
@@ -248,50 +311,81 @@ fn publish_file(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), Str
 /// original is left untouched. Other read errors never overwrite the file.
 pub fn load_config() -> (Config, Vec<String>) {
     let path = config_path();
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(parent) = path.parent() {
+        let removed = cleanup_stale_atomic_temps(parent);
+        if removed > 0 {
+            notes.push(format!(
+                "Removed {removed} orphaned temp file(s) left by an interrupted save."
+            ));
+        }
+    }
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
-        return (
-            Config::default(),
-            vec![
-                "Config file is implausibly large and was not read; defaults are in use for this session and the file was left untouched."
-                    .into(),
-            ],
+        notes.push(
+            "Config file is implausibly large and was not read; defaults are in use for this session and the file was left untouched."
+                .into(),
         );
+        return (Config::default(), notes);
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => match Config::from_toml(&text) {
-            Ok((cfg, notes)) => (cfg, notes),
+            Ok((cfg, mut parsed_notes)) => {
+                notes.append(&mut parsed_notes);
+                (cfg, notes)
+            }
             Err(e) => {
                 let bad = unique_bad_path(&path);
                 match std::fs::copy(&path, &bad) {
                     Ok(_) => {
                         let cfg = Config::default();
                         match write_atomic(&path, &cfg.to_toml()) {
-                            Ok(()) => (cfg, vec![format!(
-                                "Config was broken ({e}). Backed up to {} and defaults restored.",
-                                bad.display()
-                            )]),
-                            Err(w) => (cfg, vec![format!(
-                                "Config was broken ({e}). Backed up to {}, but writing defaults failed: {w}",
-                                bad.display()
-                            )]),
+                            Ok(()) => {
+                                notes.push(format!(
+                                    "Config was broken ({e}). Backed up to {} and defaults restored.",
+                                    bad.display()
+                                ));
+                                (cfg, notes)
+                            }
+                            Err(w) => {
+                                notes.push(format!(
+                                    "Config was broken ({e}). Backed up to {}, but writing defaults failed: {w}",
+                                    bad.display()
+                                ));
+                                (cfg, notes)
+                            }
                         }
                     }
-                    Err(copy_err) => (Config::default(), vec![format!(
-                        "Config was broken ({e}) and backing it up failed ({copy_err}). Original file left untouched; defaults are in use for this session."
-                    )]),
+                    Err(copy_err) => {
+                        notes.push(format!(
+                            "Config was broken ({e}) and backing it up failed ({copy_err}). Original file left untouched; defaults are in use for this session."
+                        ));
+                        (Config::default(), notes)
+                    }
                 }
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = Config::default();
             match write_atomic(&path, &cfg.to_toml()) {
-                Ok(()) => (cfg, vec![format!("Created default config at {}", path.display())]),
-                Err(w) => (cfg, vec![format!("Could not create config at {}: {w}", path.display())]),
+                Ok(()) => {
+                    notes.push(format!("Created default config at {}", path.display()));
+                    (cfg, notes)
+                }
+                Err(w) => {
+                    notes.push(format!(
+                        "Could not create config at {}: {w}",
+                        path.display()
+                    ));
+                    (cfg, notes)
+                }
             }
         }
-        Err(e) => (Config::default(), vec![format!(
-            "Config could not be read ({e}). File left untouched; defaults are in use for this session."
-        )]),
+        Err(e) => {
+            notes.push(format!(
+                "Config could not be read ({e}). File left untouched; defaults are in use for this session."
+            ));
+            (Config::default(), notes)
+        }
     }
 }
 
@@ -308,7 +402,84 @@ fn unique_bad_path(path: &std::path::Path) -> PathBuf {
             return candidate;
         }
     }
-    first
+    // All 999 numbered slots are taken: returning `first` here would
+    // let the caller's `fs::copy` silently overwrite the oldest
+    // broken-config backup — the one thing this function promises
+    // never to do. Fall back to a pid + timestamp + counter name
+    // that cannot collide with any numbered slot.
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static BAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_extension(format!(
+        "toml.bad-{}-{stamp}-{}",
+        std::process::id(),
+        BAD_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ))
+}
+
+/// First free `.toml.bak` name beside the config: an earlier reset
+/// backup is never overwritten by a later one.
+fn unique_bak_path(path: &std::path::Path) -> PathBuf {
+    let first = path.with_extension("toml.bak");
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let candidate = path.with_extension(format!("toml.bak{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    // All 999 numbered slots are taken: returning `first` here would
+    // let the caller's `fs::copy` silently overwrite the oldest
+    // reset backup — the one thing this function promises never to
+    // do. Fall back to a pid + timestamp + counter name that cannot
+    // collide with any numbered slot.
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static BAK_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_extension(format!(
+        "toml.bak-{}-{stamp}-{}",
+        std::process::id(),
+        BAK_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ))
+}
+
+/// Back up the current config file before a destructive overwrite
+/// (Reset to defaults): a misclicked Reset must not silently destroy
+/// the only copy of the user's GPU pins, startup lists and
+/// thresholds. Returns the backup path, or None when no config file
+/// exists yet. A copy failure is an error: the caller must abort the
+/// reset, never overwrite without a backup.
+pub fn backup_config() -> Result<Option<PathBuf>, String> {
+    backup_config_file(&config_path())
+}
+
+pub fn backup_config_file(path: &std::path::Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => {
+            let bak = unique_bak_path(path);
+            std::fs::copy(path, &bak).map_err(|e| {
+                format!(
+                    "Could not back up {} to {} ({e}); reset aborted, original untouched.",
+                    path.display(),
+                    bak.display()
+                )
+            })?;
+            Ok(Some(bak))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "Could not read {} to back it up ({e}); reset aborted, original untouched.",
+            path.display()
+        )),
+    }
 }
 
 pub fn save_config(cfg: &Config) -> Result<(), String> {
@@ -495,7 +666,22 @@ fn unique_sibling_bad(path: &std::path::Path) -> PathBuf {
             return candidate;
         }
     }
-    first
+    // All 999 numbered slots are taken: returning `first` here would
+    // let the caller's `fs::copy` silently overwrite the oldest
+    // broken-state backup — the same promise run 11 fixed for the
+    // config path. Fall back to a pid + timestamp + counter name
+    // that cannot collide with any numbered slot.
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static SIBLING_BAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_file_name(format!(
+        "{name}.bad-{}-{stamp}-{}",
+        std::process::id(),
+        SIBLING_BAD_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ))
 }
 
 /// Load state with self-healing, mirroring the config: a broken file
@@ -506,6 +692,15 @@ fn unique_sibling_bad(path: &std::path::Path) -> PathBuf {
 /// stable folder still falls through to a readable legacy copy.
 fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
     let mut notes = Vec::new();
+    for dir in dirs {
+        let removed = cleanup_stale_atomic_temps(dir);
+        if removed > 0 {
+            notes.push(format!(
+                "Removed {removed} orphaned temp file(s) left by an interrupted save in {}.",
+                dir.display()
+            ));
+        }
+    }
     let mut heal_target: Option<PathBuf> = None;
     for dir in dirs {
         let path = dir.join("state.json");
@@ -569,6 +764,20 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
                         bad.join(", "),
                         bad_path.display()
                     )),
+                }
+                // A readable legacy copy after a corrupt stable file:
+                // heal the stable file now, or every launch copies
+                // another .bad beside it — the clean-copy branch above
+                // does this, the partial branch must too.
+                if let Some(target) = heal_target.take() {
+                    if let Ok(text) = serde_json::to_string_pretty(&state) {
+                        if write_atomic(&target, &text).is_ok() {
+                            notes.push(format!(
+                                "Saved state at {} was repaired from the readable older copy.",
+                                target.display()
+                            ));
+                        }
+                    }
                 }
                 return (state, notes);
             }
@@ -821,11 +1030,28 @@ fn gpu_pref_originals_path() -> PathBuf {
 /// write for an added app, so a later mode apply snapshots the
 /// true pre-AetherMode value and rollback restores it exactly.
 fn load_gpu_pref_originals() -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read_to_string(gpu_pref_originals_path())
-        .ok()
+    let path = gpu_pref_originals_path();
+    // Capped read; a corrupt or huge file is preserved beside the
+    // original before any save can replace it, so captured
+    // rollback originals are never silently destroyed.
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Default::default();
+    };
+    let parsed = (meta.len() <= 1_000_000)
+        .then(|| std::fs::read_to_string(&path).ok())
+        .flatten()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+        .and_then(|v| v.as_object().cloned());
+    match parsed {
+        Some(map) => map,
+        None => {
+            let first_bad = path.with_file_name("gpu-pref-originals.json.bad");
+            if !first_bad.exists() {
+                let _ = std::fs::copy(&path, &first_bad);
+            }
+            Default::default()
+        }
+    }
 }
 
 /// Hives a GPU preference must land in right now (see
@@ -902,7 +1128,12 @@ fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
             Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => {
                 serde_json::Value::String(text)
             }
-            Ok(_) => serde_json::Value::Null,
+            Ok(None) => serde_json::Value::Null,
+            Ok(Some(_)) => {
+                return Err(format!(
+                    "GPU preference in {hive} holds a non-text value another tool wrote; nothing was written."
+                ))
+            }
             Err(e) => {
                 return Err(format!(
                     "GPU preference in {hive} could not be read before writing (error {e}); nothing was written."
@@ -959,7 +1190,8 @@ fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
         if let Some((original, last_written)) = original_entry(&map, &w.hive, &w.value) {
             let current = match win::reg_read_ex(&w.hive, &w.key, &w.value)? {
                 Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => Some(text),
-                _ => None,
+                None => None,
+                Some(_) => return Err(13),
             };
             return Ok(gpu_original_to_snapshot(
                 original.as_deref(),
@@ -985,7 +1217,12 @@ fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
 pub fn write_gpu_pref_one_hive(hive: &str, resolved: &str, pref: u32) -> Result<(), String> {
     let current = match win::reg_read_ex(hive, GPU_PREF_KEY, resolved) {
         Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
-        Ok(_) => None,
+        Ok(None) => None,
+        Ok(Some(_)) => {
+            return Err(format!(
+                "GPU preference in {hive} holds a non-text value another tool wrote; nothing was written there."
+            ))
+        }
         Err(e) => {
             return Err(format!(
                 "GPU preference in {hive} could not be read before writing (error {e}); nothing was written there."
@@ -1093,7 +1330,20 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
     {
         let map = load_gpu_pref_originals();
         for hive in gpu_pref_target_hives() {
+            let current_now = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
+                Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
+                Ok(None) => None,
+                Ok(Some(_)) => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "GPU preference in {hive} could not be read (error {e}); it was left as is."
+                    ))
+                }
+            };
             let restore = match original_entry(&map, &hive, &resolved) {
+                // A newer manual change wins over the captured
+                // original, same rule as snapshot rollback.
+                Some((_, Some(last))) if current_now.as_deref() != Some(last.as_str()) => continue,
                 Some((original, _)) => original,
                 None => {
                     let current = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
@@ -1560,7 +1810,10 @@ mod win {
     /// preference written there never reaches the signed-in user's
     /// apps. The SID was validated by core::gpu_pref_hives.
     fn reg_root_key<'a>(hive_name: &'a str, key: &'a str) -> (HKEY, std::borrow::Cow<'a, str>) {
-        if hive_name.len() > 4 && hive_name[..4].eq_ignore_ascii_case("HKU\\") {
+        if hive_name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("HKU\\"))
+        {
             (
                 HKEY_USERS,
                 std::borrow::Cow::Owned(format!("{}\\{key}", &hive_name[4..])),
@@ -1912,7 +2165,7 @@ mod win {
                 return out;
             }
             for i in 0..512u32 {
-                let mut buf = [0u16; 512];
+                let mut buf = vec![0u16; 16384];
                 let mut len = buf.len() as u32;
                 if RegEnumValueW(
                     h,
@@ -2983,6 +3236,9 @@ mod win {
             discovered_apps,
             discharge_watts,
             charge_watts,
+            // Not detected yet: the UI sets this from the detection
+            // result when it lands; Unknown until then.
+            current_mode: CurrentMode::Unknown,
             notes,
         }
     }
@@ -5835,7 +6091,7 @@ mod win {
             let mut path_buf: Vec<DISPLAYCONFIG_PATH_INFO> =
                 vec![std::mem::zeroed(); paths as usize];
             let mut mode_buf: Vec<DISPLAYCONFIG_MODE_INFO> =
-                vec![std::mem::zeroed(); modes as usize];
+                vec![std::mem::zeroed(); (modes as usize).max(1)];
             if QueryDisplayConfig(
                 QDC_ONLY_ACTIVE_PATHS,
                 &mut paths,
@@ -7022,6 +7278,117 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_removes_only_foreign_pid_temps() {
+        let dir = scratch("stale-temps");
+        let own = std::process::id();
+        let foreign = own.wrapping_add(1);
+        // Orphan from a dead earlier copy: goes.
+        std::fs::write(dir.join(format!("config.toml.tmp-{foreign}-0")), b"x").unwrap();
+        std::fs::write(dir.join(format!("state.json.tmp-{foreign}-3")), b"x").unwrap();
+        // This process may still be writing it: stays.
+        std::fs::write(dir.join(format!("config.toml.tmp-{own}-0")), b"x").unwrap();
+        // Not our temp shape at all: stays.
+        std::fs::write(dir.join("config.toml.tmp-abc-0"), b"x").unwrap();
+        std::fs::write(dir.join("config.toml"), b"x").unwrap();
+        // A user file matching the temp shape is not ours: stays.
+        std::fs::write(dir.join(format!("notes.tmp-{foreign}-1")), b"x").unwrap();
+        // A directory wearing a temp name is never removed.
+        std::fs::create_dir(dir.join(format!("x.tmp-{foreign}-0"))).unwrap();
+        assert_eq!(cleanup_stale_atomic_temps(&dir), 2);
+        assert_eq!(
+            leftovers(&dir),
+            [
+                "config.toml".to_string(),
+                format!("config.toml.tmp-{own}-0"),
+                "config.toml.tmp-abc-0".to_string(),
+                format!("notes.tmp-{foreign}-1"),
+                format!("x.tmp-{foreign}-0"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_bad_path_never_overwrites_oldest_backup() {
+        let dir = scratch("bad-path-full");
+        let path = dir.join("config.toml");
+        let first = path.with_extension("toml.bad");
+        // Normal case: first free numbered slot.
+        assert_eq!(unique_bad_path(&path), first);
+        std::fs::write(&first, b"oldest").unwrap();
+        assert_eq!(unique_bad_path(&path), path.with_extension("toml.bad2"));
+        // All 999 numbered slots taken: the old code returned `first`,
+        // so the next broken config overwrote the oldest backup.
+        for n in 2..1000 {
+            std::fs::write(path.with_extension(format!("toml.bad{n}")), b"x").unwrap();
+        }
+        let unique = unique_bad_path(&path);
+        assert_ne!(unique, first);
+        assert!(!unique.exists());
+        // A second exhausted call is still a fresh name.
+        std::fs::write(&unique, b"x").unwrap();
+        let unique2 = unique_bad_path(&path);
+        assert_ne!(unique2, unique);
+        assert_ne!(unique2, first);
+        assert!(!unique2.exists());
+        // The oldest backup survived untouched.
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "oldest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_backup_copies_config_and_keeps_earlier_backup() {
+        let dir = scratch("reset-backup");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "custom = true").unwrap();
+        // First reset backup: the original content, original untouched.
+        let first = backup_config_file(&path).unwrap().unwrap();
+        assert_eq!(first, path.with_extension("toml.bak"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "custom = true");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom = true");
+        // Second reset: the earlier backup survives, numbered slot used.
+        let second = backup_config_file(&path).unwrap().unwrap();
+        assert_eq!(second, path.with_extension("toml.bak2"));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "custom = true");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "custom = true");
+        // No config file yet (fresh install): nothing to back up, no error.
+        let missing = dir.join("other.toml");
+        assert_eq!(backup_config_file(&missing).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_sibling_bad_never_overwrites_oldest_backup() {
+        let dir = scratch("sibling-bad-full");
+        let path = dir.join("state.json");
+        let first = path.with_file_name("state.json.bad");
+        // Normal case: first free numbered slot.
+        assert_eq!(unique_sibling_bad(&path), first);
+        std::fs::write(&first, b"oldest").unwrap();
+        assert_eq!(
+            unique_sibling_bad(&path),
+            path.with_file_name("state.json.bad2")
+        );
+        // All 999 numbered slots taken: the old code returned `first`,
+        // so the next broken state overwrote the oldest backup.
+        for n in 2..1000 {
+            std::fs::write(path.with_file_name(format!("state.json.bad{n}")), b"x").unwrap();
+        }
+        let unique = unique_sibling_bad(&path);
+        assert_ne!(unique, first);
+        assert!(!unique.exists());
+        // A second exhausted call is still a fresh name.
+        std::fs::write(&unique, b"x").unwrap();
+        let unique2 = unique_sibling_bad(&path);
+        assert_ne!(unique2, unique);
+        assert_ne!(unique2, first);
+        assert!(!unique2.exists());
+        // The oldest backup survived untouched.
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "oldest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn publish_retry_only_on_transient_locks() {
         assert!(publish_retryable(5));
         assert!(publish_retryable(32));
@@ -7087,6 +7454,37 @@ mod tests {
         assert_eq!(again.last_mode.as_deref(), Some("Efficient"));
         assert!(notes.is_empty(), "{notes:?}");
         assert!(!dir.join("state.json.bad3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn unreadable_stable_state_is_healed_from_partially_readable_legacy() {
+        // Gap: the clean-legacy branch heals an unreadable stable file,
+        // but the partially-readable-legacy branch returned without
+        // touching it — so every launch copied another .bad beside the
+        // stable file and the stable copy never healed.
+        let dir = scratch("state-heal-partial");
+        let legacy = scratch("state-legacy-partial");
+        std::fs::write(dir.join("state.json"), "not json").unwrap();
+        std::fs::write(
+            legacy.join("state.json"),
+            r#"{"last_mode":"Efficient","theme":7}"#,
+        )
+        .unwrap();
+        let (state, notes) = load_state_from(&[dir.clone(), legacy.clone()]);
+        assert_eq!(state.last_mode.as_deref(), Some("Efficient"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("repaired from the readable older copy")),
+            "{notes:?}"
+        );
+        // Stable file now holds the salvaged state, not the garbage.
+        let (again, notes) = load_state_from(&[dir.clone(), legacy.clone()]);
+        assert_eq!(again.last_mode.as_deref(), Some("Efficient"));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!dir.join("state.json.bad2").exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&legacy);
     }

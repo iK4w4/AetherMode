@@ -201,6 +201,9 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
     let mut spans: Vec<NoteSpan> = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
+    // Char before the current position, for the emphasis boundary
+    // rule below: a mark inside a word is literal text.
+    let mut prev: Option<char> = None;
     while !rest.is_empty() {
         let mut consumed = false;
         if let Some(after) = rest.strip_prefix("**") {
@@ -212,6 +215,7 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
                         code: false,
                     });
                 }
+                prev = after[..end].chars().last();
                 spans.push(NoteSpan {
                     text: after[..end].to_string(),
                     bold: true,
@@ -229,6 +233,7 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
                         code: false,
                     });
                 }
+                prev = after[..end].chars().last();
                 spans.push(NoteSpan {
                     text: after[..end].to_string(),
                     bold: false,
@@ -240,6 +245,7 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
         } else if rest.starts_with('[') {
             if let Some(close) = rest.find("](") {
                 if let Some(end) = rest[close + 2..].find(')') {
+                    prev = rest[1..close].chars().last();
                     plain.push_str(&rest[1..close]);
                     rest = &rest[close + 2 + end + 1..];
                     consumed = true;
@@ -248,10 +254,26 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
         } else if rest.starts_with('*') || rest.starts_with('_') {
             let mark = rest.chars().next().unwrap();
             let after = &rest[mark.len_utf8()..];
-            if !after.starts_with(mark) {
+            // Emphasis opens only at a word boundary (start, space
+            // or punctuation before the mark) and only when the
+            // inner text neither starts nor ends with whitespace.
+            // That strips multi-word *italic* / _italic_ while
+            // leaving snake_case, 2*3*4 and "2 * 3 * 4" literal:
+            // the old rule (no whitespace inside at all) left
+            // "*two words*" on screen with its asterisks, and
+            // ate the first _ of snake_case.
+            let boundary = prev.is_none_or(|c| !c.is_alphanumeric());
+            if boundary
+                && !after.starts_with(mark)
+                && !after.is_empty()
+                && !after.chars().next().unwrap().is_whitespace()
+            {
                 if let Some(end) = after.find(mark).filter(|&e| e > 0) {
                     let inner = &after[..end];
-                    if !inner.contains(char::is_whitespace) {
+                    if !inner.starts_with(char::is_whitespace)
+                        && !inner.ends_with(char::is_whitespace)
+                    {
+                        prev = inner.chars().last();
                         plain.push_str(inner);
                         rest = &after[end + mark.len_utf8()..];
                         consumed = true;
@@ -261,6 +283,7 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
         }
         if !consumed {
             let ch = rest.chars().next().unwrap();
+            prev = Some(ch);
             plain.push(ch);
             rest = &rest[ch.len_utf8()..];
         }
@@ -326,9 +349,12 @@ pub fn parse_notes(notes: &str) -> Vec<NoteBlock> {
 
 // --- Notification policy ---
 // Ask once per version with a banner; after Later, that version only
-// keeps the quiet About badge. A newer version banners again. With
-// update checks off there is no nag at all, unless the user just
-// asked by hand (manual check), which always answers.
+// keeps the quiet About badge. A newer version banners again. A
+// release older than the dismissed version never banners: a yanked
+// release or a stale feed serving an older tag is not a new update,
+// and the user already said Later to something newer. With update
+// checks off there is no nag at all, unless the user just asked by
+// hand (manual check), which always answers.
 
 pub fn update_banner_visible(
     release_version: Option<&str>,
@@ -339,8 +365,20 @@ pub fn update_banner_visible(
     let Some(version) = release_version else {
         return false;
     };
-    if version == dismissed_version {
-        return false;
+    if !dismissed_version.is_empty() {
+        match version_cmp(version, dismissed_version) {
+            // Same version, or an older one than the user already
+            // dismissed: no banner, manual check included.
+            Some(Ordering::Less) | Some(Ordering::Equal) => return false,
+            Some(Ordering::Greater) => {}
+            // Unparseable tags fall back to the plain string
+            // comparison, so a weird tag never silences a real update.
+            None => {
+                if version == dismissed_version {
+                    return false;
+                }
+            }
+        }
     }
     checks_enabled || found_manually
 }
@@ -474,9 +512,11 @@ pub fn read_small_text(path: &Path, cap: usize) -> Option<String> {
 
 /// Write a marker file without following a pre-planted symlink:
 /// a link at the marker path is removed first, then the file is
-/// created exclusively or truncated only when it is a regular file.
+/// published atomically (temp + fsync + rename), so a power cut
+/// can never leave a truncated marker behind — the old in-place
+/// truncate-then-write is exactly what left the corrupt markers
+/// run 21 had to recover from. A non-file at the path is refused.
 fn write_marker(path: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             std::fs::remove_file(path)
@@ -485,14 +525,7 @@ fn write_marker(path: &Path, text: &str) -> Result<(), String> {
             return Err(format!("marker path {} is not a file", path.display()));
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| format!("could not write marker {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+    crate::platform::write_atomic(path, text)
         .map_err(|e| format!("could not write marker {}: {e}", path.display()))
 }
 
@@ -592,6 +625,82 @@ fn cleanup_old_exe_at(exe: &Path) {
     }
 }
 
+/// Minimum age of a staged update file before the startup sweep
+/// removes it: an hour, so a download still running in another copy
+/// (or a pid reused since the crash) is never mistaken for a dead one.
+pub const STAGED_UPDATE_MIN_AGE_SECS: u64 = 3600;
+
+/// Delete staged update exes left behind by a crashed or killed
+/// update: `download_and_install_progress` writes
+/// `AetherMode-update/AetherMode-new-<pid>-<n>.exe` and only removes
+/// it on the success path, so an interrupted update leaves a
+/// multi-MB exe beside the user's exe forever, one per attempt.
+/// Swept on the first rendered frame, next to the `.old` cleanup.
+pub fn cleanup_stale_staged_updates() {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_stale_staged_updates_at(
+            &exe,
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(STAGED_UPDATE_MIN_AGE_SECS),
+        );
+    }
+}
+
+fn cleanup_stale_staged_updates_at(
+    exe: &Path,
+    now: std::time::SystemTime,
+    min_age: std::time::Duration,
+) {
+    let Some(dir) = exe.parent().map(|p| p.join("AetherMode-update")) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let own_pid = std::process::id() as u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // Exact staged pattern only: anything else in that folder
+        // is a user file and is never touched.
+        let Some(rest) = name.strip_prefix("AetherMode-new-") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_suffix(".exe") else {
+            continue;
+        };
+        let mut parts = rest.split('-');
+        let (Some(pid_s), Some(n_s), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(_n)) = (pid_s.parse::<u64>(), n_s.parse::<u64>()) else {
+            continue;
+        };
+        // Never our own process's file: a download in this process
+        // cannot exist at first frame, but a second copy's can.
+        if pid == own_pid {
+            continue;
+        }
+        // Only aged files: a fresh file may belong to a download
+        // still running in another copy, and a future mtime (clock
+        // skew, planted file) is never treated as old.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if !now.duration_since(mtime).is_ok_and(|age| age >= min_age) {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+    // Empty afterwards: take the folder too, best effort.
+    let _ = std::fs::remove_dir(&dir);
+}
+
 // --- Update relaunch: pending marker + rollback ---
 // Sequence: old copy downloads, verifies, swaps exe (old -> .old,
 // new -> exe), writes this marker, spawns the new exe with
@@ -635,11 +744,38 @@ fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
     Some((version, attempts, confirmed))
 }
 
+/// The marker file starts with our prefix but the rest does not
+/// parse: an old marker truncated mid-write by the pre-atomic
+/// `write_marker` (or a cut while an older build wrote one) leaves
+/// exactly this behind, and it must not be mistaken for "no marker":
+/// that would silently disable the rollback safety net.
+fn pending_marker_is_ours(exe: &Path) -> bool {
+    read_small_text(&pending_marker_path(exe), 1024)
+        .and_then(|text| text.lines().next().map(|l| l.trim().to_string()))
+        .is_some_and(|first| first == "aethermode update pending")
+}
+
 /// Called once per launch before the UI starts. Returns true when
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
 pub fn update_launch_attempt(exe: &Path) -> bool {
     let Some((version, attempts, confirmed)) = read_pending_marker(exe) else {
+        if pending_marker_is_ours(exe) {
+            // Our marker, but truncated or garbled (cut mid-write):
+            // roll back if there is a previous exe to go back to,
+            // else clear the stale marker instead of leaving it
+            // forever. A failed rollback keeps the marker so the
+            // next launch retries it.
+            if rollback_to_old(exe) {
+                return true;
+            }
+            if !old_exe_path(exe).exists()
+                || !read_small_text(&old_marker_path(exe), 1024)
+                    .is_some_and(|text| text.trim() == "aethermode update")
+            {
+                let _ = std::fs::remove_file(pending_marker_path(exe));
+            }
+        }
         return false;
     };
     if confirmed {
@@ -648,7 +784,7 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
         let _ = std::fs::remove_file(pending_marker_path(exe));
         return false;
     }
-    let attempts = attempts + 1;
+    let attempts = attempts.saturating_add(1);
     if attempts > MAX_UPDATE_ATTEMPTS
         && (!old_exe_path(exe).exists()
             || !read_small_text(&old_marker_path(exe), 1024)
@@ -682,7 +818,12 @@ pub fn rollback_to_old(exe: &Path) -> bool {
     }
     // Keep the failed exe beside the restored one, under the first
     // free .failed name: an existing .failed file is never deleted
-    // blind, it may be the user's own copy.
+    // blind, it may be the user's own copy. Once all 999 numbered
+    // slots are taken the loop ends on a name that still exists, and
+    // renaming onto it would fail on Windows (or silently overwrite
+    // it elsewhere) and abort the whole rollback, leaving the broken
+    // new exe in place — so the exhausted case falls back to a
+    // pid+timestamp name that cannot collide with any numbered slot.
     let failed = {
         let mut candidate = exe.as_os_str().to_os_string();
         candidate.push(".failed");
@@ -693,6 +834,22 @@ pub fn rollback_to_old(exe: &Path) -> bool {
             candidate.push(format!(".failed{n}"));
             path = PathBuf::from(candidate);
             n += 1;
+        }
+        if path.exists() {
+            let mut n = 0u32;
+            loop {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let mut candidate = exe.as_os_str().to_os_string();
+                candidate.push(format!(".failed-{}-{nanos}-{n}", std::process::id()));
+                path = PathBuf::from(candidate);
+                if !path.exists() {
+                    break;
+                }
+                n += 1;
+            }
         }
         path
     };
@@ -716,6 +873,7 @@ pub fn confirm_update_started() {
         confirm_update_started_at(&exe);
     }
     cleanup_old_exe();
+    cleanup_stale_staged_updates();
 }
 
 fn confirm_update_started_at(exe: &Path) {
@@ -759,6 +917,21 @@ pub fn download_and_install_progress(
     let asset = release.asset.as_ref().ok_or(
         "this release has no AetherMode.exe asset to install; use View release to download it by hand",
     )?;
+    // Fail before any bytes move: a missing digest or an
+    // implausible size is knowable from the release data, and a
+    // full download wasted on a slow link is not.
+    if asset.sha256.as_deref().is_none_or(|d| d.len() != 64) {
+        return Err(
+            "this release asset carries no SHA-256 digest, so it cannot be installed safely; use View release to download it by hand"
+                .into(),
+        );
+    }
+    if asset.size == 0 || asset.size > 64 * 1024 * 1024 {
+        return Err(format!(
+            "this release asset size ({} bytes) is not plausible for AetherMode.exe; nothing was downloaded",
+            asset.size
+        ));
+    }
     let total = asset.size;
     progress(UpdateProgress::Downloading { done: 0, total });
     let bytes = https_get(&asset.url, 64 * 1024 * 1024, total, &mut |done, total| {
@@ -821,6 +994,41 @@ pub fn download_and_install_progress(
     Ok(exe)
 }
 
+/// Resolve a redirect `Location` against the current update URL.
+/// Absolute https URLs pass through unchanged; absolute and relative
+/// paths resolve against the current host and directory. Anything
+/// else — http downgrades, scheme-relative URLs, `..` escapes, empty
+/// values — is refused. The result is always re-checked with
+/// `update_url_allowed` before any request is made.
+pub fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() || location.contains("..") {
+        return None;
+    }
+    if let Some(rest) = location.strip_prefix("https://") {
+        if !rest.is_empty() && !rest.contains([' ', '\t', '\r', '\n']) {
+            return Some(location.to_string());
+        }
+        return None;
+    }
+    if location.starts_with("http://") || location.starts_with("//") {
+        return None;
+    }
+    let base = current.strip_prefix("https://")?;
+    let host = base.split('/').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        return Some(format!("https://{host}/{path}"));
+    }
+    let dir = match base.rfind('/') {
+        Some(i) => &base[..=i],
+        None => base,
+    };
+    Some(format!("https://{dir}{location}"))
+}
+
 #[cfg(windows)]
 fn https_get(
     url: &str,
@@ -832,13 +1040,6 @@ fn https_get(
     if !update_url_allowed(url) {
         return Err("update URL host is not allowed".into());
     }
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("only https update URLs are allowed")?;
-    let (host, path) = match rest.split_once('/') {
-        Some((h, p)) => (h, format!("/{p}")),
-        None => (rest, "/".to_string()),
-    };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     unsafe {
         let session = WinHttpOpen(
@@ -852,82 +1053,169 @@ fn https_get(
             return Err("update check could not start (WinHTTP)".into());
         }
         WinHttpSetTimeouts(session, 5000, 5000, 10000, 30000);
-        let connect = WinHttpConnect(session, wide(host).as_ptr(), 443, 0);
-        if connect.is_null() {
-            WinHttpCloseHandle(session);
-            return Err("update check could not connect".into());
-        }
-        let request = WinHttpOpenRequest(
-            connect,
-            wide("GET").as_ptr(),
-            wide(&path).as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if request.is_null() {
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-            return Err("update check could not open request".into());
-        }
-        let headers =
-            wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
-        let sent = WinHttpSendRequest(
-            request,
-            headers.as_ptr(),
-            u32::MAX, // WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH sentinel for headers = -1
-            std::ptr::null(),
-            0,
-            0,
-            0,
-        );
-        let result = (|| -> Result<Vec<u8>, String> {
-            if sent == 0 || WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
-                return Err("no answer from GitHub (offline?)".into());
+        let mut current = url.to_string();
+        let mut result: Result<Vec<u8>, String> = Err("too many update redirects".into());
+        // At most 5 redirect hops: GitHub's release download is one
+        // (github.com -> objects.githubusercontent.com). Every hop is
+        // re-validated against the host allowlist, so a redirect can
+        // never smuggle the installer to a host the release data
+        // itself could not name.
+        for _hop in 0..=5 {
+            if !update_url_allowed(&current) {
+                result = Err("update redirect host is not allowed".into());
+                break;
             }
-            let mut status: u32 = 0;
-            let mut len = 4u32;
-            WinHttpQueryHeaders(
-                request,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                &mut status as *mut u32 as *mut std::ffi::c_void,
-                &mut len,
-                std::ptr::null_mut(),
-            );
-            if status == 404 {
-                return Err("no GitHub release found yet".into());
-            }
-            if !(200..300).contains(&status) {
-                return Err(format!("GitHub answered HTTP {status}"));
-            }
-            let mut out = Vec::new();
-            let mut buf = [0u8; 16384];
-            loop {
-                let mut read: u32 = 0;
-                if WinHttpReadData(
-                    request,
-                    buf.as_mut_ptr() as *mut std::ffi::c_void,
-                    buf.len() as u32,
-                    &mut read,
-                ) == 0
-                {
-                    return Err("download interrupted".into());
-                }
-                if read == 0 {
+            let rest = match current.strip_prefix("https://") {
+                Some(r) => r,
+                None => {
+                    result = Err("only https update URLs are allowed".into());
                     break;
                 }
-                out.extend_from_slice(&buf[..read as usize]);
-                progress(out.len() as u64, expected_total);
-                if out.len() > max_bytes {
-                    return Err("download larger than allowed".into());
-                }
+            };
+            let (host, path) = match rest.split_once('/') {
+                Some((h, p)) => (h, format!("/{p}")),
+                None => (rest, "/".to_string()),
+            };
+            let connect = WinHttpConnect(session, wide(host).as_ptr(), 443, 0);
+            if connect.is_null() {
+                result = Err("update check could not connect".into());
+                break;
             }
-            Ok(out)
-        })();
-        WinHttpCloseHandle(request);
-        WinHttpCloseHandle(connect);
+            let request = WinHttpOpenRequest(
+                connect,
+                wide("GET").as_ptr(),
+                wide(&path).as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if request.is_null() {
+                WinHttpCloseHandle(connect);
+                result = Err("update check could not open request".into());
+                break;
+            }
+            // Never follow redirects automatically: the default
+            // policy follows any https->https hop, so a 302 from an
+            // allowlisted host to anywhere else would be followed
+            // without re-checking the host allowlist.
+            let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if WinHttpSetOption(
+                request,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                &policy as *const u32 as *const std::ffi::c_void,
+                4,
+            ) == 0
+            {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+                result = Err("update check could not disable automatic redirects".into());
+                break;
+            }
+            let headers =
+                wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+            let sent = WinHttpSendRequest(
+                request,
+                headers.as_ptr(),
+                u32::MAX, // WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH sentinel for headers = -1
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            );
+            let hop_result = (|| -> Result<Result<Vec<u8>, String>, String> {
+                if sent == 0 || WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+                    return Err("no answer from GitHub (offline?)".into());
+                }
+                let mut status: u32 = 0;
+                let mut len = 4u32;
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    std::ptr::null(),
+                    &mut status as *mut u32 as *mut std::ffi::c_void,
+                    &mut len,
+                    std::ptr::null_mut(),
+                );
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    // Read the Location header, if any.
+                    let mut loc_len = 0u32;
+                    WinHttpQueryHeaders(
+                        request,
+                        WINHTTP_QUERY_LOCATION,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        &mut loc_len,
+                        std::ptr::null_mut(),
+                    );
+                    let mut buf = vec![0u16; (loc_len as usize / 2).max(1)];
+                    let mut got = loc_len;
+                    let ok = WinHttpQueryHeaders(
+                        request,
+                        WINHTTP_QUERY_LOCATION,
+                        std::ptr::null(),
+                        buf.as_mut_ptr() as *mut std::ffi::c_void,
+                        &mut got,
+                        std::ptr::null_mut(),
+                    );
+                    let location = if ok != 0 {
+                        let n = (got as usize / 2).saturating_sub(1);
+                        String::from_utf16_lossy(&buf[..n.min(buf.len())])
+                    } else {
+                        String::new()
+                    };
+                    return Ok(Err(location));
+                }
+                if status == 404 {
+                    return Err("no GitHub release found yet".into());
+                }
+                if !(200..300).contains(&status) {
+                    return Err(format!("GitHub answered HTTP {status}"));
+                }
+                let mut out = Vec::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    let mut read: u32 = 0;
+                    if WinHttpReadData(
+                        request,
+                        buf.as_mut_ptr() as *mut std::ffi::c_void,
+                        buf.len() as u32,
+                        &mut read,
+                    ) == 0
+                    {
+                        return Err("download interrupted".into());
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
+                    progress(out.len() as u64, expected_total);
+                    if out.len() > max_bytes {
+                        return Err("download larger than allowed".into());
+                    }
+                }
+                Ok(Ok(out))
+            })();
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            match hop_result {
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+                Ok(Ok(bytes)) => {
+                    result = Ok(bytes);
+                    break;
+                }
+                Ok(Err(location)) => match resolve_redirect_url(&current, &location) {
+                    Some(next) => current = next,
+                    None => {
+                        result = Err("update redirect refused".into());
+                        break;
+                    }
+                },
+            }
+        }
         WinHttpCloseHandle(session);
         result
     }
@@ -984,6 +1272,20 @@ mod tests {
     }
 
     #[test]
+    fn release_notes_are_capped_before_render() {
+        // 0.3.3 fix: an unbounded release body overflowed the About
+        // card. The cap lives in parse_release_json, so prove it here
+        // — a regression dropping the take(12000) must fail a test.
+        let long_body = "x".repeat(20000);
+        let text = format!(r#"{{"tag_name":"v0.3.3","body":"{long_body}","assets":[]}}"#);
+        let r = parse_release_json(&text).unwrap();
+        assert_eq!(r.notes.chars().count(), 12000);
+        assert!(r.notes.chars().all(|c| c == 'x'));
+        let short = r#"{"tag_name":"v0.3.3","body":"short notes","assets":[]}"#;
+        assert_eq!(parse_release_json(short).unwrap().notes, "short notes");
+    }
+
+    #[test]
     fn sha256_vectors() {
         assert_eq!(
             sha256_hex(b""),
@@ -1020,6 +1322,35 @@ mod tests {
     }
 
     #[test]
+    fn redirect_resolves_github_cdn_and_refuses_the_rest() {
+        let current = "https://github.com/iK4w4/AetherMode/releases/download/v0.3.3/AetherMode.exe";
+        // The real GitHub hop: github.com -> objects.githubusercontent.com.
+        assert_eq!(
+            resolve_redirect_url(
+                current,
+                "https://objects.githubusercontent.com/abc/AetherMode.exe"
+            )
+            .as_deref(),
+            Some("https://objects.githubusercontent.com/abc/AetherMode.exe")
+        );
+        // Absolute and relative paths stay on the same host.
+        assert_eq!(
+            resolve_redirect_url(current, "/other/AetherMode.exe").as_deref(),
+            Some("https://github.com/other/AetherMode.exe")
+        );
+        assert_eq!(
+            resolve_redirect_url(current, "AetherMode.exe").as_deref(),
+            Some("https://github.com/iK4w4/AetherMode/releases/download/v0.3.3/AetherMode.exe")
+        );
+        // Downgrades, scheme-relative, escapes and empties are refused.
+        assert!(resolve_redirect_url(current, "http://github.com/x").is_none());
+        assert!(resolve_redirect_url(current, "//evil.invalid/x").is_none());
+        assert!(resolve_redirect_url(current, "../x").is_none());
+        assert!(resolve_redirect_url(current, "").is_none());
+        assert!(resolve_redirect_url(current, "   ").is_none());
+    }
+
+    #[test]
     fn notes_render_without_raw_markdown() {
         let notes = "## What's different since 0.2.0\n\n### Added\n\n- **152 settings** — each with a reason,\n  wrapped onto a second line.\n- See [Releases](https://github.com/x) and `code` and *plain*.\n\n### Fixed\n\n- **GPU counted** — in game.\n";
         let blocks = parse_notes(notes);
@@ -1051,6 +1382,28 @@ mod tests {
     }
 
     #[test]
+    fn multiword_italic_strips_snake_case_stays() {
+        let joined = |s: &str| {
+            parse_note_spans(s)
+                .into_iter()
+                .map(|sp| sp.text)
+                .collect::<String>()
+        };
+        // Multi-word italic degrades to plain text, no asterisks.
+        assert_eq!(joined("a *two words* here"), "a two words here");
+        assert_eq!(joined("a _two words_ here"), "a two words here");
+        // Single-word italic still strips.
+        assert_eq!(joined("a *plain* here"), "a plain here");
+        // Marks inside words / math stay literal.
+        assert_eq!(joined("snake_case_name"), "snake_case_name");
+        assert_eq!(joined("2*3*4"), "2*3*4");
+        assert_eq!(joined("2 * 3 * 4"), "2 * 3 * 4");
+        // Unclosed or space-flanked marks stay literal.
+        assert_eq!(joined("a *never closed"), "a *never closed");
+        assert_eq!(joined("a * not italic * b"), "a * not italic * b");
+    }
+
+    #[test]
     fn banner_asks_once_per_version_badge_stays() {
         // New version, checks on: banner.
         assert!(update_banner_visible(Some("0.3.1"), "", true, false));
@@ -1059,6 +1412,36 @@ mod tests {
         assert!(update_badge_visible(Some("0.3.1")));
         // Newer than dismissed: banner again.
         assert!(update_banner_visible(Some("0.3.2"), "0.3.1", true, false));
+        // Dismissed a newer version, feed serves an older one (yanked
+        // release / stale cache): no banner for a downgrade, manual
+        // check included — the user already said Later to newer.
+        assert!(!update_banner_visible(Some("0.3.3"), "0.3.4", true, false));
+        assert!(!update_banner_visible(Some("0.3.3"), "0.3.4", false, true));
+        // A pre-release sorts before the plain release it was cut
+        // from, so it never re-banners after the plain one was
+        // dismissed — and the plain release still banners after its
+        // pre-release was dismissed.
+        assert!(!update_banner_visible(
+            Some("0.3.1-beta"),
+            "0.3.1",
+            true,
+            false
+        ));
+        assert!(update_banner_visible(
+            Some("0.3.1"),
+            "0.3.1-beta",
+            true,
+            false
+        ));
+        // Unparseable tags fall back to string comparison: a real
+        // update is never silenced by a weird tag.
+        assert!(update_banner_visible(Some("nightly"), "0.3.1", true, false));
+        assert!(!update_banner_visible(
+            Some("nightly"),
+            "nightly",
+            true,
+            false
+        ));
         // Checks off: no nag; manual find still answers.
         assert!(!update_banner_visible(Some("0.3.1"), "", false, false));
         assert!(update_banner_visible(Some("0.3.1"), "", false, true));
@@ -1094,6 +1477,128 @@ mod tests {
     }
 
     #[test]
+    fn maxed_attempt_counter_still_rolls_back() {
+        // The counter comes from a marker file, so it can hold
+        // u32::MAX (garbled write, planted file). A plain `+ 1`
+        // panics in debug and wraps to 0 in release, resetting the
+        // counter so a broken update retries forever instead of
+        // rolling back after 3 failed starts.
+        let dir = std::env::temp_dir().join(format!("aethermode-max-pend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
+        std::fs::write(
+            pending_marker_path(&exe),
+            format!("aethermode update pending\n0.3.3\n{}\n", u32::MAX),
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(
+            std::fs::read(dir.join("AetherMode.exe.failed")).unwrap(),
+            b"MZ-new"
+        );
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_marker_publishes_atomically() {
+        // The old truncate-then-write left truncated markers on a
+        // power cut (run 21 recovered them); the new write must
+        // publish whole or not at all, and a shorter rewrite must
+        // leave no residue of the longer previous content.
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-write-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("AetherMode.exe.update-pending");
+        write_marker(&marker, "aethermode update pending\n0.3.3\n0\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "aethermode update pending\n0.3.3\n0\n"
+        );
+        write_marker(&marker, "short\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "short\n");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp-")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_marker_never_follows_a_planted_symlink() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-marker-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, b"do not touch").unwrap();
+        let marker = dir.join("AetherMode.exe.update-pending");
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        write_marker(&marker, "aethermode update pending\n0.3.3\n0\n").unwrap();
+        assert!(!std::fs::symlink_metadata(&marker)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "aethermode update pending\n0.3.3\n0\n"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"do not touch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_pending_marker_still_rolls_back() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-corrupt-pend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        // Truncated marker (cut mid-write: no attempts line) with a
+        // valid previous exe: still rolls back, never silently
+        // disables the safety net.
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
+        std::fs::write(
+            pending_marker_path(&exe),
+            b"aethermode update pending\n0.3.1\n",
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(
+            std::fs::read(dir.join("AetherMode.exe.failed")).unwrap(),
+            b"MZ-new"
+        );
+        assert!(!pending_marker_path(&exe).exists());
+        // Garbled attempts with nothing to roll back to: the stale
+        // marker is cleared instead of lingering forever.
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(
+            pending_marker_path(&exe),
+            b"aethermode update pending\n0.3.1\nxx\n",
+        )
+        .unwrap();
+        assert!(!update_launch_attempt(&exe));
+        assert!(!pending_marker_path(&exe).exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        // A foreign marker is never ours: untouched, no rollback.
+        std::fs::write(pending_marker_path(&exe), b"someone else\n1\n").unwrap();
+        assert!(!update_launch_attempt(&exe));
+        assert!(pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replace_and_rollback() {
         let dir = std::env::temp_dir().join(format!("aethermode-upd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1109,6 +1614,80 @@ mod tests {
         assert!(replace_exe(&exe, &dir.join("missing.exe")).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_staged_updates_keeps_live_and_removes_dead() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-stale-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        let stage = dir.join("AetherMode-update");
+        std::fs::create_dir_all(&stage).unwrap();
+        let dead = stage.join("AetherMode-new-999999-0.exe");
+        let live = stage.join(format!("AetherMode-new-{}-0.exe", std::process::id()));
+        let fresh = stage.join("AetherMode-new-999998-0.exe");
+        let malformed = stage.join("AetherMode-new-abc-0.exe");
+        let foreign = stage.join("notes.txt");
+        std::fs::write(&dead, b"MZ-dead").unwrap();
+        std::fs::write(&live, b"MZ-live").unwrap();
+        std::fs::write(&fresh, b"MZ-fresh").unwrap();
+        std::fs::write(&malformed, b"MZ-malformed").unwrap();
+        std::fs::write(&foreign, b"keep me").unwrap();
+        let hour = std::time::Duration::from_secs(STAGED_UPDATE_MIN_AGE_SECS);
+        // Fresh sweep: nothing is old enough to remove.
+        cleanup_stale_staged_updates_at(&exe, std::time::SystemTime::now(), hour);
+        assert!(dead.exists());
+        assert!(live.exists());
+        assert!(fresh.exists());
+        // Two hours later: the dead file goes; our own pid, the
+        // malformed name and the foreign file stay. The fresh file
+        // is the same age as the dead one, so it goes too.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600);
+        cleanup_stale_staged_updates_at(&exe, later, hour);
+        assert!(!dead.exists());
+        assert!(!fresh.exists());
+        assert!(live.exists());
+        assert!(malformed.exists());
+        assert!(foreign.exists());
+        assert!(stage.exists());
+        // A file written just now is fresh at a near `now`, even
+        // though an older sweep already ran.
+        std::fs::write(&fresh, b"MZ-fresh").unwrap();
+        let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(30 * 60);
+        cleanup_stale_staged_updates_at(&exe, soon, hour);
+        assert!(fresh.exists());
+        assert!(stage.exists());
+        // Hours later the fresh file goes too, but the folder stays
+        // while our own pid's file and the malformed name remain.
+        std::fs::remove_file(&foreign).unwrap();
+        cleanup_stale_staged_updates_at(
+            &exe,
+            soon + std::time::Duration::from_secs(2 * 3600),
+            hour,
+        );
+        assert!(!fresh.exists());
+        assert!(live.exists());
+        assert!(malformed.exists());
+        assert!(stage.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder holding only a dead staged file is removed whole.
+        let dir2 = std::env::temp_dir().join(format!(
+            "aethermode-stale-stage-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let stage2 = dir2.join("AetherMode-update");
+        std::fs::create_dir_all(&stage2).unwrap();
+        std::fs::write(stage2.join("AetherMode-new-999999-0.exe"), b"MZ-dead").unwrap();
+        cleanup_stale_staged_updates_at(
+            &dir2.join("AetherMode.exe"),
+            std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600),
+            hour,
+        );
+        assert!(!stage2.exists());
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
@@ -1153,6 +1732,43 @@ mod tests {
             std::fs::read(dir.join("AetherMode.exe.failed2")).unwrap(),
             b"MZ-old"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_never_overwrites_when_all_failed_slots_taken() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-failed-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
+        // Fill every numbered .failed slot with sentinel content.
+        for n in 1..1000 {
+            let name = if n == 1 {
+                "AetherMode.exe.failed".to_string()
+            } else {
+                format!("AetherMode.exe.failed{n}")
+            };
+            std::fs::write(dir.join(name), b"sentinel").unwrap();
+        }
+        assert!(rollback_to_old(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        // No numbered slot was overwritten, and the failed exe
+        // landed under a fresh pid+timestamp name.
+        let mut kept = false;
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("AetherMode.exe.failed-") {
+                assert_eq!(std::fs::read(entry.path()).unwrap(), b"MZ-new");
+                kept = true;
+            } else if name.starts_with("AetherMode.exe.failed") {
+                assert_eq!(std::fs::read(entry.path()).unwrap(), b"sentinel");
+            }
+        }
+        assert!(kept);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

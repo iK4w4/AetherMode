@@ -762,7 +762,7 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette, reduced_motion: bool) {
     let mut scroll = egui::style::ScrollStyle::solid();
     scroll.bar_width = 6.0;
     scroll.bar_inner_margin = 3.0;
-    scroll.bar_outer_margin = 0.0;
+    scroll.bar_outer_margin = 7.0; // 6+3+7 = SCROLL_GUTTER exactly
     scroll.handle_min_length = 24.0;
     scroll.floating = false;
     style.spacing.scroll = scroll;
@@ -912,8 +912,8 @@ pub fn inset_surface(
 pub fn focus_ring(painter: &egui::Painter, rect: Rect, rounding: f32, focused: bool, p: &Palette) {
     if focused {
         painter.rect_stroke(
-            rect.expand(2.0),
-            rounding + 2.0,
+            rect.shrink(1.0),
+            (rounding - 1.0).max(0.0),
             Stroke::new(2.0_f32, p.accent_ring),
         );
     }
@@ -1759,7 +1759,13 @@ pub fn apply_button(
             clipped.rect_filled(fill, rounding, p.selected_bg);
         }
         let text = format!("{:.0}%  {}", f * 100.0, busy_label);
-        paint_centered(painter, rect.center(), &text, font_id(F::Sb, 15.0), p.text);
+        paint_centered(
+            &painter.with_clip_rect(rect.shrink2(Vec2::new(G3, 0.0))),
+            rect.center(),
+            &text,
+            font_id(F::Sb, 15.0),
+            p.text,
+        );
         return resp;
     }
     let down = enabled && resp.is_pointer_button_down_on();

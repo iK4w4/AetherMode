@@ -9,3 +9,6 @@
 Thumbs.db
 *.exe.old
 *.exe.old.marker
+*.exe.update-pending
+*.exe.failed*
+/AetherMode-update/

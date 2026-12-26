@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.4
+
+### Changed
+
+- **One right edge everywhere** — the scrollbar now allocates exactly the reserved gutter, so cards, header chips, status, log rows, diagnostics and release notes all end on the same line instead of drifting by up to 9 px per tab.
+- **Focus ring inside the control** — the keyboard focus outline paints inside the exact control instead of 2 px outside it into card padding.
+
+### Fixed
+
+- **Busy Apply label clipped** — a long apply step label can no longer paint past the Apply button edges.
+- **Diagnostics counts wrap** — the error, warning, info and healthy chips wrap to a second row at narrow widths and large text instead of clipping.
+- **Clean test data** — a personal username in a test fixture is replaced with a generic one.
+
 ## 0.3.3
 
 ### Fixed
@@ -9,6 +22,10 @@
 - **Log and diagnostics rows** — wrapped lines are measured with the real font at the exact painted width, rows end before the scrollbar gutter, and a long section summary elides instead of painting over its counts.
 - **Tile values stay inside** — a long hardware or gauge value shrinks, then elides at the floor size, a long tile detail grows its row instead of being cut at two lines, and fixed-width buttons and chips elide inside themselves instead of painting past their edges.
 - **Apps on GPU row alignment** — the app name, path and Remove button fill the card width exactly instead of running 4 px past its edge.
+- **Audit hardening** — a crafted snapshot hive can no longer panic validation, overlay schemes cannot be named as created plans, corrupt GPU-originals are capped and preserved before any save, non-text GPU preferences are never overwritten, clearing an app preserves a newer manual preference, temp cleanup only removes this app's own temps, long registry value names enumerate fully, and an empty display-mode buffer is never handed to Windows.
+- **Update pre-check** — a missing digest or implausible asset size fails before any download bytes move, and automatic redirects must be provably disabled or the update request stops.
+- **Caption and table wrap** — the low-battery Apply caption wraps inside the window, verified Intended and Actual columns are wider, log timestamps fit after an hour, list editors scroll inside a fixed height, About safety rules balance 3 and 3, and Low live speed repaints at its cadence instead of 10 fps.
+- **Notices and build floor** — egui default-font licenses are named, update artifacts are gitignored, the Rust 1.88 floor is declared, and CI builds with the locked dependency set.
 
 ## 0.3.2
 

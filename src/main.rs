@@ -9,6 +9,27 @@ mod platform;
 mod theme;
 mod update;
 
+// Hybrid-graphics opt-out (battery health/resource use): AetherMode is a
+// 2D dashboard rendered with OpenGL (eframe glow), and on an Optimus /
+// AMD switchable-graphics laptop the driver decides at process start
+// which GPU renders the app. With no signal from the app it can route
+// this OpenGL window to the discrete GPU, and the dashboard's 10 fps
+// repaint then keeps that GPU awake the whole time the window is open
+// — the app that promises "never wake dGPU" waking it itself, a prime
+// suspect for the ~42 W Efficient discharge against 8-10 W expected.
+// NVIDIA documents NvOptimusEnablement (Optimus Rendering Policies:
+// the driver reads the export at startup; 0 = integrated) and AMD
+// documents AmdPowerXpressRequestHighPerformance the same way (0 =
+// power saving). Both are 0 here, so the app renders on the integrated
+// GPU on hybrid machines; on a discrete-only desktop the exports are
+// ignored. Windows-only: the symbols do not exist on other targets.
+#[cfg(windows)]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 0;
+#[cfg(windows)]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 0;
+
 use core::*;
 use egui::Stroke;
 use egui_phosphor::regular as icons;
@@ -253,12 +274,13 @@ fn guide_visible(guide_done: bool, last_mode: Option<&str>, reshown: bool) -> bo
 
 /// Which step the guide marks current on each page: Scan is step one,
 /// the Dashboard mode cards and Apply button are steps two and three
-/// together, so the Dashboard marks step two and step three follows
-/// in the same view. Other pages carry no guide.
-fn guide_current_step(tab: Tab) -> Option<usize> {
+/// together, so the Dashboard marks step two until a card is picked,
+/// then step three — the pick is the only honest signal, the target
+/// defaults to Maximum without any click. Other pages carry no guide.
+fn guide_current_step(tab: Tab, target_picked: bool) -> Option<usize> {
     match tab {
         Tab::Scan => Some(0),
-        Tab::Dashboard => Some(1),
+        Tab::Dashboard => Some(if target_picked { 2 } else { 1 }),
         _ => None,
     }
 }
@@ -411,7 +433,7 @@ impl UpdatePhase {
 /// One rendered Live log row: a collapsible section header, or a line.
 /// Live log geometry: elapsed column, level chip, header and line
 /// heights. One source, so height math and painting cannot drift.
-const LOG_TIME_W: f32 = 40.0;
+const LOG_TIME_W: f32 = 56.0;
 const LOG_CHIP_W: f32 = 44.0;
 const LOG_HEADER_H: f32 = 28.0;
 
@@ -453,6 +475,11 @@ struct App {
     /// session-only, never persisted, cleared by Hide guide and by a
     /// verified apply.
     guide_reshown: bool,
+    /// A mode card was clicked this session: step two is done, so
+    /// step three (Apply) is the current one. Session-only, never
+    /// persisted — a fresh launch starts the guide at step two again
+    /// until a card is picked.
+    target_picked: bool,
     current: CurrentMode,
     cfg: Config,
     saved_cfg: Config,
@@ -657,6 +684,7 @@ impl App {
             first_detect_done: false,
             first_run,
             guide_reshown: false,
+            target_picked: false,
             current: CurrentMode::Unknown,
             saved_cfg: cfg.clone(),
             useful_text: list_to_text(&cfg.useful_startup_apps),
@@ -1909,7 +1937,22 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.update_rx = None;
                 if self.update_phase == UpdatePhase::Checking {
-                    self.update_phase = UpdatePhase::Idle;
+                    // The check thread died without answering (panic,
+                    // killed): a manual check must say so and stay
+                    // retryable, not slide back to Idle as if nothing
+                    // was asked. The startup check stays quiet by
+                    // design.
+                    if self.update_manual {
+                        self.update_phase =
+                            UpdatePhase::Failed("the update check stopped unexpectedly".into());
+                        self.push_log("Update check stopped unexpectedly.".into(), LogLevel::Error);
+                        self.toast(
+                            "Update check failed: the update check stopped unexpectedly".into(),
+                            false,
+                        );
+                    } else {
+                        self.update_phase = UpdatePhase::Idle;
+                    }
                 }
             }
             Err(TryRecvError::Empty) => {}
@@ -2110,12 +2153,23 @@ impl App {
                     spawned_new = self.rx.is_some();
                     break;
                 }
-                Ok(Msg::Detected(hw, current)) => {
+                Ok(Msg::Detected(mut hw, current)) => {
                     self.detecting = false;
                     self.current = current;
                     if !self.first_detect_done {
                         self.first_detect_done = true;
                         for line in hw.summary_lines() {
+                            self.push_log_group(line, LogLevel::Info, LogGroup::Scan);
+                        }
+                        if let Some(line) = discovered_apps_summary_line(
+                            &hw,
+                            match current {
+                                CurrentMode::Maximum => Some(Mode::Maximum),
+                                CurrentMode::Efficient => Some(Mode::Efficient),
+                                _ => None,
+                            },
+                            &self.cfg,
+                        ) {
                             self.push_log_group(line, LogLevel::Info, LogGroup::Scan);
                         }
                         if self.first_run {
@@ -2127,7 +2181,10 @@ impl App {
                         }
                     } else {
                         self.push_log(
-                            format!("Hardware re-detected. Current mode: {}.", current.label()),
+                            format!(
+                                "Hardware re-detected. Current mode: {}.",
+                                current_mode_display(current, &hw.active_plan)
+                            ),
                             LogLevel::Info,
                         );
                     }
@@ -2136,6 +2193,9 @@ impl App {
                     self.sensors.discharge_watts = hw.discharge_watts;
                     self.sensors.charge_watts = hw.charge_watts;
                     self.last_sensor_poll = None;
+                    // Diagnose reads this to flag a drifted mode plan;
+                    // without it the Mixed case is invisible to it.
+                    hw.current_mode = current;
                     self.hw = Some(*hw);
                     self.diag_dirty = true;
                 }
@@ -2151,6 +2211,14 @@ impl App {
                         self.push_log_group(line.clone(), level, LogGroup::Apply);
                     }
                     self.drift = lines;
+                    // The log and the verify table carry the detail, but
+                    // neither says the result at a glance: apply and
+                    // rollback both toast, a finished drift check did
+                    // not, so a user who clicked it and looked away
+                    // missed whether anything drifted.
+                    if let Some((text, ok)) = drift_toast(&self.drift) {
+                        self.toast(text, ok);
+                    }
                 }
                 Ok(Msg::RolledBack(result)) => {
                     self.has_backup_cache = None;
@@ -2804,6 +2872,9 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Text size applies to every frame, including the
+        // already-running window and modals.
+        ctx.set_pixels_per_point(self.cfg.text_scale_factor());
         if self.already_running {
             self.already_running_ui(ctx);
             return;
@@ -3602,15 +3673,11 @@ impl App {
                     (p.accent, "Scanning this machine...".to_string())
                 } else {
                     (
-                        p.success,
-                        format!(
-                            "Ready. Current mode: {}.{}",
-                            self.current.label(),
-                            match &self.hw {
-                                Some(h) if h.elevated => String::new(),
-                                Some(_) => " Not running as administrator.".to_string(),
-                                None => String::new(),
-                            }
+                        if self.hw.is_some() { p.success } else { p.danger },
+                        ready_status_text(
+                            self.current,
+                            self.hw.as_ref().map(|h| h.active_plan.as_str()),
+                            self.hw.as_ref().map(|h| h.elevated),
                         ),
                     )
                 };
@@ -3692,7 +3759,18 @@ impl App {
         let update_busy = self.update_phase.busy();
         let stale = match self.modal {
             Modal::MaxOnBattery => {
-                self.busy || update_busy || self.hw.as_ref().map(|h| h.on_ac) != Some(Some(false))
+                self.busy
+                    || update_busy
+                    || !self
+                        .hw
+                        .as_ref()
+                        .map(|h| {
+                            maximum_on_battery_confirm_needed(
+                                h.on_ac,
+                                h.machine_kind().is_portable(),
+                            )
+                        })
+                        .unwrap_or(false)
             }
             Modal::Rollback => self.busy || update_busy || !self.has_backup(),
             Modal::Reset | Modal::ReloadSettings => self.busy || update_busy,
@@ -3735,16 +3813,67 @@ impl App {
             ),
             Modal::Reset => (
                 "Reset settings to defaults?",
-                "All rules return to the safe defaults and are saved. Your current settings file is overwritten.".to_string(),
+                "All rules return to the safe defaults and are saved. Your current settings are backed up first.".to_string(),
                 "Reset settings",
                 BtnKind::DangerFilled,
             ),
-            Modal::MaxOnBattery => (
-                "Apply Maximum on battery?",
-                "This machine is not plugged in. Maximum keeps full boost, no parking and full brightness, so the battery will drain fast. Efficient is recommended on battery.".to_string(),
-                "Apply Maximum anyway",
-                BtnKind::Primary,
-            ),
+            Modal::MaxOnBattery => {
+                let hw = self.hw.as_ref();
+                let (title, body) =
+                    max_on_battery_dialog(hw.map(|h| h.on_ac).unwrap_or(None));
+                let mut body = body.to_string();
+                if let Some(h) = hw {
+                    let runtime = battery_runtime_minutes(
+                        h.battery_percent,
+                        h.battery_full_mwh,
+                        h.discharge_watts,
+                    );
+                    if let Some(note) = max_on_battery_charge_note(
+                        h.battery_percent,
+                        runtime,
+                        self.cfg.low_battery_warning_percent,
+                        h.discharge_watts,
+                        h.battery_full_mwh,
+                    ) {
+                        body.push_str(&note);
+                    } else if let Some(note) =
+                        max_on_battery_unread_charge_note(h.has_battery)
+                    {
+                        // Charge unread: the percent note is None, so
+                        // without this the dialog shows no charge
+                        // information at all and Maximum is confirmed
+                        // blind — the battery may be nearly dead.
+                        body.push_str(note);
+                    }
+                    if let Some(note) = max_on_battery_health_note(
+                        h.battery_percent,
+                        h.battery_health,
+                    ) {
+                        // A worn battery makes the percent in the
+                        // charge note misleading: 62% of a 55%-health
+                        // battery is only ~34% of a new one, so the
+                        // user judging time left by percent alone
+                        // overestimates it.
+                        body.push_str(&note);
+                    }
+                    if let Some(note) = max_on_battery_hibernate_note(
+                        h.hibernate_enabled,
+                        h.hiberfile_reduced,
+                    ) {
+                        // The rescue that saves open work at 5% is
+                        // provably absent: confirming Maximum — the
+                        // fastest drain — without knowing that risks
+                        // a hard power-off with unsaved work lost.
+                        body.push_str(note);
+                    }
+                }
+                (
+                    title,
+                    body,
+                    "Apply Maximum anyway",
+                    BtnKind::Primary,
+                )
+            }
             Modal::CloseBusy if !self.busy && self.update_phase.busy() => (
                 "Update still running",
                 "An update is downloading right now. Closing now cancels it; nothing is installed until the download verifies. Wait for it to finish, or close anyway.".to_string(),
@@ -3976,19 +4105,35 @@ impl App {
                 match modal {
                     Modal::Rollback => self.rollback_async(),
                     Modal::Reset => {
-                        self.cfg = Config::default();
-                        self.useful_text = list_to_text(&self.cfg.useful_startup_apps);
-                        self.junk_text = list_to_text(&self.cfg.junk_startup_apps);
-                        self.gpu_text = list_to_text(&self.cfg.high_performance_gpu_apps);
-                        match self.save_settings() {
-                            Ok(_) => {
-                                self.push_log(
-                                    "Settings reset to safe defaults.".into(),
-                                    LogLevel::Ok,
-                                );
-                                self.toast("Settings reset to defaults.".into(), true);
+                        // A misclicked Reset must not destroy the only
+                        // copy of the user's settings: back the current
+                        // file up first, and abort the reset when that
+                        // backup fails instead of overwriting blind.
+                        match platform::backup_config() {
+                            Ok(backup) => {
+                                self.cfg = Config::default();
+                                self.useful_text = list_to_text(&self.cfg.useful_startup_apps);
+                                self.junk_text = list_to_text(&self.cfg.junk_startup_apps);
+                                self.gpu_text = list_to_text(&self.cfg.high_performance_gpu_apps);
+                                match self.save_settings() {
+                                    Ok(_) => {
+                                        let msg = match &backup {
+                                            Some(path) => format!(
+                                                "Settings reset to safe defaults. Previous settings backed up to {}.",
+                                                path.display()
+                                            ),
+                                            None => "Settings reset to safe defaults."
+                                                .into(),
+                                        };
+                                        self.push_log(msg, LogLevel::Ok);
+                                        self.toast("Settings reset to defaults.".into(), true);
+                                    }
+                                    Err(e) => {
+                                        self.toast(format!("Reset could not be saved: {e}"), false)
+                                    }
+                                }
                             }
-                            Err(e) => self.toast(format!("Reset could not be saved: {e}"), false),
+                            Err(e) => self.toast(format!("Reset aborted: {e}"), false),
                         }
                     }
                     Modal::ReloadSettings => self.reload_settings_from_file(),
@@ -4025,7 +4170,7 @@ impl App {
     /// checked, the rest plain. Nothing here blocks the page: every
     /// control under it works exactly as it does without the guide.
     fn first_apply_guide(&mut self, ui: &mut egui::Ui) {
-        let Some(current) = guide_current_step(self.tab) else {
+        let Some(current) = guide_current_step(self.tab, self.target_picked) else {
             return;
         };
         if !guide_visible(
@@ -4117,7 +4262,8 @@ impl App {
                     ui.label(theme::rt(
                         match current {
                             0 => "Step 1 of 3: check this scan, then continue to the Dashboard.",
-                            _ => "Steps 2 and 3 of 3: pick a mode card below, then press Apply.",
+                            1 => "Steps 2 and 3 of 3: pick a mode card below, then press Apply.",
+                            _ => "Step 3 of 3: press Apply below — a backup is taken first, then the result is checked.",
                         },
                         F::Reg,
                         13.0,
@@ -4513,22 +4659,15 @@ impl App {
                         (Some(true), None) => "Plugged in".into(),
                         (Some(false), Some(h)) => format!("On battery · health {h}%"),
                         (Some(false), None) => "On battery".into(),
+                        (None, Some(h)) => format!("Power source unknown · health {h}%"),
                         _ => "Power source unknown".into(),
-                    } + &match battery_runtime_minutes(
+                    } + &battery_scan_estimate_suffix(
+                        hw.on_ac,
                         hw.battery_percent,
                         hw.battery_full_mwh,
-                        hw.discharge_watts.filter(|_| hw.on_ac == Some(false)),
-                    ) {
-                        Some(m) => format!(" · {}", battery_runtime_label(m)),
-                        None => String::new(),
-                    } + &match battery_charge_minutes(
-                        hw.battery_percent,
-                        hw.battery_full_mwh,
-                        hw.charge_watts.filter(|_| hw.on_ac == Some(true)),
-                    ) {
-                        Some(m) => format!(" · {}", battery_charge_label(m)),
-                        None => String::new(),
-                    } + &match (
+                        hw.discharge_watts,
+                        hw.charge_watts,
+                    ) + &match (
                         hw.battery_cycles,
                         hw.battery_design_mwh,
                         hw.battery_full_mwh,
@@ -4681,6 +4820,26 @@ impl App {
         };
         let chips = plan_chips(&hw.power_plans, active_plan.as_deref());
         let categories = app_category_counts(&hw.discovered_apps);
+        // Name each app's GPU assignment under the running mode, so the
+        // 42 W hunt can see whether Discord or a browser is pinned to
+        // the discrete GPU. No mode running, nothing written, or the
+        // user's own choice: the bare name, never a wrong assignment.
+        let app_gpu_mode = match self.current {
+            CurrentMode::Maximum => Some(Mode::Maximum),
+            CurrentMode::Efficient => Some(Mode::Efficient),
+            _ => None,
+        };
+        let app_gpu_chips: Vec<String> = hw
+            .discovered_apps
+            .iter()
+            .map(|app| match app_gpu_mode {
+                Some(mode) => match discovered_app_gpu_assignment(app, mode, &self.cfg, hw) {
+                    Some(gpu) => format!("{} · {gpu}", app.name),
+                    None => app.name.clone(),
+                },
+                None => app.name.clone(),
+            })
+            .collect();
         let bottom = |ui: &mut egui::Ui, left: bool, pad: f32| {
             if left {
                 theme::card_title(
@@ -4769,8 +4928,8 @@ impl App {
                     ui.add_space(G2);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
-                        for app in &hw.discovered_apps {
-                            theme::chip(ui, &p, None, &app.name);
+                        for label in &app_gpu_chips {
+                            theme::chip(ui, &p, None, label);
                         }
                     });
                     ui.add_space(G3);
@@ -5162,11 +5321,6 @@ impl App {
         let p = self.pal;
         let has_hw = self.hw.is_some();
         let elevated = self.hw.as_ref().map(|h| h.elevated).unwrap_or(false);
-        let on_battery = self
-            .hw
-            .as_ref()
-            .map(|h| h.on_ac == Some(false))
-            .unwrap_or(false);
         let portable = self
             .hw
             .as_ref()
@@ -5265,6 +5419,7 @@ impl App {
                         })))
             {
                 self.target = mode;
+                self.target_picked = true;
             }
             let painter = ui.painter();
             painter.rect_filled(
@@ -5369,7 +5524,8 @@ impl App {
             resp
         };
         if resp.clicked() {
-            if self.target == Mode::Maximum && on_battery {
+            let source = self.hw.as_ref().map(|h| h.on_ac).unwrap_or(None);
+            if self.target == Mode::Maximum && maximum_on_battery_confirm_needed(source, portable) {
                 self.modal = Modal::MaxOnBattery;
             } else {
                 let mode = self.target;
@@ -5430,32 +5586,33 @@ impl App {
                 }
             }
         } else {
-            let (caption, color) = if on_battery && self.target == Mode::Maximum {
-                (
-                    "On battery: Maximum drains fast. Efficient is recommended.",
-                    p.warning,
-                )
-            } else if on_battery && self.target == Mode::Efficient {
-                ("On battery: Efficient is the right mode.", p.success)
-            } else if self.settings_dirty() {
-                (
-                    "Unsaved settings save first \u{00b7} backup taken \u{00b7} verified after.",
-                    p.faint,
-                )
-            } else {
-                (
-                    "Settings save first \u{00b7} backup taken \u{00b7} every value verified after.",
-                    p.faint,
-                )
+            let (caption, tone) = match apply_button_caption_low_battery(
+                self.hw.as_ref().map(|h| h.on_ac).unwrap_or(None),
+                portable,
+                self.target == Mode::Maximum,
+                self.hw.as_ref().and_then(|h| h.battery_percent),
+                self.cfg.low_battery_warning_percent,
+            ) {
+                Some(text) => (text, ApplyCaptionTone::Warning),
+                None => {
+                    let (text, tone) = apply_button_caption(
+                        self.hw.as_ref().map(|h| h.on_ac).unwrap_or(None),
+                        portable,
+                        self.target == Mode::Maximum,
+                        self.settings_dirty(),
+                    );
+                    (text.to_string(), tone)
+                }
             };
-            let (cr, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
-            theme::paint_centered(
-                ui.painter(),
-                cr.center(),
-                caption,
-                theme::font_id(F::Reg, 12.5),
-                color,
-            );
+            let color = match tone {
+                ApplyCaptionTone::Warning => p.warning,
+                ApplyCaptionTone::Success => p.success,
+                ApplyCaptionTone::Neutral => p.faint,
+            };
+            let cap_font = theme::font_id(F::Reg, 12.5);
+            let cap_h = theme::wrapped_height(ui, &caption, cap_font.clone(), width).max(20.0);
+            let (cr, _) = ui.allocate_exact_size(egui::vec2(width, cap_h), egui::Sense::hover());
+            theme::paint_centered_wrapped(ui.painter(), cr, &caption, cap_font, color, 4);
         }
         ui.add_space(G4);
 
@@ -5794,11 +5951,7 @@ impl App {
                             "No battery".into()
                         },
                         detail: if h.has_battery {
-                            match h.on_ac {
-                                Some(true) => "Plugged in".into(),
-                                Some(false) => "On battery".into(),
-                                None => "Source unknown".into(),
-                            }
+                            detected_battery_tile_detail(h)
                         } else if h.machine_kind() == ChassisKind::Desktop {
                             "Desktop".into()
                         } else {
@@ -6187,37 +6340,16 @@ impl App {
                         value: pct
                             .map(|b| format!("{b}%"))
                             .unwrap_or_else(|| "Unknown".into()),
-                        sub: match (on_ac, s.discharge_watts, s.charge_watts, health) {
-                            (Some(false), Some(w), _, _) => {
-                                let estimate = battery_runtime_minutes(
-                                    pct,
-                                    hw.as_ref().and_then(|h| h.battery_full_mwh),
-                                    s.discharge_watts,
-                                )
-                                .map(|m| format!(" · {}", battery_runtime_short_label(m)))
-                                .unwrap_or_default();
-                                format!("Discharging · {w:.1} W{estimate}")
-                            }
-                            (Some(false), None, _, Some(h)) => {
-                                format!("On battery · health {h}%")
-                            }
-                            (Some(false), None, _, None) => "On battery".into(),
-                            (Some(true), _, Some(w), _) => {
-                                let estimate = battery_charge_minutes(
-                                    pct,
-                                    hw.as_ref().and_then(|h| h.battery_full_mwh),
-                                    s.charge_watts,
-                                )
-                                .map(|m| format!(" · {}", battery_charge_short_label(m)))
-                                .unwrap_or_default();
-                                format!("Charging · {w:.1} W{estimate}")
-                            }
-                            (Some(true), _, None, Some(h)) => {
-                                format!("Plugged in · health {h}%")
-                            }
-                            (Some(true), _, None, None) => "Plugged in (AC)".into(),
-                            _ => "Source unknown".into(),
-                        },
+                        sub: battery_gauge_sub(
+                            on_ac,
+                            s.discharge_watts,
+                            s.charge_watts,
+                            hw.as_ref().and_then(|h| h.discharge_watts),
+                            hw.as_ref().and_then(|h| h.charge_watts),
+                            pct,
+                            hw.as_ref().and_then(|h| h.battery_full_mwh),
+                            health,
+                        ),
                         fraction: pct.map(|b| gauge_fraction(b as f32, 0.0, 100.0)),
                         color: match pct {
                             Some(b) if b <= 20 => p.danger,
@@ -6735,20 +6867,20 @@ impl App {
             }
             // Column headers.
             let cols = [
-                (inner.left() + G1, inner.width() * 0.44 - G1, "PARAMETER"),
+                (inner.left() + G1, inner.width() * 0.36 - G1, "PARAMETER"),
                 (
-                    inner.left() + inner.width() * 0.46,
-                    inner.width() * 0.20,
+                    inner.left() + inner.width() * 0.38,
+                    inner.width() * 0.26,
                     "INTENDED",
                 ),
                 (
-                    inner.left() + inner.width() * 0.68,
-                    inner.width() * 0.20,
+                    inner.left() + inner.width() * 0.66,
+                    inner.width() * 0.26,
                     "ACTUAL",
                 ),
                 (
-                    inner.left() + inner.width() * 0.90,
-                    inner.width() * 0.10,
+                    inner.left() + inner.width() * 0.94,
+                    inner.width() * 0.06,
                     "",
                 ),
             ];
@@ -8172,6 +8304,16 @@ impl App {
                     " Hz",
                     !busy,
                 );
+                slider_row(
+                    ui,
+                    &p,
+                    "Text size",
+                    "Scales all text and controls. 100% is default; larger helps small or high-DPI screens.",
+                    &mut cfg.ui_text_scale_percent,
+                    90..=150,
+                    "%",
+                    !busy,
+                );
             });
         };
         // 1-23 Hz is never a real panel rate, but it is not snapped
@@ -8763,8 +8905,22 @@ impl App {
                     ui.add_space(G2);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
+                        let app_gpu_mode = match self.current {
+                            CurrentMode::Maximum => Some(Mode::Maximum),
+                            CurrentMode::Efficient => Some(Mode::Efficient),
+                            _ => None,
+                        };
                         for app in &hw.discovered_apps {
-                            theme::chip(ui, &p, None, &app.name);
+                            let label = match app_gpu_mode {
+                                Some(mode) => {
+                                    match discovered_app_gpu_assignment(app, mode, &self.cfg, hw) {
+                                        Some(gpu) => format!("{} · {gpu}", app.name),
+                                        None => app.name.clone(),
+                                    }
+                                }
+                                None => app.name.clone(),
+                            };
+                            theme::chip(ui, &p, None, &label);
                         }
                     });
                 });
@@ -8780,7 +8936,16 @@ impl App {
         let warnings = match &self.warnings_cache {
             Some((cached_cfg, cached)) if *cached_cfg == warn_cfg => cached.clone(),
             _ => {
-                let fresh = warn_cfg.warnings();
+                // Same hardware gate as Diagnostics: without a
+                // discrete GPU a discrete pin cannot defeat
+                // Efficient, so it does not warn. No scan yet means
+                // unknown hardware, so the warnings stay on.
+                let has_discrete = self
+                    .hw
+                    .as_ref()
+                    .map(|h| h.has_discrete_gpu())
+                    .unwrap_or(true);
+                let fresh = warn_cfg.warnings_for_hardware(has_discrete);
                 self.warnings_cache = Some((warn_cfg, fresh.clone()));
                 fresh
             }
@@ -9120,16 +9285,20 @@ fn list_editor(
         .stroke(Stroke::new(1.0_f32, p.border))
         .rounding(R_CTRL)
         .show(ui, |ui| {
-            ui.add_enabled(
-                enabled,
-                egui::TextEdit::multiline(text)
-                    .desired_rows(4)
-                    .desired_width(ui.available_width())
-                    .frame(false)
-                    .text_color(p.text)
-                    .font(theme::font_id(F::Mono, 12.5))
-                    .margin(egui::Margin::same(G2)),
-            );
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::multiline(text)
+                            .desired_rows(4)
+                            .desired_width(ui.available_width())
+                            .frame(false)
+                            .text_color(p.text)
+                            .font(theme::font_id(F::Mono, 12.5))
+                            .margin(egui::Margin::same(G2)),
+                    );
+                });
         });
     ui.add_space(G2);
 }
@@ -9218,7 +9387,16 @@ impl App {
                         ui,
                         &p,
                         Some(icons::POWER),
-                        &format!("Mode: {}", self.current.label()),
+                        &format!(
+                            "Mode: {}",
+                            current_mode_display(
+                                self.current,
+                                self.hw
+                                    .as_ref()
+                                    .map(|h| h.active_plan.as_str())
+                                    .unwrap_or(""),
+                            )
+                        ),
                         p.text,
                     );
                     let verified = match &self.last_report {
@@ -9294,8 +9472,8 @@ impl App {
                         );
                         ui.add_space(G2);
                         // Counts header: the whole diagnosis in one row.
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(G2, G2);
                             for (text, color) in [
                                 (format!("{n_errors} errors"), p.danger),
                                 (format!("{n_warnings} warnings"), p.warning),
@@ -9483,6 +9661,28 @@ impl App {
                     .clicked()
                     {
                         self.diag_report_open = !self.diag_report_open;
+                    }
+                    // The findings on this page tell the user to re-scan,
+                    // so the action belongs here too — same as Scan and
+                    // Dashboard — instead of only F5 / Ctrl+R.
+                    if theme::button_icon(
+                        ui,
+                        &p,
+                        BtnKind::Secondary,
+                        Some(icons::ARROW_CLOCKWISE),
+                        if self.detecting {
+                            "Scanning..."
+                        } else {
+                            "Re-scan (F5)"
+                        },
+                        0.0,
+                        H_CTRL,
+                        !self.busy && !self.detecting,
+                    )
+                    .clicked()
+                    {
+                        self.go_to_tab(Tab::Scan);
+                        self.detect_async();
                     }
                 });
             });
@@ -9965,7 +10165,7 @@ impl App {
             if width >= 980.0 {
                 ui.horizontal_top(|ui| {
                     let col_w = (ui.available_width() - G3 - G2) / 2.0;
-                    for (i, chunk) in rules.chunks(4).enumerate() {
+                    for (i, chunk) in rules.chunks(3).enumerate() {
                         if i > 0 {
                             ui.add_space(G3);
                         }
@@ -10098,6 +10298,15 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod nav_tests {
     use super::*;
+
+    // Hybrid-graphics opt-out must stay 0: 1 would ask the driver to
+    // render this 2D dashboard on the discrete GPU and keep it awake.
+    #[cfg(windows)]
+    #[test]
+    fn hybrid_graphics_opt_out_stays_integrated() {
+        assert_eq!(NvOptimusEnablement, 0);
+        assert_eq!(AmdPowerXpressRequestHighPerformance, 0);
+    }
 
     #[test]
     fn release_note_bullets_wrap_inside_the_box() {
@@ -10403,12 +10612,17 @@ mod nav_tests {
         // the session, hidden or long finished alike.
         assert!(guide_visible(true, None, true));
         assert!(guide_visible(true, Some("Maximum"), true));
-        // Scan is step one, Dashboard carries steps two and three,
-        // other pages carry no guide.
-        assert_eq!(guide_current_step(Tab::Scan), Some(0));
-        assert_eq!(guide_current_step(Tab::Dashboard), Some(1));
+        // Scan is step one, Dashboard carries steps two and three:
+        // step two until a mode card is picked, step three after —
+        // the target defaults to Maximum, so only a real click
+        // counts as picking. Other pages carry no guide.
+        assert_eq!(guide_current_step(Tab::Scan, false), Some(0));
+        assert_eq!(guide_current_step(Tab::Scan, true), Some(0));
+        assert_eq!(guide_current_step(Tab::Dashboard, false), Some(1));
+        assert_eq!(guide_current_step(Tab::Dashboard, true), Some(2));
         for tab in [Tab::Settings, Tab::Log, Tab::Diagnostics, Tab::About] {
-            assert_eq!(guide_current_step(tab), None);
+            assert_eq!(guide_current_step(tab, false), None);
+            assert_eq!(guide_current_step(tab, true), None);
         }
         assert_eq!(GUIDE_STEPS.len(), 3);
         assert!(GUIDE_STEPS.iter().all(|s| !s.is_empty()));
@@ -10445,5 +10659,41 @@ mod nav_tests {
                 "text={text:?} saved={saved:?}"
             );
         }
+    }
+
+    #[test]
+    fn manual_update_check_that_dies_reports_instead_of_going_quiet() {
+        // A check thread that died without answering: the sender is
+        // dropped, so the channel reads Disconnected.
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone(), true, 0);
+        let (tx, rx) = channel::<Result<update::Release, String>>();
+        drop(tx);
+        app.update_rx = Some(rx);
+        app.update_manual = true;
+        app.update_phase = UpdatePhase::Checking;
+        app.poll_update(&ctx);
+        assert!(app.update_rx.is_none());
+        match &app.update_phase {
+            UpdatePhase::Failed(e) => {
+                assert!(e.contains("stopped unexpectedly"), "{e}");
+            }
+            other => panic!("a manual check that died must report Failed, got {other:?}"),
+        }
+        assert!(
+            app.toast
+                .as_ref()
+                .map(|t| t.text.contains("stopped unexpectedly"))
+                .unwrap_or(false),
+            "a manual check that died must toast its failure"
+        );
+        // The startup check stays quiet by design.
+        let (tx, rx) = channel::<Result<update::Release, String>>();
+        drop(tx);
+        app.update_rx = Some(rx);
+        app.update_manual = false;
+        app.update_phase = UpdatePhase::Checking;
+        app.poll_update(&ctx);
+        assert_eq!(app.update_phase, UpdatePhase::Idle);
     }
 }

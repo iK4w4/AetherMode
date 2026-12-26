@@ -75,6 +75,24 @@ END\n"
         );
         let rc_path = format!("{out_dir}/app.rc");
         std::fs::write(&rc_path, rc).expect("write resource script");
+        // Hybrid-graphics opt-out exports (see the NvOptimusEnablement /
+        // AmdPowerXpressRequestHighPerformance statics in main.rs): a
+        // plain #[no_mangle] static does NOT reach the exe's export
+        // table on its own (verified: a linked test DLL shows empty
+        // exports without this file), and the Optimus / AMD driver only
+        // sees exported symbols — so the opt-out would silently do
+        // nothing. A .def file with DATA exports puts both names in the
+        // export table, where the driver reads them at process start.
+        // MSVC link only: the real Windows build is msvc (xwin).
+        if std::env::var("TARGET").unwrap_or_default().contains("msvc") {
+            let def_path = format!("{out_dir}/gpu-opt-out.def");
+            std::fs::write(
+                &def_path,
+                "EXPORTS\n    NvOptimusEnablement DATA\n    AmdPowerXpressRequestHighPerformance DATA\n",
+            )
+            .expect("write gpu opt-out .def");
+            println!("cargo:rustc-link-arg=/DEF:{def_path}");
+        }
         // The icon, manifest and version resource are embedded when a Windows
         // resource compiler is available. A cross-check from another host
         // without windres still compiles the Rust code; only the resource is

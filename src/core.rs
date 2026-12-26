@@ -421,12 +421,13 @@ pub fn short_gpu_name(raw: &str) -> String {
 }
 
 /// What the machine is running right now, as far as the app can tell.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum CurrentMode {
     Maximum,
     Efficient,
     /// A mode plan is active but its values no longer match the mode.
     Mixed,
+    #[default]
     Unknown,
 }
 
@@ -437,6 +438,60 @@ impl CurrentMode {
             CurrentMode::Efficient => "Efficient",
             CurrentMode::Mixed => "Mixed",
             CurrentMode::Unknown => "Unknown",
+        }
+    }
+}
+
+/// The mode text the status line, header chip and re-detect log show:
+/// the bare label when a mode is really running, but the active plan
+/// name when it is not — "Unknown" alone hides that Windows is on
+/// Balanced, and "Mixed" alone hides which mode's values changed.
+/// One helper so the three surfaces can never drift apart.
+pub fn current_mode_display(current: CurrentMode, active_plan: &str) -> String {
+    match current {
+        CurrentMode::Maximum | CurrentMode::Efficient => current.label().to_string(),
+        CurrentMode::Mixed => {
+            if active_plan == Mode::Maximum.plan_name() {
+                "Mixed (Maximum values changed)".into()
+            } else if active_plan == Mode::Efficient.plan_name() {
+                "Mixed (Efficient values changed)".into()
+            } else {
+                "Mixed".into()
+            }
+        }
+        CurrentMode::Unknown => {
+            if active_plan.is_empty() {
+                "Unknown".into()
+            } else {
+                format!("Unknown ({active_plan})")
+            }
+        }
+    }
+}
+
+/// The idle status-bar line. "Ready" only means something once hardware
+/// was detected: with no scan result the bar claimed "Ready. Current
+/// mode: Unknown." while the app could apply nothing, and the admin note
+/// was silently dropped. Name the missing scan instead, and point at
+/// the Scan tab. `active_plan` is None exactly when no hardware was
+/// detected; `elevated` is None in the same case.
+pub fn ready_status_text(
+    current: CurrentMode,
+    active_plan: Option<&str>,
+    elevated: Option<bool>,
+) -> String {
+    match active_plan {
+        None => "Hardware not detected yet — open the Scan tab to re-scan.".into(),
+        Some(plan) => {
+            let admin = match elevated {
+                Some(false) => " Not running as administrator.",
+                _ => "",
+            };
+            format!(
+                "Ready. Current mode: {}.{}",
+                current_mode_display(current, plan),
+                admin
+            )
         }
     }
 }
@@ -2492,7 +2547,11 @@ pub struct BrowserPresence {
 /// power is free (Maximum plugged in, where a browser left on a weak
 /// integrated GPU can stall on video and canvas), integrated on
 /// battery in both modes so the discrete GPU can sleep, and the system
-/// default in Efficient plugged in. Discrete in Maximum (1) keeps the
+/// default in Efficient plugged in. An unread power source fails safe
+/// in Efficient — integrated, never the system default — so a source
+/// Windows has not reported yet can never hand the discrete GPU to a
+/// browser in the saving mode; Maximum keeps discrete on an unread
+/// source, the tested performance-first choice. Discrete in Maximum (1) keeps the
 /// discrete GPU in Maximum on battery too, for users who chose speed
 /// over drain. Integrated always (2) never wakes the discrete GPU for
 /// a browser. Without a hybrid pair there is nothing to choose, so
@@ -2513,6 +2572,7 @@ pub fn browser_gpu_pref(mode: Mode, cfg: &Config, on_ac: Option<bool>, hybrid: b
             (Mode::Maximum, Some(false)) => integrated,
             (Mode::Maximum, _) => 2,
             (Mode::Efficient, Some(false)) => integrated,
+            (Mode::Efficient, None) => integrated,
             (Mode::Efficient, _) => 0,
         },
     }
@@ -3176,10 +3236,13 @@ pub fn app_gpu_pref(
         1 => 2,
         2 => integrated,
         3 => 0,
+        // Smart mirrors the browser rule, including the unread-source
+        // fail-safe: integrated in Efficient, never the system default.
         _ => match (mode, on_ac) {
             (Mode::Maximum, Some(false)) => integrated,
             (Mode::Maximum, _) => 2,
             (Mode::Efficient, Some(false)) => integrated,
+            (Mode::Efficient, None) => integrated,
             (Mode::Efficient, _) => 0,
         },
     })
@@ -3631,6 +3694,11 @@ pub struct Config {
     /// 0 = use detected panel maximum.
     pub maximum_refresh_hz: u32,
     pub efficient_refresh_hz: u32,
+    /// UI text size as a percentage of the default. Default 100.
+    /// Clamped to 90-150: smaller hides labels, larger breaks the
+    /// fixed-row layout. Scales every label and control, so small or
+    /// high-DPI screens stay readable without Windows display scaling.
+    pub ui_text_scale_percent: u32,
     /// Efficient sleep timer on battery.
     pub efficient_standby_minutes: u32,
     /// Efficient screen-off timer on battery.
@@ -3729,6 +3797,7 @@ impl Default for Config {
             efficient_brightness: 45,
             maximum_refresh_hz: 0,
             efficient_refresh_hz: 0,
+            ui_text_scale_percent: 100,
             efficient_standby_minutes: 15,
             efficient_monitor_minutes: 5,
             efficient_standby_plugged_minutes: 30,
@@ -3848,7 +3917,10 @@ impl SettingsPreset {
             SettingsPreset::Quiet => (
                 [80, 50, 40, 30],
                 [0, 0],
-                [20, 5, 20, 5, 30, 10, 10, 3],
+                // Efficient plugged-in 15/5, not 30/10: the saving mode
+                // must not keep the machine awake longer than Maximum
+                // plugged in (20/5) on the same source.
+                [20, 5, 20, 5, 15, 10, 10, 3],
                 40,
                 20,
                 15,
@@ -4086,6 +4158,13 @@ impl Config {
             &mut fixed,
         );
         clamp(
+            "ui_text_scale_percent",
+            &mut self.ui_text_scale_percent,
+            90,
+            150,
+            &mut fixed,
+        );
+        clamp(
             "efficient_memory_saver_level",
             &mut self.efficient_memory_saver_level,
             0,
@@ -4182,6 +4261,12 @@ impl Config {
         fixed
     }
 
+    /// Pixels-per-point factor for egui from the text-size setting.
+    /// Clamped here too, so the UI never scales from a raw value.
+    pub fn text_scale_factor(&self) -> f32 {
+        self.ui_text_scale_percent.clamp(90, 150) as f32 / 100.0
+    }
+
     /// Cross-field warnings for the Settings page. Not errors: the values
     /// still apply, they just look like a mistake.
     pub fn warnings(&self) -> Vec<String> {
@@ -4255,10 +4340,19 @@ impl Config {
                 ));
             }
         }
-        if self.efficient_monitor_minutes > self.efficient_standby_minutes {
+        // Screen-off longer than sleep only means something when
+        // sleep happens at all: a 0 sleep timer is Never, so "sleep
+        // will happen first" would be a lie about a screen that
+        // turns off while the machine never sleeps. Maximum plugged
+        // in already guards this way; the other three pairs did not.
+        if self.efficient_standby_minutes > 0
+            && self.efficient_monitor_minutes > self.efficient_standby_minutes
+        {
             w.push("Efficient screen-off timer on battery is longer than the sleep timer, so sleep will happen first.".into());
         }
-        if self.efficient_monitor_plugged_minutes > self.efficient_standby_plugged_minutes {
+        if self.efficient_standby_plugged_minutes > 0
+            && self.efficient_monitor_plugged_minutes > self.efficient_standby_plugged_minutes
+        {
             w.push("Efficient screen-off timer plugged in is longer than the sleep timer, so sleep will happen first.".into());
         }
         if self.efficient_standby_plugged_minutes < self.efficient_standby_minutes {
@@ -4271,6 +4365,28 @@ impl Config {
             w.push(format!(
                 "Efficient screen-off timer plugged in ({} min) is shorter than on battery ({} min).",
                 self.efficient_monitor_plugged_minutes, self.efficient_monitor_minutes
+            ));
+        }
+        // Same pair for Maximum, guarded the same way: 0 means never
+        // sleep / screen stays on plugged in, the normal default, so
+        // only a chosen plugged-in timer shorter than the battery one
+        // is named. Without this a Maximum set to sleep after 10 min
+        // plugged in but 30 on battery warned about nothing, while
+        // the identical Efficient mistake was flagged.
+        if self.maximum_standby_minutes > 0
+            && self.maximum_standby_minutes < self.maximum_standby_battery_minutes
+        {
+            w.push(format!(
+                "Maximum sleep timer plugged in ({} min) is shorter than on battery ({} min).",
+                self.maximum_standby_minutes, self.maximum_standby_battery_minutes
+            ));
+        }
+        if self.maximum_monitor_minutes > 0
+            && self.maximum_monitor_minutes < self.maximum_monitor_battery_minutes
+        {
+            w.push(format!(
+                "Maximum screen-off timer plugged in ({} min) is shorter than on battery ({} min).",
+                self.maximum_monitor_minutes, self.maximum_monitor_battery_minutes
             ));
         }
         if self.maximum_energy_saver_percent > self.efficient_energy_saver_percent {
@@ -4290,10 +4406,77 @@ impl Config {
                 self.efficient_dimmed_brightness_percent, self.efficient_brightness
             ));
         }
-        if self.maximum_monitor_battery_minutes > self.maximum_standby_battery_minutes {
+        if self.maximum_standby_battery_minutes > 0
+            && self.maximum_monitor_battery_minutes > self.maximum_standby_battery_minutes
+        {
             w.push("Maximum screen-off timer on battery is longer than the Maximum sleep timer on battery, so sleep will happen first.".into());
         }
+        // Cross-mode: Efficient must not keep the machine awake longer
+        // than Maximum on the same source — sleep timers only. The
+        // screen-off pair is deliberately exempt: Present stretches
+        // Efficient screen-off on battery to 15 min against Maximum's
+        // 10 so the screen stays up mid-talk. A 0 Maximum plugged-in
+        // timer is the normal "never sleep" default, so it is not
+        // compared; a chosen Maximum timer is. Without this, Efficient
+        // sleeping after 60 min on battery while Maximum sleeps after
+        // 30 warned about nothing, while the identical brightness and
+        // refresh inversions were already flagged.
+        if self.maximum_standby_battery_minutes > 0
+            && self.efficient_standby_minutes > self.maximum_standby_battery_minutes
+        {
+            w.push(format!(
+                "Efficient sleep timer on battery ({} min) is longer than Maximum ({} min), so the saving mode keeps the machine awake longer than the performance mode.",
+                self.efficient_standby_minutes, self.maximum_standby_battery_minutes
+            ));
+        }
+        if self.maximum_standby_minutes > 0
+            && self.efficient_standby_plugged_minutes > self.maximum_standby_minutes
+        {
+            w.push(format!(
+                "Efficient sleep timer plugged in ({} min) is longer than Maximum ({} min), so the saving mode keeps the machine awake longer than the performance mode.",
+                self.efficient_standby_plugged_minutes, self.maximum_standby_minutes
+            ));
+        }
+        // A discrete pin is the user's word in both modes, so it also
+        // defeats Efficient: the mode cannot keep the discrete GPU
+        // asleep while a pinned app runs, and the 42 W hunt starts
+        // with the pin, not the plan. Smart never pins discrete in
+        // Efficient (integrated on battery, system default plugged
+        // in), Integrated and Default never wake the discrete GPU,
+        // so only choice 1 and the legacy name pins are named.
+        // Preferences off means nothing is written at all.
+        if self.apply_gpu_preferences {
+            for app in &self.gpu_apps {
+                if app.preference == 1 {
+                    w.push(format!(
+                        "{} is pinned to the discrete GPU, so Efficient cannot keep the discrete GPU asleep while it runs.",
+                        app.display_name()
+                    ));
+                }
+            }
+            for name in &self.high_performance_gpu_apps {
+                w.push(format!(
+                    "{name} is pinned to the discrete GPU in both modes, so Efficient cannot keep the discrete GPU asleep while it runs."
+                ));
+            }
+        }
         w
+    }
+
+    /// Warnings that apply on this machine: a discrete-GPU pin cannot
+    /// defeat Efficient where there is no discrete GPU — apply writes
+    /// nothing there (`gpu_pref_writes` skips it) — so on a single-GPU
+    /// machine the two pin warnings are dropped instead of claiming a
+    /// defeat that cannot happen. `warnings()` stays pure-config for
+    /// callers with no hardware in scope.
+    pub fn warnings_for_hardware(&self, has_discrete_gpu: bool) -> Vec<String> {
+        if has_discrete_gpu {
+            return self.warnings();
+        }
+        self.warnings()
+            .into_iter()
+            .filter(|w| !w.contains("pinned to the discrete GPU"))
+            .collect()
     }
 
     pub fn to_toml(&self) -> String {
@@ -4353,6 +4536,7 @@ impl Config {
         }
         field!("maximum_refresh_hz", cfg.maximum_refresh_hz);
         field!("efficient_refresh_hz", cfg.efficient_refresh_hz);
+        field!("ui_text_scale_percent", cfg.ui_text_scale_percent);
         field!("efficient_standby_minutes", cfg.efficient_standby_minutes);
         field!("efficient_monitor_minutes", cfg.efficient_monitor_minutes);
         field!(
@@ -4490,6 +4674,7 @@ impl Config {
             "efficient_brightness",
             "maximum_refresh_hz",
             "efficient_refresh_hz",
+            "ui_text_scale_percent",
             "efficient_standby_minutes",
             "efficient_monitor_minutes",
             "efficient_standby_plugged_minutes",
@@ -4788,10 +4973,7 @@ pub fn validate_snapshot(
         if created == prev {
             return Err("snapshot created plan is also the previous plan".into());
         }
-        if BUILTIN_PLAN_GUIDS
-            .iter()
-            .any(|builtin| guid_text.eq_ignore_ascii_case(builtin))
-        {
+        if is_protected_plan_guid(guid_text) {
             return Err("snapshot created plan is a built-in Windows plan".into());
         }
     }
@@ -4847,9 +5029,10 @@ pub fn validate_snapshot(
         // value is an exe path or the shared
         // DirectX global settings string, string values only.
         let gpu_hive_ok = hive.eq_ignore_ascii_case("HKCU")
-            || (hive.len() > 4
-                && hive[..4].eq_ignore_ascii_case("HKU\\")
-                && is_plausible_sid(&hive[4..]));
+            || (hive
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("HKU\\"))
+                && hive.get(4..).is_some_and(is_plausible_sid));
         let gpu_pin = gpu_hive_ok
             && key.eq_ignore_ascii_case(GPU_PREF_KEY)
             && (value.to_ascii_lowercase().ends_with(".exe")
@@ -5522,6 +5705,12 @@ pub struct Hardware {
     /// Name of the power plan active at scan time, empty when unreadable.
     #[serde(default)]
     pub active_plan: String,
+    /// Mode classification from the last detection (Maximum /
+    /// Efficient / Mixed / Unknown). Set by the UI when a detection
+    /// lands; Unknown when never detected. Diagnose reads it to flag
+    /// a drifted mode plan; it is never guessed from the plan name.
+    #[serde(default)]
+    pub current_mode: CurrentMode,
     /// Hibernate state from the explicit HibernateEnabled registry
     /// value: Some(false) only when Windows reports 0, which disables
     /// hibernate outright; None when the value is absent or unreadable,
@@ -6068,6 +6257,63 @@ impl Hardware {
                 || self.discharge_watts.is_some()
                 || self.charge_watts.is_some()
             {
+                // Discharging while plugged in (run 50's diagnose case,
+                // run 51's gauge fix): the charger cannot keep up, so
+                // the battery drains on AC. Same 35 W bar as the
+                // warning and the gauge, so a small on-AC discharge
+                // stays driver noise and the charge arm still wins
+                // for it. Discharge wins over a contradictory charge
+                // reading, as the warning does in diagnose — the
+                // charge arms below stay silent when this is true,
+                // so the line never claims charging and draining
+                // at once.
+                let discharging_on_ac = self.on_ac == Some(true)
+                    && matches!(self.discharge_watts, Some(w) if plausible_discharge_watts(w) && w > 35.0);
+                // Discharging slowly while plugged in (run 70): below
+                // the 35 W warning bar, so no wattage and no runtime
+                // estimate — a small on-AC discharge is driver noise
+                // as often as a real drain — but the direction is
+                // worth naming when no charge rate contradicts it:
+                // without this, the charge arm below printed
+                // "time-to-full estimate unavailable (charge rate not
+                // read)" while the battery drained, contradicting
+                // the low-battery warning diagnose gives for the
+                // same reading (run 69: 6% on a losing charger). A
+                // plausible charge rate still wins, as the run-51
+                // test pins; an implausible charge reading does not
+                // count as charging.
+                let slow_discharge_on_ac = self.on_ac == Some(true)
+                    && matches!(self.discharge_watts, Some(w) if plausible_discharge_watts(w) && w <= 35.0)
+                    && !matches!(self.charge_watts, Some(c) if plausible_charge_watts(c));
+                // Discharging slowly with an unread power source
+                // (run 92): same 35 W bar as the on-AC arm — below
+                // it the reading is driver noise as often as a real
+                // drain, and the machine may well be plugged in, so
+                // no wattage and no runtime estimate (both would
+                // claim a precision the reading does not support).
+                // A plausible charge rate still wins, as on AC: the
+                // flag requires no plausible charge, so a charge
+                // reading falls through to the charge arms instead.
+                let slow_discharge_source_unknown = self.on_ac.is_none()
+                    && matches!(self.discharge_watts, Some(w) if plausible_discharge_watts(w) && w <= 35.0)
+                    && !matches!(self.charge_watts, Some(c) if plausible_charge_watts(c));
+                // Over-max discharge reading (run 136): a finite
+                // >200 W discharge is a misreporting driver, not a
+                // missing rate — the summary line printed the generic
+                // "not read or implausible" on battery and unknown
+                // source, and blamed the charge side on AC. Mirrors
+                // the tile (run 135) and gauge (runs 131/132/134).
+                // A plausible charge rate still wins, as on the tile,
+                // so these flags require no plausible charge — the
+                // charge arms below stay live then. Non-finite
+                // readings stay generic: the line never prints
+                // "inf W" (the gauge's bare >200 arm would).
+                let implausible_discharge_on_ac = self.on_ac == Some(true)
+                    && matches!(self.discharge_watts, Some(w) if w.is_finite() && w > 200.0)
+                    && !matches!(self.charge_watts, Some(c) if plausible_charge_watts(c));
+                let implausible_discharge_source_unknown = self.on_ac.is_none()
+                    && matches!(self.discharge_watts, Some(w) if w.is_finite() && w > 200.0)
+                    && !matches!(self.charge_watts, Some(c) if plausible_charge_watts(c));
                 format!(
                     "Battery: {} / {}{}{}",
                     self.battery_percent
@@ -6079,28 +6325,245 @@ impl Hardware {
                         None => "source unknown",
                     },
                     match self.discharge_watts {
-                        Some(w) if self.on_ac == Some(false) => {
-                            let estimate = battery_runtime_minutes(
+                        Some(w)
+                            if self.on_ac == Some(false) && plausible_discharge_watts(w) =>
+                        {
+                            let estimate = match battery_runtime_minutes(
                                 self.battery_percent,
                                 self.battery_full_mwh,
                                 self.discharge_watts,
-                            )
-                            .map(|m| format!(", {}", battery_runtime_label(m)))
-                            .unwrap_or_default();
+                            ) {
+                                Some(m) => format!(", {}", battery_runtime_label(m)),
+                                None => battery_runtime_missing_reason(
+                                    self.battery_percent,
+                                    self.battery_full_mwh,
+                                    self.discharge_watts,
+                                )
+                                .map(|r| format!(", runtime estimate unavailable ({r})"))
+                                .unwrap_or_default(),
+                            };
                             format!(", discharging about {w:.1} W{estimate}")
+                        }
+                        // A placeholder 0 from a still-settling driver
+                        // is never printed as a real wattage.
+                        Some(w)
+                            if self.on_ac == Some(false) && w.is_finite() && w > 200.0 =>
+                        {
+                            format!(", discharge rate implausible ({w:.1} W)")
+                        }
+                        Some(_) if self.on_ac == Some(false) => {
+                            ", discharge rate not read or implausible".into()
+                        }
+                        // No rate at all while discharging: the charge
+                        // side names the missing estimate since run 15,
+                        // but this arm fell through to the catch-all
+                        // and printed a bare "62% / battery" — a driver
+                        // that never reports a rate left the runtime
+                        // estimate missing with no hint. Gated on a
+                        // usable percent (1-100, the range the runtime
+                        // estimate itself accepts): an unread percent
+                        // is flagged elsewhere, and at 0% there is no
+                        // runtime left to estimate. Unlike charging,
+                        // 100% still expects a rate — a full battery
+                        // on battery is still draining.
+                        None if self.on_ac == Some(false)
+                            && matches!(self.battery_percent, Some(p) if (1..=100).contains(&p)) =>
+                        {
+                            ", runtime estimate unavailable (discharge rate not read)".into()
+                        }
+                        // Discharging while plugged in: the summary
+                        // line used to fall through to the charge arm
+                        // and print "time-to-full estimate unavailable
+                        // (charge rate not read)" — actively misleading
+                        // while the battery drains, and the surface
+                        // users paste into bug reports said nothing
+                        // about the drain. Runtime estimate reuses the
+                        // on-battery arm's logic, full label here.
+                        Some(w) if discharging_on_ac => {
+                            let estimate = match battery_runtime_minutes(
+                                self.battery_percent,
+                                self.battery_full_mwh,
+                                self.discharge_watts,
+                            ) {
+                                Some(m) => format!(", {}", battery_runtime_label(m)),
+                                None => battery_runtime_missing_reason(
+                                    self.battery_percent,
+                                    self.battery_full_mwh,
+                                    self.discharge_watts,
+                                )
+                                .map(|r| format!(", runtime estimate unavailable ({r})"))
+                                .unwrap_or_default(),
+                            };
+                            format!(", discharging about {w:.1} W while plugged in{estimate}")
+                        }
+                        // Discharging slowly while plugged in: below
+                        // the 35 W bar, so the direction only — no
+                        // wattage, no runtime estimate (both would
+                        // claim a precision the reading does not
+                        // support). The charge arms below stay silent
+                        // for this case, so the line never claims a
+                        // time-to-full while the battery drains.
+                        Some(_) if slow_discharge_on_ac => {
+                            ", discharging slowly while plugged in".into()
+                        }
+                        // Over-max discharge while plugged in (run
+                        // 136, mirrors the tile's AC arm in run 135):
+                        // the line fell through to the charge arms and
+                        // printed "time-to-full estimate unavailable
+                        // (charge rate not read)", blaming the charge
+                        // side for a misreporting discharge driver.
+                        // The charge arms below stay silent while
+                        // this fires, via the flag guard.
+                        Some(w) if implausible_discharge_on_ac => {
+                            format!(", discharge rate implausible ({w:.1} W) while plugged in")
+                        }
+                        // Discharging slowly with an unread power
+                        // source: below the 35 W bar, so the
+                        // direction only — no wattage, no runtime
+                        // estimate, same rule as the on-AC slow arm
+                        // above. The charge arms below already stay
+                        // silent while a plausible discharge is
+                        // named, so the line never claims a
+                        // time-to-full while the battery drains.
+                        Some(_) if slow_discharge_source_unknown => {
+                            ", discharging slowly (power source unknown)".into()
+                        }
+                        // Power source unread: every arm above needs
+                        // on_ac Some(false) or Some(true), so a 42 W
+                        // drain with an unread source printed a bare
+                        // "62% / source unknown" — the drain stayed
+                        // invisible on the surface pasted into bug
+                        // reports. A plausible rate is a real reading
+                        // whatever the source flag says, so name it
+                        // with the source unknown, runtime estimate
+                        // reused from the on-battery arm. Fast only:
+                        // a slow drain is owned by the arm above, and
+                        // a slow drain beside a plausible charge rate
+                        // falls through to the charge arms instead.
+                        Some(w)
+                            if self.on_ac.is_none()
+                                && plausible_discharge_watts(w)
+                                && w > 35.0 =>
+                        {
+                            let estimate = match battery_runtime_minutes(
+                                self.battery_percent,
+                                self.battery_full_mwh,
+                                self.discharge_watts,
+                            ) {
+                                Some(m) => format!(", {}", battery_runtime_label(m)),
+                                None => battery_runtime_missing_reason(
+                                    self.battery_percent,
+                                    self.battery_full_mwh,
+                                    self.discharge_watts,
+                                )
+                                .map(|r| format!(", runtime estimate unavailable ({r})"))
+                                .unwrap_or_default(),
+                            };
+                            format!(", discharging about {w:.1} W (power source unknown){estimate}")
+                        }
+                        // Over-max discharge with an unread source
+                        // (run 136, mirrors run 135's tile arm): same
+                        // conflation as the on-battery arm — a 500 W
+                        // misreport printed as a missing rate. Must
+                        // sit before the catch-all below, which also
+                        // matches an over-max rate.
+                        Some(w) if implausible_discharge_source_unknown => {
+                            format!(", discharge rate implausible ({w:.1} W) (power source unknown)")
+                        }
+                        // A placeholder 0.0 / NaN discharge beside a
+                        // plausible charge rate (run 138): the generic
+                        // clause printed alongside the charging clause
+                        // — "discharge rate not read" while the line
+                        // also says it is charging 20 W. A 0.0
+                        // placeholder while charging is not a missing
+                        // rate, it is not discharging; the charge arm
+                        // below names the estimate, so this arm stays
+                        // silent while a plausible charge exists.
+                        Some(w)
+                            if self.on_ac.is_none()
+                                && !plausible_discharge_watts(w)
+                                && !matches!(self.charge_watts, Some(c) if plausible_charge_watts(c)) =>
+                        {
+                            ", discharge rate not read or implausible (power source unknown)".into()
                         }
                         _ => String::new(),
                     },
                     match self.charge_watts {
-                        Some(w) if self.on_ac == Some(true) => {
-                            let estimate = battery_charge_minutes(
+                        Some(w)
+                            if self.on_ac == Some(true)
+                                && !discharging_on_ac
+                                && !slow_discharge_on_ac
+                                && plausible_charge_watts(w) =>
+                        {
+                            let estimate = match battery_charge_minutes(
                                 self.battery_percent,
                                 self.battery_full_mwh,
                                 self.charge_watts,
-                            )
-                            .map(|m| format!(", {}", battery_charge_label(m)))
-                            .unwrap_or_default();
+                            ) {
+                                Some(m) => format!(", {}", battery_charge_label(m)),
+                                None => battery_charge_missing_reason(
+                                    self.battery_percent,
+                                    self.battery_full_mwh,
+                                    self.charge_watts,
+                                )
+                                .map(|r| format!(", time-to-full estimate unavailable ({r})"))
+                                .unwrap_or_default(),
+                            };
                             format!(", charging about {w:.1} W{estimate}")
+                        }
+                        // A placeholder 0 from a still-settling driver
+                        // is never printed as a real wattage.
+                        Some(_) if self.on_ac == Some(true) && !discharging_on_ac && !slow_discharge_on_ac && !implausible_discharge_on_ac => {
+                            ", charge rate not read or implausible".into()
+                        }
+                        // No rate at all while plugged in and charging:
+                        // same silence run 14 fixed in diagnose — the
+                        // line must say the estimate is missing, not
+                        // print a bare "62% / AC". Gated on percent
+                        // known below 100, so a full battery stays
+                        // quiet: no rate is expected there.
+                        None if self.on_ac == Some(true)
+                            && !discharging_on_ac
+                            && !slow_discharge_on_ac
+                            && !implausible_discharge_on_ac
+                            && matches!(self.battery_percent, Some(p) if p < 100) =>
+                        {
+                            ", time-to-full estimate unavailable (charge rate not read)".into()
+                        }
+                        // Power source unread, same silence as the
+                        // discharge side: a real charge rate printed
+                        // nothing. Discharge wins over a contradictory
+                        // charge reading, as on AC (run 52), so these
+                        // arms stay silent while a plausible discharge
+                        // is named above.
+                        Some(w)
+                            if self.on_ac.is_none()
+                                && plausible_charge_watts(w)
+                                && !matches!(self.discharge_watts, Some(d) if plausible_discharge_watts(d) && d > 35.0) =>
+                        {
+                            let estimate = match battery_charge_minutes(
+                                self.battery_percent,
+                                self.battery_full_mwh,
+                                self.charge_watts,
+                            ) {
+                                Some(m) => format!(", {}", battery_charge_label(m)),
+                                None => battery_charge_missing_reason(
+                                    self.battery_percent,
+                                    self.battery_full_mwh,
+                                    self.charge_watts,
+                                )
+                                .map(|r| format!(", time-to-full estimate unavailable ({r})"))
+                                .unwrap_or_default(),
+                            };
+                            format!(", charging about {w:.1} W (power source unknown){estimate}")
+                        }
+                        Some(_)
+                            if self.on_ac.is_none()
+                                && !slow_discharge_source_unknown
+                                && !implausible_discharge_source_unknown
+                                && !matches!(self.discharge_watts, Some(d) if plausible_discharge_watts(d) && d > 35.0) =>
+                        {
+                            ", charge rate not read or implausible (power source unknown)".into()
                         }
                         _ => String::new(),
                     }
@@ -6144,9 +6607,20 @@ impl Hardware {
                     self.battery_cycles
                 ) {
                     (Some(d), Some(f), cycles) => format!(
-                        "design {:.1} Wh, full {:.1} Wh{}{}",
+                        "design {:.1} Wh, full {:.1} Wh{}{}{}",
                         d as f64 / 1000.0,
                         f as f64 / 1000.0,
+                        // Health is full over design, so it is known
+                        // exactly here — name it next to the capacity
+                        // it comes from instead of leaving the reader
+                        // to divide. The gauge (run 49), diagnose and
+                        // healthy_checks all name it; this line, the
+                        // surface users paste into bug reports, never
+                        // did, so a worn battery stayed invisible
+                        // unless the reader computed it.
+                        self.battery_health
+                            .map(|h| format!(", health {h}%"))
+                            .unwrap_or_default(),
                         cycles
                             .map(|c| format!(", {c} cycles"))
                             .unwrap_or_else(|| ", cycles unknown".to_string()),
@@ -6969,7 +7443,7 @@ impl Report {
             )
         } else {
             format!(
-                "{} applied WITH ERRORS. Failed: {}. See log / diagnostic.",
+                "{} applied WITH ERRORS. Failed: {}. Roll back to restore the previous state.",
                 self.mode,
                 self.failed_step_names().join(", ")
             )
@@ -7334,6 +7808,46 @@ pub fn diagnose(
             "Check the display driver is installed, then re-scan. Per-app GPU preferences are skipped until a GPU is seen.",
         );
     }
+    // Per-app GPU preferences are the only thing pinning chat apps
+    // and browsers to the integrated GPU in Efficient: with the
+    // switch off on a hybrid laptop, Discord or a browser can run
+    // on the discrete GPU freely and the 42 W hunt has no lever to
+    // pull — yet Diagnostics said nothing about it. Info, not Warn:
+    // turning it off is a legitimate choice, and the fix names the
+    // cost so the choice is informed.
+    if !cfg.apply_gpu_preferences && hw.has_hybrid_graphics() {
+        push(
+            Severity::Info,
+            "GPU",
+            "Per-app GPU preferences are off, so no app is pinned to a GPU.".into(),
+            format!(
+                "Hybrid graphics detected: {}.",
+                real_gpus(&hw.gpus).join(", ")
+            ),
+            "Turn on 'Per-app GPU preferences' in Settings if chat apps or browsers keep waking the discrete GPU: Efficient cannot keep it asleep while an unpinned app runs on it.",
+        );
+    }
+    // The 42 W hunt's lever is pinning: with the switch on but no
+    // app discovered in the usual locations, per-app GPU preferences
+    // have nothing to assign, so a Discord or browser in a portable
+    // or Store install can wake the discrete GPU unpinned — yet
+    // Diagnostics said nothing, and empty Apps-found chips read as
+    // "nothing to pin" instead of "nothing found". Info, not Warn:
+    // a machine with no known apps installed is fine, and apps the
+    // user added in Settings count as targets too.
+    if cfg.apply_gpu_preferences
+        && hw.has_hybrid_graphics()
+        && hw.discovered_apps.is_empty()
+        && cfg.gpu_apps.is_empty()
+    {
+        push(
+            Severity::Info,
+            "GPU",
+            "No apps were found to pin to a GPU.".into(),
+            "The scan checked the usual install locations for browsers, chat apps and games and found none.".into(),
+            "If Discord, a browser or a game is installed in a portable or Microsoft Store location, add its exe in Settings under Per-app GPU preferences so Efficient can keep it off the discrete GPU. If no such app is installed, nothing needs pinning.",
+        );
+    }
     if hw.ram_single_channel_risk() {
         push(
             Severity::Warn,
@@ -7360,6 +7874,67 @@ pub fn diagnose(
             "Update the display driver, then re-scan.",
         );
     }
+    // The dashboard shows "Current mode: Unknown" when Windows is
+    // running a plan this app did not create, but nothing said so in
+    // plain words: a user who switched the plan in Windows Settings
+    // (or whose apply never stuck) could read the dashboard mode
+    // buttons and believe a mode was running when none was. Name the
+    // plan and the fix. Empty stays silent: an unread active plan is
+    // not proof a foreign plan is running. Mixed stays silent here
+    // too: Mixed proves the active plan IS a mode plan (only a mode
+    // plan classifies as Mixed, e.g. one renamed in Windows), so the
+    // drift branch below owns it — claiming "no mode is running"
+    // would be wrong.
+    if !hw.active_plan.is_empty()
+        && hw.active_plan != Mode::Maximum.plan_name()
+        && hw.active_plan != Mode::Efficient.plan_name()
+        && hw.current_mode != CurrentMode::Mixed
+    {
+        push(
+            Severity::Warn,
+            "Power plan",
+            format!(
+                "Active power plan is '{}' — no AetherMode mode is running.",
+                hw.active_plan
+            ),
+            format!(
+                "Active plan '{}' is neither {} nor {}.",
+                hw.active_plan,
+                Mode::Maximum.plan_name(),
+                Mode::Efficient.plan_name()
+            ),
+            "Apply Maximum or Efficient in the dashboard to bring the machine under AetherMode.",
+        );
+    }
+    // A mode plan whose values drifted (edited in Windows Settings,
+    // another tool, or a Windows update) shows as "Mixed" on the
+    // dashboard, but diagnose said nothing: the user could read
+    // "no problems" while the mode they think is running is only
+    // half applied. Name which mode drifted and the fix. Empty stays
+    // silent: Mixed with no plan name is contradictory data, not
+    // proof a mode drifted.
+    if hw.current_mode == CurrentMode::Mixed && !hw.active_plan.is_empty() {
+        let display = current_mode_display(hw.current_mode, &hw.active_plan);
+        let mode_name = if hw.active_plan == Mode::Maximum.plan_name() {
+            "Maximum"
+        } else if hw.active_plan == Mode::Efficient.plan_name() {
+            "Efficient"
+        } else {
+            "the mode"
+        };
+        push(
+            Severity::Warn,
+            "Power plan",
+            format!(
+                "Mode plan drifted: {display} — the active plan's values no longer match the mode."
+            ),
+            format!(
+                "Active plan '{}' is an AetherMode mode plan whose values changed outside the app.",
+                hw.active_plan
+            ),
+            &format!("Re-apply {mode_name} in the dashboard to restore AetherMode values."),
+        );
+    }
     if kind.is_portable()
         && hw.has_battery
         && hw.battery_percent.is_none()
@@ -7373,6 +7948,23 @@ pub fn diagnose(
             "Re-scan. Modes still apply; battery gauges stay Unknown until Windows reports a level.",
         );
     }
+    // A laptop with no battery device at all: the dashboard
+    // tile already says "No battery", but Diagnostics stayed
+    // silent — every battery arm is gated on has_battery, so a
+    // removed, failed, or driver-invisible battery read as "no
+    // problems". Info, not Warn: a battery removed on purpose
+    // for docked use is a legitimate choice, and the fix says
+    // so. Desktops stay silent: a desktop has no battery to
+    // miss, and a desktop on a UPS reports has_battery instead.
+    if kind.is_portable() && !hw.has_battery {
+        push(
+            Severity::Info,
+            "Battery",
+            "No battery was detected on this laptop.".into(),
+            "No battery device was reported by Windows.".into(),
+            "If the battery was removed on purpose for docked use, nothing to do. Otherwise check the battery is seated, update the battery driver, then re-scan — a failed battery or a missing driver reads the same as no battery here.",
+        );
+    }
     // Worn-battery guardrail: health is full-charge capacity as a
     // share of design capacity, read from the battery driver. Below
     // 80% is noticeable wear (the summary already says so); below
@@ -7383,6 +7975,18 @@ pub fn diagnose(
     // claiming the number proves the battery safe or unsafe.
     // Portable machines only: a desktop battery reading is a UPS,
     // and an unread health value is never flagged.
+    // A worn battery's remaining runtime is what matters, and
+    // Maximum is the app's own fastest drain (run 79's rule for
+    // the low-battery warning): name the Efficient switch only
+    // when Maximum is the active plan — a renamed plan reads
+    // Unknown, and the tip must never claim a mode that is not
+    // running. The 60-80% Info tier stays tip-free: it says no
+    // action is needed while the runtime still fits.
+    let efficient_tip = if hw.active_plan == Mode::Maximum.plan_name() {
+        " Maximum mode is applied — switch to Efficient mode now to stretch the remaining charge."
+    } else {
+        ""
+    };
     if kind.is_portable() && hw.has_battery {
         if let Some(h) = hw.battery_health.filter(|h| *h < 80) {
             let capacity = match (hw.battery_design_mwh, hw.battery_full_mwh) {
@@ -7399,7 +8003,7 @@ pub fn diagnose(
                     format!(
                         "Battery health is {h}% of design capacity: significantly degraded, so unplugged time is a fraction of new and the low-battery warnings leave little real reserve."
                     ),
-                    "Plan a manufacturer battery replacement and keep the machine plugged in for important work until then. Check the case, keyboard and trackpad: if anything bulges or lifts, stop using and charging it, do not press on it, and have the battery replaced professionally. This app cannot detect swelling from capacity numbers.",
+                    format!("Plan a manufacturer battery replacement and keep the machine plugged in for important work until then. Check the case, keyboard and trackpad: if anything bulges or lifts, stop using and charging it, do not press on it, and have the battery replaced professionally. This app cannot detect swelling from capacity numbers.{efficient_tip}"),
                 )
             } else if h < 60 {
                 (
@@ -7407,7 +8011,7 @@ pub fn diagnose(
                     format!(
                         "Battery health is {h}% of design capacity: worn, so unplugged time is well under half of new and a sudden drop can reach the critical hibernate with little warning."
                     ),
-                    "Save work early on battery and price a manufacturer replacement if you rely on unplugged time. Check the case, keyboard and trackpad: if anything bulges or lifts, stop using and charging it, do not press on it, and have the battery replaced professionally. This app cannot detect swelling from capacity numbers.",
+                    format!("Save work early on battery and price a manufacturer replacement if you rely on unplugged time. Check the case, keyboard and trackpad: if anything bulges or lifts, stop using and charging it, do not press on it, and have the battery replaced professionally. This app cannot detect swelling from capacity numbers.{efficient_tip}"),
                 )
             } else {
                 (
@@ -7415,7 +8019,7 @@ pub fn diagnose(
                     format!(
                         "Battery health is {h}% of design capacity: noticeable wear, so expect shorter unplugged time than when new."
                     ),
-                    "No action needed while the runtime still fits your use. If the case, keyboard or trackpad ever bulges or lifts, stop using and charging it and have the battery replaced professionally; capacity numbers cannot detect swelling.",
+                    "No action needed while the runtime still fits your use. If the case, keyboard or trackpad ever bulges or lifts, stop using and charging it and have the battery replaced professionally; capacity numbers cannot detect swelling.".to_string(),
                 )
             };
             push(
@@ -7423,30 +8027,349 @@ pub fn diagnose(
                 "Battery health",
                 finding,
                 format!("Battery driver full-charge capacity is {h}% of design capacity.{capacity}{cycles}"),
-                fix,
+                &fix,
             );
         }
+    }
+    // Cycle-count guardrail: the worn-battery branch above only
+    // fires when health is read, and a cycle count is the only
+    // wear signal left when the driver reports cycles but no
+    // health. Laptop lithium-ion cells are typically rated around
+    // 500 full cycles before capacity drops toward 80%, so at or
+    // past 500 cycles with health unread, wear is likely but
+    // unproven — an Info, never a Warn, and silent when health is
+    // read (the health number is the better evidence either way).
+    // Portable machines only: a desktop battery reading is a UPS,
+    // and its cycle count says nothing about a laptop battery.
+    if kind.is_portable()
+        && hw.has_battery
+        && hw.battery_health.is_none()
+        && hw.battery_cycles.is_some_and(|c| c >= 500)
+    {
+        let cycles = hw.battery_cycles.unwrap();
+        push(
+            Severity::Info,
+            "Battery health",
+            format!(
+                "Battery has {cycles} charge cycles — past the typical ~500-cycle rated life — but health could not be read, so wear is unknown."
+            ),
+            format!("Battery driver reported {cycles} cycles and no health percentage."),
+            &format!("Re-scan: if health stays unread, judge wear by unplugged runtime instead of the cycle count — a battery holding its expected runtime is fine whatever the count says.{efficient_tip}"),
+        );
     }
     // Charge-care guidance: lithium-ion cells kept at a high state
     // of charge lose capacity faster, and manufacturer smart
     // charging limits charge to about 80% when a machine stays
-    // plugged in for prolonged periods. A single scan cannot prove
-    // prolonged plugging, so this only names the current high
+    // plugged in for prolonged periods. A single reading cannot
+    // prove prolonged plugging, so this only names the current high
     // charge on AC and conditions the advice on living plugged
     // in. Read-only: there is no Windows charge-limit switch, the
     // control belongs to the maker app or firmware, and this app
     // never sets it. Portable only; a desktop battery is a UPS.
-    if kind.is_portable() && hw.has_battery && hw.on_ac == Some(true) {
-        if let Some(pct) = hw.battery_percent.filter(|p| (95..=100).contains(p)) {
+    // Live poll first, scan as fallback (same rule as the discharge
+    // branches): the scan is a one-time snapshot, so a laptop that
+    // plugs in and charges to 100% after it would never get this
+    // advice until a re-scan, and a stale 100% would linger after
+    // unplugging.
+    // An unread power source counts too: the advice is already
+    // conditional ("if this machine lives plugged in"), so a 100%
+    // battery with an unread source can carry it as long as the
+    // finding names the source as unknown — the same unknown-source
+    // silence runs 64/67/80/83 closed on the danger branches, on
+    // the last battery branch still gating on a known source. On
+    // battery stays silent: a full battery just unplugged may be
+    // draining, not sitting at full charge.
+    let charge_on_ac = sensors.and_then(|x| x.on_ac).or(hw.on_ac);
+    let charge_pct = sensors
+        .and_then(|x| x.battery_percent)
+        .or(hw.battery_percent);
+    if kind.is_portable() && hw.has_battery && charge_on_ac != Some(false) {
+        if let Some(pct) = charge_pct.filter(|p| (95..=100).contains(p)) {
             push(
                 Severity::Info,
                 "Battery care",
-                format!(
-                    "Battery is at {pct}% plugged in. If this machine lives plugged in, staying near full charge ages the battery faster than a lower charge limit."
-                ),
-                format!("Windows reports {pct}% charge on AC power in this scan; one scan cannot show how long it has sat there."),
+                if charge_on_ac.is_none() {
+                    format!(
+                        "Battery is at {pct}% (power source unknown). If this machine lives plugged in, staying near full charge ages the battery faster than a lower charge limit."
+                    )
+                } else {
+                    format!(
+                        "Battery is at {pct}% plugged in. If this machine lives plugged in, staying near full charge ages the battery faster than a lower charge limit."
+                    )
+                },
+                if charge_on_ac.is_none() {
+                    format!("Windows reports {pct}% charge and the power source could not be read, so it is not known whether it is plugged in; one reading cannot show how long it has sat there.")
+                } else {
+                    format!("Windows reports {pct}% charge on AC power; one reading cannot show how long it has sat there.")
+                },
                 "If the maker app or firmware offers a charge limit or smart charging (often about 80%), turn it on for desk use and charge to 100% before travel; without one, let the battery drain below 50% regularly instead of topping up from near full. This app never sets a charge limit: Windows has no such switch, so the choice stays in the maker app or firmware.",
             );
+        }
+    }
+    // Low battery on battery: the charge-care branch above warns
+    // about staying too full on AC, but nothing said the opposite —
+    // a laptop draining at 6% could read "no problems" in
+    // Diagnostics while it is minutes from the 5% critical
+    // hibernate. Windows shows its own low-battery warning at the
+    // level this app sets as a guardrail (10% by default, never
+    // later), so name that same level here instead of inventing
+    // another one: at or below it, on battery, warn and say plug
+    // in. Live poll first, scan as fallback, same rule as the
+    // charge-care branch. Unread percent stays silent (flagged
+    // elsewhere); a desktop battery is a UPS. An unread power
+    // source warns too: 6% is minutes from hibernate whether the
+    // machine is plugged in or not, and the fix says to check the
+    // plug instead of assuming it is unplugged — the same
+    // unknown-source silence run 64 fixed for the high-discharge
+    // warning.
+    // When hibernate is disabled, the 5% safety net the fix
+    // promises does not exist: the critical-battery hibernate
+    // cannot run, so the machine powers off instead of saving
+    // work. The fix must say so instead of promising a rescue
+    // that cannot happen; the separate Hibernate finding below
+    // names the disabled switch itself.
+    let hibernate_off = hw.hibernate_enabled == Some(false);
+    let low_on_ac = sensors.and_then(|x| x.on_ac).or(hw.on_ac);
+    let low_pct = sensors
+        .and_then(|x| x.battery_percent)
+        .or(hw.battery_percent);
+    if kind.is_portable() && hw.has_battery {
+        if let Some(pct) = low_pct.filter(|p| *p <= cfg.low_battery_warning_percent) {
+            // The app applies Critical battery level 5% with a
+            // hibernate action in both modes, so a battery already
+            // at or below 5% that is still running was NOT caught
+            // by the critical hibernate: the fix must not promise
+            // "at 5% Windows hibernates" for a level already
+            // passed — the machine can power off at any moment.
+            let past_critical = pct <= 5;
+            // Maximum mode is the app's own fastest drain: at or
+            // below the warning level, staying in it burns the
+            // minutes left before the 5% critical hibernate, and
+            // switching to Efficient is the one lever the app
+            // itself offers. Name it only when Maximum is the
+            // active plan — a renamed plan reads Unknown, and the
+            // tip must never claim a mode that is not running.
+            let efficient_tip = if hw.active_plan == Mode::Maximum.plan_name() {
+                " Maximum mode is applied — switch to Efficient mode now to stretch the remaining charge."
+            } else {
+                ""
+            };
+            match low_on_ac {
+                Some(false) => {
+                    // The unknown-source arm (run 94) and the
+                    // plugged-in arm both name the drain, but this
+                    // one named neither: a 6% battery draining at
+                    // 42 W got only "Plug in now", and a slow 8 W
+                    // drain got no direction at all — the user
+                    // cannot tell minutes from a slow bleed. Mirror
+                    // run 94's rules: fast (> 35 W) with wattage,
+                    // slow direction-only, no readable rate names
+                    // nothing. On battery no charge rate is
+                    // expected, so there is no charge-wins case
+                    // here; an implausible charge reading is a
+                    // driver-health signal flagged elsewhere.
+                    let on_battery_drain = sensors
+                        .and_then(|x| x.discharge_watts)
+                        .or(hw.discharge_watts)
+                        .filter(|w| plausible_discharge_watts(*w));
+                    let drain_suffix = match on_battery_drain {
+                        Some(w) if w > 35.0 => {
+                            format!(", still discharging at {w:.1} W")
+                        }
+                        Some(_) => ", still discharging slowly".to_string(),
+                        None => String::new(),
+                    };
+                    push(
+                    Severity::Warn,
+                    "Battery",
+                    format!(
+                        "Battery is at {pct}% on battery{drain_suffix}, at or below your low-battery warning level of {}%{}.",
+                        cfg.low_battery_warning_percent,
+                        if past_critical {
+                            ", already past the 5% critical level"
+                        } else {
+                            ""
+                        }
+                    ),
+                    format!(
+                        "Windows reports {pct}% charge on battery; the low-battery warning level is {}% in Settings.",
+                        cfg.low_battery_warning_percent
+                    ),
+                    &format!("{}{efficient_tip}", if hibernate_off {
+                        "Plug in now to keep working, and save open work first: hibernate is disabled, so there is no last-resort save at 5% — without it the machine powers off and unsaved work is lost. Re-enable hibernate in Windows so the critical-battery hibernate can catch it."
+                    } else if past_critical {
+                        "Plug in now to keep working, and save open work first: the battery is already at or below the 5% critical level, where Windows should already have hibernated — it has not, so the machine can power off at any moment."
+                    } else {
+                        "Plug in now to keep working, and save open work first: at 5% Windows hibernates to save it, but that is the last resort, not the plan."
+                    }),
+                );
+                }
+                None => {
+                    // The summary line, gauge and scan tile (runs
+                    // 92/93) name a slow drain with an unread
+                    // source as direction-only and a fast one with
+                    // wattage, but this warning named neither: a
+                    // 6% battery draining at 8 W got only "plug in
+                    // now", and a 42 W drain got no direction at
+                    // all in the warning itself. Live poll first,
+                    // scan as fallback; a plausible charge rate
+                    // wins over a slow drain (it may be charging),
+                    // a fast drain wins over a contradictory
+                    // charge reading — the same rule as the
+                    // summary line.
+                    let charge_readable = sensors
+                        .and_then(|x| x.charge_watts)
+                        .or(hw.charge_watts)
+                        .is_some_and(plausible_charge_watts);
+                    let unknown_drain = sensors
+                        .and_then(|x| x.discharge_watts)
+                        .or(hw.discharge_watts)
+                        .filter(|w| plausible_discharge_watts(*w))
+                        .filter(|w| *w > 35.0 || !charge_readable);
+                    let drain_suffix = match unknown_drain {
+                        Some(w) if w > 35.0 => {
+                            format!(", still discharging at {w:.1} W")
+                        }
+                        Some(_) => ", still discharging slowly".to_string(),
+                        None => String::new(),
+                    };
+                    // A plausible charge rate with an unread source
+                    // means the machine may already be charging:
+                    // the fix must not lead with "Plug in now" as
+                    // if it were unplugged — name the charge
+                    // reading, say to check the percent is rising,
+                    // and only then say plug in. The re-scan tail
+                    // goes too: a readable charge rate already
+                    // answers the plugged-in question.
+                    let charging_maybe = charge_readable && unknown_drain.is_none();
+                    let plug_lead = if charging_maybe {
+                        "A charge rate was read, so it may already be charging — check the percent is rising; if it is not rising, plug in now to keep working, and save open work first: "
+                    } else {
+                        "Plug in now to keep working, and save open work first: "
+                    };
+                    let rescan_tail = if charging_maybe {
+                        ""
+                    } else {
+                        " If the machine is already plugged in, re-scan so the app can tell plugged in from on battery."
+                    };
+                    let fix = if hibernate_off {
+                        format!("{plug_lead}hibernate is disabled, so there is no last-resort save at 5% — without it the machine powers off and unsaved work is lost.{rescan_tail} Re-enable hibernate in Windows so the critical-battery hibernate can catch it.")
+                    } else if past_critical {
+                        format!("{plug_lead}the battery is already at or below the 5% critical level, where Windows should already have hibernated — it has not, so the machine can power off at any moment.{rescan_tail}")
+                    } else {
+                        format!("{plug_lead}at 5% Windows hibernates to save it, but that is the last resort, not the plan.{rescan_tail}")
+                    };
+                    push(
+                    Severity::Warn,
+                    "Battery",
+                    format!(
+                        "Battery is at {pct}% (power source unknown){drain_suffix}, at or below your low-battery warning level of {}%{}.",
+                        cfg.low_battery_warning_percent,
+                        if past_critical {
+                            ", already past the 5% critical level"
+                        } else {
+                            ""
+                        }
+                    ),
+                    format!(
+                        "Windows reports {pct}% charge; the power source could not be read, so it is not known whether the machine is plugged in. The low-battery warning level is {}% in Settings.",
+                        cfg.low_battery_warning_percent
+                    ),
+                    &format!("{fix}{efficient_tip}"),
+                );
+                }
+                Some(true) => {
+                    // Plugged in, but still draining: the charger is
+                    // losing (the plugged-in discharge warning fires
+                    // only over 35 W), so a low battery here is still
+                    // minutes from the 5% critical hibernate — the
+                    // old silence assumed plugging in always means
+                    // charging. A plausible charge rate stays silent:
+                    // it is gaining charge and will recover on its
+                    // own — unless the drain is fast: a 42 W
+                    // discharge against a small charge reading is a
+                    // contradictory pair (the battery cannot charge
+                    // and drain at once), and the unknown-source arm
+                    // already lets a fast drain win over it, so this
+                    // arm mirrors that rule instead of staying
+                    // silent on the exact drain the 42 W hunt is
+                    // about. A slow drain still yields to a charge
+                    // reading. Live poll first, scan as fallback, same
+                    // rule as the branches above. No readable rate
+                    // at all is the same blind spot: at 6% plugged
+                    // in with neither a discharge nor a charge rate,
+                    // the app cannot tell a losing charger from a
+                    // charging one, so the low battery stays
+                    // unwarned while the machine may be minutes
+                    // from the 5% critical hibernate — warn and say
+                    // the direction is unread instead of assuming
+                    // plugging in means charging.
+                    let discharge_readable = sensors
+                        .and_then(|x| x.discharge_watts)
+                        .or(hw.discharge_watts)
+                        .is_some_and(plausible_discharge_watts);
+                    let charge_readable = sensors
+                        .and_then(|x| x.charge_watts)
+                        .or(hw.charge_watts)
+                        .is_some_and(plausible_charge_watts);
+                    let draining = sensors
+                        .and_then(|x| x.discharge_watts)
+                        .or(hw.discharge_watts)
+                        .filter(|w| plausible_discharge_watts(*w))
+                        .filter(|w| *w > 35.0 || !charge_readable);
+                    if let Some(w) = draining {
+                        push(
+                            Severity::Warn,
+                            "Battery",
+                            format!(
+                                "Battery is at {pct}% while plugged in, but it is still discharging at {w:.1} W — the charger cannot keep up with the load, at or below your low-battery warning level of {}%{}.",
+                                cfg.low_battery_warning_percent,
+                                if past_critical {
+                                    ", already past the 5% critical level"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            format!(
+                                "Windows reports {pct}% charge on AC power and a {w:.1} W discharge; the low-battery warning level is {}% in Settings.",
+                                cfg.low_battery_warning_percent
+                            ),
+                            &format!("{}{efficient_tip}", if hibernate_off {
+                                "Save open work first, then use the original or a higher-wattage charger, or close heavy apps: hibernate is disabled, so there is no last-resort save at 5% — without it the machine powers off and unsaved work is lost. Re-enable hibernate in Windows so the critical-battery hibernate can catch it."
+                            } else if past_critical {
+                                "Save open work first, then use the original or a higher-wattage charger, or close heavy apps and unplug external monitors: the battery is already at or below the 5% critical level, where Windows should already have hibernated — it has not, so the machine can power off at any moment."
+                            } else {
+                                "Save open work first, then use the original or a higher-wattage charger, or close heavy apps and unplug external monitors: at 5% Windows hibernates to save it, but that is the last resort, not the plan."
+                            }),
+                        );
+                    } else if !discharge_readable && !charge_readable {
+                        push(
+                            Severity::Warn,
+                            "Battery",
+                            format!(
+                                "Battery is at {pct}% while plugged in, but no charge or discharge rate could be read, so it is not known whether it is charging or still draining — at or below your low-battery warning level of {}%{}.",
+                                cfg.low_battery_warning_percent,
+                                if past_critical {
+                                    ", already past the 5% critical level"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            format!(
+                                "Windows reports {pct}% charge on AC power with no readable charge or discharge rate; the low-battery warning level is {}% in Settings.",
+                                cfg.low_battery_warning_percent
+                            ),
+                            &format!("{}{efficient_tip}", if hibernate_off {
+                                "Save open work first, then check the charger is firmly connected and use the original or a higher-wattage charger: hibernate is disabled, so there is no last-resort save at 5% — without it the machine powers off and unsaved work is lost. Re-scan: if it is charging it will recover on its own, and re-enable hibernate in Windows so the critical-battery hibernate can catch it."
+                            } else if past_critical {
+                                "Save open work first, then check the charger is firmly connected and use the original or a higher-wattage charger: the battery is already at or below the 5% critical level, where Windows should already have hibernated — it has not, so the machine can power off at any moment. Re-scan to tell charging from draining."
+                            } else {
+                                "Save open work first, then check the charger is firmly connected and use the original or a higher-wattage charger, and re-scan: if it is charging it will recover on its own, but if it is still draining, at 5% Windows hibernates to save it — that is the last resort, not the plan."
+                            }),
+                        );
+                    }
+                }
+            }
         }
     }
     // Battery temperature: heat is the quiet wear factor, charging or
@@ -7780,7 +8703,11 @@ pub fn diagnose(
             "Follow the manual steps after applying. This app calls no other app by design.",
         );
     }
-    for w in cfg.warnings() {
+    // Config warnings are hardware-gated: on a machine with no
+    // discrete GPU a discrete pin cannot defeat Efficient, so those
+    // warnings stay silent here instead of contradicting apply,
+    // which writes nothing for them.
+    for w in cfg.warnings_for_hardware(hw.has_discrete_gpu()) {
         push(
             Severity::Warn,
             "Config",
@@ -7789,8 +8716,26 @@ pub fn diagnose(
             "Adjust the values in Settings if this was not intended.",
         );
     }
-    if let Some(s) = sensors {
-        if s.cpu_load_percent.is_none() {
+    // No live poll yet is not proof the battery is fine: the scan
+    // record already carries a discharge rate, a charge rate, a
+    // power source and a percent, so the battery branches below run
+    // on live-first/scan-fallback values even when `sensors` is
+    // None (first poll not back yet, sensor thread stuck, demo
+    // mode). Before this the whole block was gated on a poll, so a
+    // 42 W drain the scan already knew stayed invisible in
+    // Diagnostics and in the copied report. `s` is a default
+    // all-None Sensors then, so every `s.x.or(hw.x)` below resolves
+    // to the scan value. The counter warnings, the GPU state and
+    // the power-source-unknown Info stay gated on a real poll
+    // below: no poll means no counter failure, only no reading yet.
+    // A missing rate is only named once a live poll has run and
+    // still returns none — a snapshot alone does not prove the
+    // driver never reports one. A positive reading warns from the
+    // scan: a plausible 42 W drain, or an implausible rate the
+    // warning cannot fire on.
+    let s = sensors.copied().unwrap_or_default();
+    {
+        if sensors.is_some() && s.cpu_load_percent.is_none() {
             push(
                 Severity::Warn,
                 "Sensors",
@@ -7799,7 +8744,7 @@ pub fn diagnose(
                 "Wait a few seconds; if it persists, send the diagnostic report.",
             );
         }
-        if s.ram_used_percent.is_none() {
+        if sensors.is_some() && s.ram_used_percent.is_none() {
             push(
                 Severity::Warn,
                 "Sensors",
@@ -7808,7 +8753,9 @@ pub fn diagnose(
                 "Wait a few seconds; if it persists, send the diagnostic report.",
             );
         }
-        if gpu_state(kind, &hw.gpus, &hw.display_gpus, s) == GpuState::NotMeasured {
+        if sensors.is_some()
+            && gpu_state(kind, &hw.gpus, &hw.display_gpus, &s) == GpuState::NotMeasured
+        {
             push(
                 Severity::Info,
                 "GPU",
@@ -7821,14 +8768,660 @@ pub fn diagnose(
                 },
             );
         }
-        if let Some(w) = s.discharge_watts {
-            if w > 35.0 && s.on_ac == Some(false) {
+        // Power source unread in both places: every battery branch
+        // below gates on Some(false)/Some(true), so with an unknown
+        // source none of them fires — and neither can the per-source
+        // settings be picked (AC!=DC is the whole point of the two
+        // plans). The gauge already says "Source unknown" (it falls
+        // back s.on_ac.or(hw.on_ac), so it only shows that when both
+        // are unread), but diagnose said nothing, so a user could
+        // read "no problems" while the app cannot tell plugged in
+        // from on battery. Info, not a warning: a driver can report
+        // unknown transiently while settling.
+        if sensors.is_some()
+            && s.on_ac.is_none()
+            && hw.on_ac.is_none()
+            && kind.is_portable()
+            && hw.has_battery
+        {
+            push(
+                Severity::Info,
+                "Battery",
+                "Power source could not be read, so plugged-in and on-battery cannot be told apart.".into(),
+                "Windows power status returned no AC/battery state in either the scan or the live sensor poll.".into(),
+                "Wait a few seconds and re-scan; the per-power-source settings stay paused until Windows reports whether the machine is plugged in.",
+            );
+        }
+        // The live poll can miss the power source while the scan
+        // knows it (the dashboard already falls back
+        // s.on_ac.or(hw.on_ac), main.rs:6239): every battery branch
+        // below gated on the live reading alone, so with a missed
+        // live source the 42 W alarm and the unread/implausible-rate
+        // Infos stayed silent even though the source was known.
+        // Live wins when present; the scan is the fallback, never
+        // the other way round.
+        let on_ac = s.on_ac.or(hw.on_ac);
+        // The live poll can also miss the discharge rate while the
+        // scan knows it: the three branches below all read the live
+        // rate alone, so a missed live poll dropped the 42 W alarm
+        // and both rate Infos even though the scan knew the rate
+        // (same live-first/scan-fallback rule as the source above
+        // and the gauge in run 37). Live wins when present.
+        let discharge = s.discharge_watts.or(hw.discharge_watts);
+        let charge = s.charge_watts.or(hw.charge_watts);
+        // The live poll can also miss the charge rate while the
+        // scan knows it: the charge branches below read the live
+        // rate alone, so a missed live poll dropped the
+        // unread/implausible-rate Infos even though the scan knew
+        // the rate (same live-first/scan-fallback rule as the
+        // discharge rate above and the gauge in run 37). Live
+        // wins when present.
+        // Only a plausible rate can fire the warning: run 10 proved
+        // the dashboard and summary line never print a placeholder
+        // wattage, but diagnose still trusted the raw sensor value,
+        // so a driver reporting 500 W (or 0.0 while settling) would
+        // raise a scary "High battery discharge" warning on a reading
+        // the app itself calls implausible everywhere else.
+        // Name the discovered apps actually pinned to the
+        // Hoisted out of the on-battery branch so the plugged-in
+        // discharge warning below can name the same apps: a 42 W
+        // drain while charging is the same dGPU drain, and the
+        // charger fix alone sends the user to buy a charger
+        // instead of closing the pinned app first.
+        // discrete GPU under the running mode: the fix used
+        // to say only "close apps that wake the discrete
+        // GPU (browsers, chat, overlays)", so a user hunting
+        // the 42 W drain had to guess which of their apps
+        // that meant. The assignment is the preference the
+        // app is pinned to, not proof it is running on the
+        // dGPU right now, so the wording says "pinned".
+        // Mixed/Unknown mode names no assignment (same rule
+        // as the chips and the report), and no discrete
+        // assignment leaves the generic text alone.
+        let discrete_mode = match hw.current_mode {
+            CurrentMode::Maximum => Some(Mode::Maximum),
+            CurrentMode::Efficient => Some(Mode::Efficient),
+            _ => None,
+        };
+        // The user's own added apps and legacy name pins are
+        // named too: `discovered_app_gpu_assignment` names the
+        // user's own pin for a discovered app, and the loops
+        // below cover pins whose exe was never discovered
+        // (an added app that is not in the discovered list, or
+        // a name pin matched by display name). Same gate as
+        // the apply path: preferences off or no discrete GPU
+        // means nothing is written, so nothing is named.
+        // Same hybrid shape as the apply path, and the same
+        // live-first power source as the rest of diagnose.
+        // Names deduped case-insensitively: a name pin can
+        // match a discovered app, and an added app can share
+        // a discovered one's name. The configured pin is
+        // named, not a live check — the apply path already
+        // warns separately when an added exe is missing.
+        let discrete_apps: Vec<String> = match discrete_mode {
+            Some(m) => {
+                let mut names: Vec<String> = hw
+                    .discovered_apps
+                    .iter()
+                    .filter(|app| {
+                        discovered_app_gpu_assignment(app, m, cfg, hw) == Some("Discrete")
+                    })
+                    .map(|app| app.name.clone())
+                    .collect();
+                if cfg.apply_gpu_preferences && hw.has_discrete_gpu() {
+                    let real = real_gpus(&hw.gpus);
+                    let hybrid = real.iter().any(|g| is_integrated_gpu(g))
+                        && real
+                            .iter()
+                            .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
+                    for app in &cfg.gpu_apps {
+                        if app_gpu_pref(app.preference, m, on_ac, hybrid, true) == Some(2) {
+                            let name = app.display_name();
+                            if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                                names.push(name);
+                            }
+                        }
+                    }
+                    for pin in &cfg.high_performance_gpu_apps {
+                        // A pin matching a discovered app is
+                        // named by that app's display name, not
+                        // the pin's spelling, so the note reads
+                        // "Steam" instead of the lowercase pin.
+                        // The pin is also named through the
+                        // assignment itself (run 115), so this
+                        // dedups against it; a pin with no
+                        // discovered match is named by its own
+                        // spelling below.
+                        let named = hw
+                            .discovered_apps
+                            .iter()
+                            .find(|app| {
+                                let file = app.path.rsplit(['\\', '/']).next().unwrap_or(&app.path);
+                                file.eq_ignore_ascii_case(pin)
+                                    || file
+                                        .strip_suffix(".exe")
+                                        .or_else(|| file.strip_suffix(".EXE"))
+                                        .map(|stem| stem.eq_ignore_ascii_case(pin))
+                                        .unwrap_or(false)
+                            })
+                            .map(|app| app.name.clone())
+                            .unwrap_or_else(|| pin.clone());
+                        if !names.iter().any(|n| n.eq_ignore_ascii_case(&named)) {
+                            names.push(named);
+                        }
+                    }
+                }
+                names
+            }
+            None => Vec::new(),
+        };
+        let discrete_note = match discrete_mode {
+            Some(m) if !discrete_apps.is_empty() => format!(
+                " Pinned to the discrete GPU under {}: {} — close these first.",
+                m.label(),
+                discrete_apps.join(", ")
+            ),
+            _ => String::new(),
+        };
+
+        // The 42 W hunt's blind spot: the high-discharge warning
+        // only fires over 35 W, so a discrete GPU awake under
+        // Efficient at a small load — a chat app or browser holding
+        // it open, drawing 10–15 W — never raised a finding, and
+        // Diagnostics could read "no problems" while the saving
+        // plan's whole point was defeated. The gauge already maps
+        // the load split to the discrete adapter
+        // (gpu_split_presentation), but diagnose never read it.
+        // Warn only when Efficient is the active plan (under
+        // Maximum an awake dGPU is expected), only on a classic
+        // hybrid where the discrete GPU does not drive a display
+        // (on a mux laptop it drives the display and is awake by
+        // design), and on any load reading including 0.0: a
+        // sleeping adapter has no counter instances at all
+        // (gpu_loads_from_instances: "None not fake 0"), so
+        // Some(0.0) is an awake-but-idle adapter, not a sleeping
+        // one — the gauge's gpu_state already calls Some(0.0)
+        // Active, so diagnose staying silent on it contradicted
+        // the dashboard. None is the no-reading case, and the
+        // "not measured" Info above already covers it. The
+        // finding names the load and the pinned apps, so the hunt
+        // names a suspect instead of a category. The fix points at
+        // the app's own verdicts first: Settings > Apps on GPU
+        // already shows a per-app "Running on:" verdict
+        // (gpu_apps_card, same PDH source Task Manager uses), so
+        // sending the user to Task Manager first was a detour —
+        // Task Manager stays only as the fallback for an app that
+        // is not in the per-app list, where no verdict exists. A real poll is
+        // required: the scan carries no GPU load reading. When the
+        // active plan could not be read at all (empty) the same awake
+        // dGPU still gets an Info, never a Warn: it may be awake by
+        // design under a performance plan, but silence would hide
+        // the 42 W suspect exactly when the plan state is unknown.
+        // A third-party plan name is different: the plan WAS read,
+        // it is just not an AetherMode mode, so claiming "could not
+        // be read" and telling the user to re-scan is wrong — a
+        // re-scan re-reads the same name. That case names the plan
+        // and says to apply a mode, the same action the foreign-plan
+        // warning gives.
+        let efficient_active = hw.active_plan == Mode::Efficient.plan_name();
+        let maximum_active = hw.active_plan == Mode::Maximum.plan_name();
+        let plan_unknown = !efficient_active && !maximum_active;
+        if sensors.is_some() && (efficient_active || plan_unknown) {
+            let (discrete_load, _, split_known) =
+                gpu_split_presentation(&hw.gpus, &hw.display_gpus, &s);
+            let discrete_drives_display = real_gpus(&hw.gpus)
+                .iter()
+                .find(|g| is_discrete_gpu(g))
+                .is_some_and(|d| gpu_drives_display(d, &hw.display_gpus));
+            if let (true, false, Some(load)) = (split_known, discrete_drives_display, discrete_load)
+            {
+                // A 0.0% reading is an awake-but-idle adapter, not a
+                // sleeping one: a sleeping discrete GPU has no
+                // counter instances at all. Name it as idle so the
+                // finding never reads as a load that is also zero.
+                let load_text = if load == 0.0 {
+                    "idle at 0.0% load".to_string()
+                } else {
+                    format!("load {load:.1}%")
+                };
+                let idle_note = if load == 0.0 {
+                    " A sleeping discrete GPU has no counter instances, so a 0.0% reading is an awake-but-idle adapter, not a sleeping one."
+                } else {
+                    ""
+                };
+                if efficient_active {
+                    push(
+                        Severity::Warn,
+                        "GPU",
+                        format!(
+                            "Discrete GPU is awake under Efficient ({load_text}) — the saving plan cannot keep it asleep while something runs on it."
+                        ),
+                        format!(
+                            "Passive GPU engine counters report a {load:.1}% load on the discrete GPU, which does not drive a display; Efficient is the active plan.{idle_note}"
+                        ),
+                        &format!("Close the apps using the discrete GPU — browsers, chat apps and overlays first — and wait 60 s; if the load stays, check which app woke it in Settings > Apps on GPU — each running app shows which GPU it is on; if it is not listed there, Task Manager's GPU column names it.{discrete_note}"),
+                    );
+                } else if hw.active_plan.is_empty() {
+                    push(
+                        Severity::Info,
+                        "GPU",
+                        format!(
+                            "Discrete GPU is awake ({load_text}) — the active plan could not be read, so it is unclear whether Efficient should be keeping it asleep."
+                        ),
+                        format!(
+                            "Passive GPU engine counters report a {load:.1}% load on the discrete GPU, which does not drive a display; the active plan is unread.{idle_note}"
+                        ),
+                        &format!("Re-scan so the active plan is read; if Efficient is the plan, close the apps using the discrete GPU — browsers, chat apps and overlays first — and wait 60 s; if the load stays, check which app woke it in Settings > Apps on GPU — each running app shows which GPU it is on; if it is not listed there, Task Manager's GPU column names it.{discrete_note}"),
+                    );
+                } else {
+                    // Third-party plan: the name was read, so the fix
+                    // says to apply a mode instead of re-scanning.
+                    let plan = &hw.active_plan;
+                    push(
+                        Severity::Info,
+                        "GPU",
+                        format!(
+                            "Discrete GPU is awake ({load_text}) — the active plan is '{plan}', not an AetherMode mode, so it is unclear whether Efficient should be keeping it asleep."
+                        ),
+                        format!(
+                            "Passive GPU engine counters report a {load:.1}% load on the discrete GPU, which does not drive a display; the active plan is '{plan}', which is not an AetherMode mode.{idle_note}"
+                        ),
+                        &format!("Apply Efficient in the dashboard to bring the machine under AetherMode, then close the apps using the discrete GPU — browsers, chat apps and overlays first — and wait 60 s; if the load stays, check which app woke it in Settings > Apps on GPU — each running app shows which GPU it is on; if it is not listed there, Task Manager's GPU column names it.{discrete_note}"),
+                    );
+                }
+            }
+        }
+
+        if let Some(w) = discharge.filter(|w| plausible_discharge_watts(*w)) {
+            if w > 35.0 && on_ac == Some(false) {
+                // Efficient already is the saving plan: a high drain
+                // under it is not the plan, it is something outside
+                // it (usually an app holding the discrete GPU awake),
+                // so name the plan instead of sending the user to
+                // re-apply the mode that is already active. Maximum
+                // is the opposite: the drain is the plan itself, so
+                // the fix is to switch to Efficient, not to hunt an
+                // app first.
+                let efficient_active = hw.active_plan == Mode::Efficient.plan_name();
+                let maximum_active = hw.active_plan == Mode::Maximum.plan_name();
+                let fix = if efficient_active {
+                    format!("Efficient is already the saving plan, so the drain is not the plan: close apps that wake the discrete GPU (browsers, chat, overlays), unplug external monitors, wait 60 s and check again.{discrete_note}")
+                } else if maximum_active {
+                    format!("Maximum is the performance plan, so the drain is the plan itself: switch to Efficient to cut it, then close apps that wake the discrete GPU (browsers, chat, overlays) if it stays high.{discrete_note}")
+                } else {
+                    format!("Close apps that wake the discrete GPU (browsers, chat, overlays), unplug external monitors, wait 60 s and check again.{discrete_note}")
+                };
                 push(
                     Severity::Warn,
                     "Battery",
-                    format!("High battery discharge: {w:.1} W."),
+                    if efficient_active {
+                        format!(
+                            "High battery discharge: {w:.1} W while {} is active.",
+                            Mode::Efficient.plan_name()
+                        )
+                    } else if maximum_active {
+                        format!(
+                            "High battery discharge: {w:.1} W while {} is active.",
+                            Mode::Maximum.plan_name()
+                        )
+                    } else {
+                        format!("High battery discharge: {w:.1} W.")
+                    },
                     "Battery driver discharge rate while on battery.".into(),
-                    "Close apps that wake the discrete GPU (browsers, chat, overlays), unplug external monitors, wait 60 s and check again.",
+                    &fix,
+                );
+            } else if w > 35.0 && on_ac == Some(true) && kind.is_portable() && hw.has_battery {
+                // Plugged in yet still draining: the high-discharge
+                // branch above only fires on battery, so a charger
+                // that cannot keep up with the load — undersized,
+                // or failing — drained the battery in silence while
+                // the user believed it was charging. Same 35 W bar
+                // as on battery: a small discharge on AC is driver
+                // noise, a 42 W one means the charger is losing.
+                // Maximum active names the app's own lever first,
+                // same as the on-battery and unknown-source arms:
+                // the drain may be the plan itself, and switching
+                // to Efficient cuts the load so the charger can
+                // catch up — before sending the user to buy a
+                // bigger charger for a drain the plan caused.
+                let maximum_active = hw.active_plan == Mode::Maximum.plan_name();
+                let fix = if maximum_active {
+                    format!("Maximum is the performance plan, so the drain may be the plan itself: switch to Efficient to cut the load so the charger can catch up, then use the original or a higher-wattage charger if it still drains. If the charger is already the original one, it may be failing — try another charger.{discrete_note}")
+                } else {
+                    format!("Use the original or a higher-wattage charger, or close heavy apps and unplug external monitors. If the charger is already the original one, it may be failing — try another charger.{discrete_note}")
+                };
+                push(
+                    Severity::Warn,
+                    "Battery",
+                    if maximum_active {
+                        format!(
+                            "Battery is discharging at {w:.1} W while plugged in under {} — the charger cannot keep up with the load.",
+                            Mode::Maximum.plan_name()
+                        )
+                    } else {
+                        format!(
+                            "Battery is discharging at {w:.1} W while plugged in — the charger cannot keep up with the load."
+                        )
+                    },
+                    "Battery driver discharge rate while plugged in.".into(),
+                    &fix,
+                );
+            } else if w > 35.0 && on_ac.is_none() && kind.is_portable() && hw.has_battery {
+                // Power source unread, but a 42 W drain is a drain
+                // either way: the summary line names it since run
+                // 63, but both warning arms above needed a known
+                // source, so diagnose stayed silent about the
+                // flagship finding. Warn with the source unknown
+                // in the finding; the fix says to re-scan so the
+                // per-source advice can follow. Maximum active
+                // names the app's own lever first, same as the
+                // on-battery arm: the drain may be the plan
+                // itself, not an app to hunt.
+                let maximum_active = hw.active_plan == Mode::Maximum.plan_name();
+                let fix = if maximum_active {
+                    format!("Maximum is the performance plan, so the drain may be the plan itself: switch to Efficient to cut it, then close apps that wake the discrete GPU (browsers, chat, overlays) if it stays high. The power source could not be read, so re-scan to tell on battery from plugged in.{discrete_note}")
+                } else {
+                    format!("The battery is draining fast, but the power source could not be read, so it is unclear whether this is on battery or while plugged in: close apps that wake the discrete GPU (browsers, chat, overlays), unplug external monitors, wait 60 s and re-scan.{discrete_note}")
+                };
+                push(
+                    Severity::Warn,
+                    "Battery",
+                    if maximum_active {
+                        format!(
+                            "High battery discharge: {w:.1} W while {} is active (power source unknown).",
+                            Mode::Maximum.plan_name()
+                        )
+                    } else {
+                        format!("High battery discharge: {w:.1} W (power source unknown).")
+                    },
+                    "Battery driver discharge rate with the power source unread.".into(),
+                    &fix,
+                );
+            } else if w <= 35.0
+                && on_ac == Some(true)
+                && kind.is_portable()
+                && hw.has_battery
+                && !charge.is_some_and(plausible_charge_watts)
+                && s.battery_percent
+                    .or(hw.battery_percent)
+                    .is_some_and(|p| p > cfg.low_battery_warning_percent)
+            {
+                // Slow drain while plugged in: below the 35 W
+                // warning bar, so the summary line (run 70),
+                // gauge (run 71), scan tile (run 72) and
+                // Detected card (run 73) all name the direction
+                // but diagnose stayed silent — the charger is
+                // losing slowly and the battery reaches the
+                // low-battery warning with no earlier heads-up.
+                // Info, not a warning: below 35 W the reading
+                // is as often driver noise as a real drain, so
+                // no wattage and no runtime estimate (run 70's
+                // rule). A plausible charge rate still wins — it
+                // is gaining charge. Silent at or below the
+                // low-battery warning level, and when the percent
+                // is unread: the plugged-in low-battery Warn
+                // already names the drain with wattage there.
+                // Maximum active names the app's own lever first,
+                // same as the warning arms.
+                let maximum_active = hw.active_plan == Mode::Maximum.plan_name();
+                let fix = if maximum_active {
+                    format!("Maximum is the performance plan, so the drain may be the plan itself: switch to Efficient to cut the load so the charger can catch up, then watch the battery percent — if it keeps falling, use the original or a higher-wattage charger.{discrete_note}")
+                } else {
+                    format!("Watch the battery percent: if it keeps falling, use the original or a higher-wattage charger, or close heavy apps. If it holds steady, the discharge is driver noise.{discrete_note}")
+                };
+                push(
+                    Severity::Info,
+                    "Battery",
+                    "Battery is discharging slowly while plugged in — the charger is not quite keeping up with the load.".into(),
+                    "Battery driver discharge rate while plugged in, below the 35 W warning bar.".into(),
+                    &fix,
+                );
+            } else if w <= 35.0
+                && on_ac.is_none()
+                && kind.is_portable()
+                && hw.has_battery
+                && !charge.is_some_and(plausible_charge_watts)
+                && s.battery_percent
+                    .or(hw.battery_percent)
+                    .is_some_and(|p| p > cfg.low_battery_warning_percent)
+            {
+                // Slow drain, power source unread: the summary line
+                // (run 92), gauge and scan tile (run 93) all name
+                // the direction, but diagnose stayed silent — the
+                // machine may be plugged in with a charger losing
+                // slowly, and the battery reaches the low-battery
+                // warning with no earlier heads-up. Info, no
+                // wattage, no estimate (run 70's rule). A plausible
+                // charge rate still wins — it is gaining charge.
+                // Silent at or below the low-battery warning level,
+                // and when the percent is unread: the unknown-source
+                // low-battery Warn (run 94) already names the drain
+                // there. On battery a slow drain is normal, so the
+                // fix says to re-scan: only a plugged-in drain is
+                // a charger losing. Maximum active names the app's
+                // own lever first, same as the warning arms.
+                let maximum_active = hw.active_plan == Mode::Maximum.plan_name();
+                let fix = if maximum_active {
+                    format!("Maximum is the performance plan, so the drain may be the plan itself: switch to Efficient to cut the load, then re-scan — if the machine is plugged in and the percent keeps falling, the charger cannot keep up.{discrete_note}")
+                } else {
+                    format!("Re-scan to tell plugged in from on battery: if the machine is plugged in and the percent keeps falling, the charger cannot keep up — use the original or a higher-wattage charger. If it holds steady, the discharge is driver noise.{discrete_note}")
+                };
+                push(
+                    Severity::Info,
+                    "Battery",
+                    "Battery is discharging slowly (power source unknown) — the machine may be plugged in with a charger that is not quite keeping up with the load.".into(),
+                    "Battery driver discharge rate with the power source unread, below the 35 W warning bar.".into(),
+                    &fix,
+                );
+            }
+        }
+        // Implausible rate on battery: the same silence run 4 fixed
+        // for a missing rate — a 500 W or 0.0 W reading is no reading
+        // at all, so say so instead of showing no Battery problem
+        // while a heavy drain stays invisible. Info, not a warning:
+        // a driver still settling can report a placeholder.
+        if let Some(w) = discharge.filter(|w| !plausible_discharge_watts(*w)) {
+            // Unknown source counts too: a 500 W reading is no
+            // reading at all whatever the source is. On AC the
+            // arm used to stay silent (run 12's rule: "the
+            // discharge rate is not expected to warn"), but that
+            // left the misreport invisible everywhere — the gauge
+            // falls through to "Plugged in" and the summary line
+            // misattributes it to the charge side — while the
+            // charge side already flags an implausible charge
+            // rate on AC and this arm already flags it on
+            // battery and with an unread source. A 500 W
+            // discharge reading while plugged in is a
+            // misreporting driver, not a real drain, so it gets
+            // the same Info, never the high-discharge warning.
+            if on_ac != Some(true) && kind.is_portable() && hw.has_battery {
+                push(
+                    Severity::Info,
+                    "Battery",
+                    format!(
+                        "Battery discharge rate is implausible{}, so the high-discharge warning cannot fire on it.",
+                        implausible_rate_value(w)
+                    ),
+                    if on_ac.is_none() {
+                        "Battery driver reported a rate outside any laptop pack while the power source is unknown.".into()
+                    } else {
+                        "Battery driver reported a rate outside any laptop pack while on battery.".into()
+                    },
+                    "Wait a few seconds and re-scan; a driver still settling can report a placeholder rate. If it stays implausible, the battery driver is misreporting and the discharge reading cannot be trusted.",
+                );
+            } else if on_ac == Some(true) && kind.is_portable() && hw.has_battery {
+                push(
+                    Severity::Info,
+                    "Battery",
+                    format!(
+                        "Battery discharge rate is implausible{} while plugged in, so the high-discharge warning cannot fire on it.",
+                        implausible_rate_value(w)
+                    ),
+                    "Battery driver reported a rate outside any laptop pack while plugged in.".into(),
+                    "Wait a few seconds and re-scan; a driver still settling can report a placeholder rate. If it stays implausible, the battery driver is misreporting and the discharge reading cannot be trusted.",
+                );
+            }
+        }
+        // No discharge reading on battery: the 42 W hunt is blind.
+        // The high-discharge warning above cannot fire without a
+        // rate, so say so instead of silently showing no Battery
+        // problem while a heavy drain stays invisible. Info, not a
+        // warning: some battery drivers simply never report a rate.
+        // An unread power source counts too: the warning cannot
+        // fire on a rate it never got, whatever the source is, and
+        // the unknown-source Info above names the source problem
+        // but not the missing rate — with both unread, neither
+        // finding alone says the hunt is blind. On AC it stays
+        // silent: a discharge rate is not expected to warn there.
+        if sensors.is_some()
+            && discharge.is_none()
+            && on_ac != Some(true)
+            && kind.is_portable()
+            && hw.has_battery
+        {
+            push(
+                Severity::Info,
+                "Battery",
+                if on_ac.is_none() {
+                    "Battery discharge rate was not read (power source unknown).".into()
+                } else {
+                    "Battery discharge rate was not read.".into()
+                },
+                if on_ac.is_none() {
+                    "Battery driver returned no discharge rate and the power source could not be read.".into()
+                } else {
+                    "Battery driver returned no discharge rate while on battery.".into()
+                },
+                "Wait a few seconds and re-scan; the high-discharge warning cannot fire until Windows reports a rate, so a heavy drain stays invisible until then.",
+            );
+        }
+        // Charge side of the same silence runs 4 and 12 fixed for
+        // discharge: on AC the time-to-full estimate needs a charge
+        // rate, and a missing or placeholder one makes the estimate
+        // vanish with no hint (the summary line only names the rate
+        // when one was read at all). Only while actually charging:
+        // percent known and below 100. At full charge no rate is
+        // expected, so an absent rate there is normal, not a missing
+        // reading. Info, not a warning: some drivers simply never
+        // report a charge rate.
+        let charging = on_ac == Some(true)
+            && kind.is_portable()
+            && hw.has_battery
+            && s.battery_percent
+                .or(hw.battery_percent)
+                .map(|p| p < 100)
+                .unwrap_or(false);
+        if charging {
+            if let Some(w) = charge.filter(|w| !plausible_charge_watts(*w)) {
+                push(
+                    Severity::Info,
+                    "Battery",
+                    format!(
+                        "Battery charge rate is implausible{}, so the time-to-full estimate cannot be trusted.",
+                        implausible_rate_value(w)
+                    ),
+                    "Battery driver reported a rate outside any laptop pack while plugged in and charging.".into(),
+                    "Wait a few seconds and re-scan; a driver still settling can report a placeholder rate. If it stays implausible, the battery driver is misreporting and the charge reading cannot be trusted.",
+                );
+            } else if sensors.is_some()
+                && charge.is_none()
+                && !discharge.is_some_and(plausible_discharge_watts)
+            {
+                // No charge rate while draining is not a missing
+                // charge reading: the slow-drain Info above (and
+                // the summary line since run 70) already names the
+                // drain, so this Info would claim a time-to-full
+                // estimate while the battery drains. The
+                // implausible-charge arm above stays ungated: a
+                // bad charge reading is a driver-health signal
+                // even while draining.
+                push(
+                    Severity::Info,
+                    "Battery",
+                    "Battery charge rate was not read.".into(),
+                    "Battery driver returned no charge rate while plugged in and charging.".into(),
+                    "Wait a few seconds and re-scan; the time-to-full estimate cannot be computed until Windows reports a rate, so a slow charge stays invisible until then.",
+                );
+            }
+        }
+        // Implausible charge rate with an unread power source: the
+        // charge arms above need on_ac Some(true), so a 500 W charge
+        // reading with an unread source stayed silent in diagnose
+        // while the summary line names it ("charge rate not read or
+        // implausible (power source unknown)") and the discharge
+        // side names an implausible discharge rate with an unread
+        // source ("Unknown source counts too"). A bad charge reading
+        // is a driver-health signal whatever the source is — on
+        // battery no charge rate is expected at all, so a 500 W one
+        // is misreporting, not charging. Same percent rule as the
+        // AC arm: at 100% no rate is expected. Info, not a warning.
+        // On battery this arm stays silent: the on-battery arm
+        // below owns the case there, naming the battery instead
+        // of the unread source.
+        if on_ac.is_none()
+            && kind.is_portable()
+            && hw.has_battery
+            && s.battery_percent
+                .or(hw.battery_percent)
+                .map(|p| p < 100)
+                .unwrap_or(false)
+        {
+            if let Some(w) = charge.filter(|w| !plausible_charge_watts(*w)) {
+                push(
+                    Severity::Info,
+                    "Battery",
+                    format!(
+                        "Battery charge rate is implausible{}, so the time-to-full estimate cannot be trusted (power source unknown).",
+                        implausible_rate_value(w)
+                    ),
+                    "Battery driver reported a rate outside any laptop pack while the power source could not be read.".into(),
+                    "Wait a few seconds and re-scan; a driver still settling can report a placeholder rate. If it stays implausible, the battery driver is misreporting and the charge reading cannot be trusted.",
+                );
+            }
+        }
+        // Plausible charge rate while on battery: the battery cannot
+        // charge while unplugged, so a readable charge rate here is
+        // a misreporting driver, not charging. The summary line and
+        // the gauge both ignore a charge rate on battery (their
+        // charge arms need AC or an unread source), and the arms
+        // above stay silent on battery by design — so without this
+        // Info the contradiction stayed invisible everywhere. The
+        // same driver-health signal the implausible-rate arms name,
+        // for a rate that looks plausible but cannot be true. Info,
+        // not a warning: the discharge side still owns the drain,
+        // and a plausible discharge alongside it is named there.
+        // No percent gate: a charge rate on battery contradicts at
+        // any percent, including 100% — a full battery on battery
+        // is still draining, not charging.
+        // Over-max charge rate while on battery: the plausible arm
+        // above owns readable rates, so a 500 W reading stayed
+        // invisible even though no charge rate is expected while
+        // unplugged at all — the unknown-source arm's own comment
+        // says a 500 W one on battery is misreporting, not
+        // charging, yet no arm flagged it. Only over-max counts:
+        // a 0.0 / negative / NaN charge reading on battery is the
+        // normal "not charging" placeholder, not a misreport.
+        if on_ac == Some(false) && kind.is_portable() && hw.has_battery {
+            if let Some(w) = charge.filter(|w| plausible_charge_watts(*w)) {
+                push(
+                    Severity::Info,
+                    "Battery",
+                    format!(
+                        "Battery charge rate is {w:.1} W while on battery — the battery cannot charge while unplugged, so the driver is misreporting."
+                    ),
+                    "Battery driver reported a charge rate while on battery.".into(),
+                    "Wait a few seconds and re-scan; if it stays, the battery driver is misreporting and the charge reading cannot be trusted.",
+                );
+            } else if let Some(w) = charge.filter(|w| *w > 300.0) {
+                push(
+                    Severity::Info,
+                    "Battery",
+                    format!(
+                        "Battery charge rate is implausible{} while on battery — no charge rate is expected while unplugged, so the driver is misreporting.",
+                        implausible_rate_value(w)
+                    ),
+                    "Battery driver reported a charge rate outside any laptop pack while on battery.".into(),
+                    "Wait a few seconds and re-scan; if it stays, the battery driver is misreporting and the charge reading cannot be trusted.",
                 );
             }
         }
@@ -7916,9 +9509,11 @@ pub fn diagnose(
     // apply (its headline, its [FAILED] step lines) are skipped: those
     // failures are already named above from the report itself, so the
     // Problems list and the log error count cannot contradict each
-    // other or double-count one failure.
-    let mut seen: Vec<String> = Vec::new();
-    let mut capped_errors = 0usize;
+    // other or double-count one failure. Identical lines are counted,
+    // not silently collapsed: a sensor poll that fails every few
+    // seconds used to look exactly like a one-off error, so the
+    // evidence now says how many times the same error was recorded.
+    let mut counts: Vec<(String, usize)> = Vec::new();
     for line in log.iter().filter(|l| l.level == LogLevel::Error) {
         if let Some(r) = report {
             if line.text == r.headline() {
@@ -7936,19 +9531,24 @@ pub fn diagnose(
                 }
             }
         }
-        if seen.contains(&line.text) {
-            continue;
+        if let Some(entry) = counts.iter_mut().find(|(t, _)| *t == line.text) {
+            entry.1 += 1;
+        } else {
+            counts.push((line.text.clone(), 1));
         }
-        if seen.len() >= 10 {
-            capped_errors += 1;
-            continue;
-        }
-        seen.push(line.text.clone());
+    }
+    let capped_errors = counts.len().saturating_sub(10);
+    for (text, n) in counts.into_iter().take(10) {
+        let evidence = if n > 1 {
+            format!("{text} (recorded {n} times in this session)")
+        } else {
+            text
+        };
         push(
             Severity::Error,
             "Session log",
             "Error recorded in the session log.".into(),
-            line.text.clone(),
+            evidence,
             "See the log page (filter: Errors) for context.",
         );
     }
@@ -8011,6 +9611,31 @@ pub fn diagnostic_full(
     for line in hw.summary_lines() {
         out.push_str(&format!("- {line}\n"));
     }
+    // Same apps-and-GPU line the scan log shows (run 31), so the
+    // copied report carries the same evidence for the 42 W hunt:
+    // which app is pinned to the discrete GPU under the running
+    // mode. The mode comes from the hardware record itself, so
+    // Mixed/Unknown stays bare names, and nothing discovered
+    // adds no line at all.
+    let mode = match hw.current_mode {
+        CurrentMode::Maximum => Some(Mode::Maximum),
+        CurrentMode::Efficient => Some(Mode::Efficient),
+        _ => None,
+    };
+    if let Some(line) = discovered_apps_summary_line(hw, mode, cfg) {
+        out.push_str(&format!("- {line}\n"));
+    }
+    // The status line, header chip and re-detect log name the running
+    // mode through current_mode_display (run 23), but the copied
+    // report — the artifact a user sends for support — never said
+    // which mode is running at all. A foreign plan or a drifted mode
+    // is flagged under Problems, but a cleanly running mode was
+    // invisible, so a support reader could not tell Maximum from
+    // Efficient.
+    out.push_str(&format!(
+        "- Current mode: {}\n",
+        current_mode_display(hw.current_mode, &hw.active_plan)
+    ));
     // Same sensors the Diagnostics page used, so the exported
     // report can never disagree with the page it was copied from.
     let problems = diagnose(hw, cfg, report, sensors, log);
@@ -8762,6 +10387,259 @@ pub fn battery_temperature_label(tenths_c: i32) -> String {
 
 /// instead of inventing a number. Rounded to the nearest 5 minutes:
 /// the inputs do not support minute precision.
+/// A battery power rate Windows actually measured. Below 0.5 W the
+/// driver is still settling and reports a placeholder 0; above
+/// 200 W discharge / 300 W charge is outside any laptop pack. The
+/// dashboard and the scan/report battery line must never print a
+/// placeholder as a real wattage ("dash not fake 0%").
+pub fn plausible_discharge_watts(w: f32) -> bool {
+    w.is_finite() && (0.5..=200.0).contains(&w)
+}
+
+pub fn plausible_charge_watts(w: f32) -> bool {
+    w.is_finite() && (0.5..=300.0).contains(&w)
+}
+
+/// Parenthetical wattage for an implausible-rate finding: a finite
+/// rate is named by value, a non-finite one (inf/NaN from a
+/// divide-by-zero in the driver's rate math) is not — no surface
+/// may ever print "inf W" or "NaN W". The summary line already
+/// stayed generic for non-finite readings since run 136; diagnose
+/// keeps the finding and drops only the value, so the misreport
+/// signal survives while the fake wattage does not.
+fn implausible_rate_value(w: f32) -> String {
+    if w.is_finite() {
+        format!(" ({w:.1} W)")
+    } else {
+        String::new()
+    }
+}
+
+/// True when applying Maximum should ask first: known on battery, or
+/// the power source is unread on a portable machine (it may be on
+/// battery, and the scan snapshot says nothing either way). A desktop
+/// never asks: no battery to drain, and an unread source there is a
+/// driver gap, not a battery risk. The confirm dialog's stale check
+/// must use this too, or the dialog opens and closes on the same frame.
+pub fn maximum_on_battery_confirm_needed(on_ac: Option<bool>, portable: bool) -> bool {
+    on_ac == Some(false) || (portable && on_ac.is_none())
+}
+
+/// Title + body for the Maximum confirm dialog. The known case states
+/// the machine is unplugged; the unread-source case must not claim
+/// that — it says the source could not be read and the machine may be
+/// on battery. Only called when `maximum_on_battery_confirm_needed`
+/// is true, so `Some(true)` never reaches here.
+pub fn max_on_battery_dialog(on_ac: Option<bool>) -> (&'static str, &'static str) {
+    match on_ac {
+        Some(false) => (
+            "Apply Maximum on battery?",
+            "This machine is not plugged in. Maximum keeps full boost, no parking and full brightness, so the battery will drain fast. Efficient is recommended on battery.",
+        ),
+        _ => (
+            "Apply Maximum — power source unknown?",
+            "The power source could not be read, so this machine may be on battery. Maximum keeps full boost, no parking and full brightness, so the battery would drain fast if it is unplugged. Efficient is recommended on battery.",
+        ),
+    }
+}
+
+/// Charge note appended to the Maximum confirm dialog body. The
+/// decision to apply Maximum on battery needs the actual charge, not
+/// just "drains fast" — at 6% the machine may hibernate mid-work, and
+/// the user confirming blind cannot weigh that. None when the percent
+/// was not read, or outside 0-100%: never invent a charge level. The
+/// runtime is the `battery_runtime_minutes` estimate, so it is only
+/// named when the discharge rate supports one. 0% is a real reading
+/// (`battery_percent_from_raw` passes raw 0 through; only raw 255
+/// means unknown), not an unread one — a machine at 0% is about to
+/// shut off, so it gets its own wording instead of falling through
+/// to the "could not be read" note, which would be wrong.
+/// When the percent is known but no runtime exists, the note now
+/// names why the time left is unknown instead of leaving the user
+/// to guess it from the percent alone: an unread or implausible
+/// discharge rate, or an unread/out-of-range capacity. The bounds
+/// case (a readable rate and capacity whose estimate falls outside
+/// 1 minute–48 hours) stays silent — neither input is broken, so
+/// there is nothing to blame. Mirrors the unread-charge note,
+/// which says "how much time is left is unknown" when the percent
+/// itself is unread.
+pub fn max_on_battery_charge_note(
+    percent: Option<u32>,
+    runtime_minutes: Option<u32>,
+    low_battery_warning_percent: u32,
+    discharge_watts: Option<f32>,
+    full_mwh: Option<u32>,
+) -> Option<String> {
+    let percent = percent.filter(|p| (0..=100).contains(p))?;
+    if percent == 0 {
+        return Some(" Battery is at 0% — the machine may shut off at any moment.".to_string());
+    }
+    let mut note = match runtime_minutes {
+        Some(minutes) => format!(
+            " Battery is at {percent}% — about {minutes} minutes left at the current drain."
+        ),
+        None => {
+            let mut bare = format!(" Battery is at {percent}%.");
+            if !discharge_watts.is_some_and(plausible_discharge_watts) {
+                bare.push_str(" Time left is unknown — the discharge rate could not be read.");
+            } else if !full_mwh.is_some_and(|f| (1_000..=300_000).contains(&f)) {
+                bare.push_str(" Time left is unknown — the battery capacity could not be read.");
+            }
+            bare
+        }
+    };
+    if percent <= low_battery_warning_percent {
+        note.push_str(&format!(
+            " That is at or below the low-battery warning level ({low_battery_warning_percent}%)."
+        ));
+    }
+    Some(note)
+}
+
+/// Note for the Maximum confirm dialog when the battery charge could
+/// not be read at all: `max_on_battery_charge_note` returns None
+/// then, so the dialog would show no charge information and the user
+/// would confirm Maximum on battery blind — the battery may be nearly
+/// dead. Only when a battery exists: a machine with no battery has
+/// nothing to drain, and the note must never invent a charge risk.
+pub fn max_on_battery_unread_charge_note(has_battery: bool) -> Option<&'static str> {
+    if has_battery {
+        Some(" Battery charge could not be read, so how much time is left is unknown — plug in before applying Maximum if the charge may be low.")
+    } else {
+        None
+    }
+}
+
+/// Note for the Maximum confirm dialog when the critical-battery
+/// hibernate rescue is provably absent: hibernate explicitly
+/// disabled, or a reduced hiberfile (Fast Startup only). The dialog
+/// already names the charge and the low-battery level, but at a low
+/// charge Maximum drains fastest and the rescue is what saves open
+/// work at 5% — confirming without knowing it is gone risks a hard
+/// power-off with unsaved work lost. Unknown stays silent: an absent
+/// or unreadable value is not proof the rescue is gone, and
+/// diagnose's own hibernate arm says the same. The reduced branch
+/// mirrors diagnose (run 25372's test): reduced + hibernate not
+/// disabled still cannot hibernate.
+pub fn max_on_battery_hibernate_note(
+    hibernate_enabled: Option<bool>,
+    hiberfile_reduced: Option<bool>,
+) -> Option<&'static str> {
+    if hibernate_enabled == Some(false) {
+        Some(" Hibernate is disabled in Windows, so there is no last-resort save at 5% — if the battery runs out, the machine powers off and unsaved work is lost.")
+    } else if hiberfile_reduced == Some(true) && hibernate_enabled != Some(false) {
+        Some(" The hibernation file is the reduced type (Fast Startup only), so the critical-battery hibernate cannot save open work at 5% — if the battery runs out, the machine powers off and unsaved work is lost.")
+    } else {
+        None
+    }
+}
+
+/// Note for the Maximum confirm dialog when the battery is worn: the
+/// charge note names the percent, but a percent is a share of the
+/// *current* full charge, not of a new battery — at 55% health, 62%
+/// charge is only about 34% of a new battery, so a user judging the
+/// time left by the percent alone overestimates it. The runtime
+/// estimate in the charge note is already honest (it uses full
+/// capacity), so this note only reframes the percent. Mirrors
+/// diagnose's health tiers: below 40% the low-battery warnings leave
+/// little real reserve. Silent at 80% or above, or when either number
+/// was not read — never invent wear.
+pub fn max_on_battery_health_note(percent: Option<u32>, health: Option<u32>) -> Option<String> {
+    let health = health.filter(|h| *h < 80)?;
+    let percent = percent.filter(|p| (0..=100).contains(p))?;
+    let effective = percent * health / 100;
+    let tail = if health < 40 {
+        " The low-battery warnings leave little real reserve at this health."
+    } else if health < 60 {
+        " A sudden drop can reach the critical hibernate with little warning."
+    } else {
+        ""
+    };
+    Some(format!(
+        " Battery health is {health}% of design capacity, so {percent}% charge is only about {effective}% of a new battery's charge — expect shorter unplugged time than the percent suggests.{tail}"
+    ))
+}
+
+/// Tone of the caption under the Dashboard Apply button: Warning (amber),
+/// Success (green) or Neutral (faint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyCaptionTone {
+    Warning,
+    Success,
+    Neutral,
+}
+
+/// Caption under the Dashboard Apply button. Mirrors the Maximum
+/// confirm (run 99): known on battery warns for Maximum and reassures
+/// for Efficient; an unread source on a portable machine warns for
+/// Maximum too — the machine may be on battery — and must not claim
+/// Efficient "is the right mode", since the source is unknown. A
+/// desktop never warns: no battery to drain.
+pub fn apply_button_caption(
+    on_ac: Option<bool>,
+    portable: bool,
+    target_maximum: bool,
+    settings_dirty: bool,
+) -> (&'static str, ApplyCaptionTone) {
+    match (on_ac, portable, target_maximum) {
+        (Some(false), _, true) => (
+            "On battery: Maximum drains fast. Efficient is recommended.",
+            ApplyCaptionTone::Warning,
+        ),
+        (Some(false), _, false) => (
+            "On battery: Efficient is the right mode.",
+            ApplyCaptionTone::Success,
+        ),
+        (None, true, true) => (
+            "Power source unknown: Maximum may drain fast if on battery. Efficient is recommended.",
+            ApplyCaptionTone::Warning,
+        ),
+        _ => (
+            if settings_dirty {
+                "Unsaved settings save first · backup taken · verified after."
+            } else {
+                "Settings save first · backup taken · every value verified after."
+            },
+            ApplyCaptionTone::Neutral,
+        ),
+    }
+}
+
+/// Escalated Apply-button caption for Maximum when the battery is at or
+/// below the low-battery warning level. The static caption (run 104) warns
+/// only that Maximum "drains fast", and the confirm modal (run 106) names
+/// the charge — but the caption is what the user reads before pressing
+/// Apply, so a 6% battery deserves the number there too. Returns None when
+/// no escalation applies (target is not Maximum, desktop, plugged in,
+/// percent unread/out of range, or above the warning level); the caller
+/// falls back to `apply_button_caption`.
+pub fn apply_button_caption_low_battery(
+    on_ac: Option<bool>,
+    portable: bool,
+    target_maximum: bool,
+    percent: Option<u32>,
+    warning_level: u32,
+) -> Option<String> {
+    if !target_maximum || !portable {
+        return None;
+    }
+    if !matches!(on_ac, Some(false) | None) {
+        return None;
+    }
+    let p = percent.filter(|p| (1..=100).contains(p))?;
+    if p > warning_level {
+        return None;
+    }
+    Some(match on_ac {
+        Some(false) => format!(
+            "Battery at {p}% — at or below the low-battery warning level ({warning_level}%). Maximum could drain it to hibernation. Efficient is recommended."
+        ),
+        _ => format!(
+            "Battery at {p}% — at or below the low-battery warning level ({warning_level}%). Maximum may drain it fast if on battery. Efficient is recommended."
+        ),
+    })
+}
+
 pub fn battery_runtime_minutes(
     percent: Option<u32>,
     full_mwh: Option<u32>,
@@ -8771,7 +10649,7 @@ pub fn battery_runtime_minutes(
     // 1 Wh to 300 Wh covers handhelds through large laptop packs and
     // excludes placeholder capacities some firmware reports.
     let full_mwh = full_mwh.filter(|f| (1_000..=300_000).contains(f))?;
-    let watts = discharge_watts.filter(|w| w.is_finite() && (0.5..=200.0).contains(w))?;
+    let watts = discharge_watts.filter(|w| plausible_discharge_watts(*w))?;
     let remaining_wh = full_mwh as f64 / 1000.0 * percent as f64 / 100.0;
     let minutes = remaining_wh / watts as f64 * 60.0;
     if !minutes.is_finite() || minutes < 1.0 || minutes > 48.0 * 60.0 {
@@ -8779,6 +10657,60 @@ pub fn battery_runtime_minutes(
     }
     let rounded = (minutes / 5.0).round() * 5.0;
     Some((rounded as u32).max(5))
+}
+
+/// Why `battery_runtime_minutes` returned None, in the order the
+/// estimate needs its inputs: percent, capacity, then rate. The
+/// scan/report battery line names the reason instead of silently
+/// dropping the estimate, so a missing time is never mistaken for
+/// a battery that simply has no estimate to show.
+pub fn battery_runtime_missing_reason(
+    percent: Option<u32>,
+    full_mwh: Option<u32>,
+    discharge_watts: Option<f32>,
+) -> Option<&'static str> {
+    if percent.filter(|p| (1..=100).contains(p)).is_none() {
+        return Some("battery percent not read");
+    }
+    if full_mwh.filter(|f| (1_000..=300_000).contains(f)).is_none() {
+        return Some("full-charge capacity not read");
+    }
+    let watts = discharge_watts.filter(|w| plausible_discharge_watts(*w));
+    if watts.is_none() {
+        return Some("discharge rate not read or implausible");
+    }
+    let remaining_wh = full_mwh.unwrap() as f64 / 1000.0 * percent.unwrap() as f64 / 100.0;
+    let minutes = remaining_wh / watts.unwrap() as f64 * 60.0;
+    if !minutes.is_finite() || minutes < 1.0 || minutes > 48.0 * 60.0 {
+        return Some("runtime estimate out of range");
+    }
+    None
+}
+
+/// Why no time-to-full estimate exists, charge side of
+/// `battery_runtime_missing_reason`: first failure wins. At 100% no
+/// estimate is expected, so there is nothing missing to explain; an
+/// unknown percent cannot tell charging from full, so it stays silent
+/// here (the unread charge level is flagged elsewhere).
+pub fn battery_charge_missing_reason(
+    percent: Option<u32>,
+    full_mwh: Option<u32>,
+    charge_watts: Option<f32>,
+) -> Option<&'static str> {
+    let percent = percent.filter(|p| *p < 100)?;
+    if full_mwh.filter(|f| (1_000..=300_000).contains(f)).is_none() {
+        return Some("full-charge capacity not read");
+    }
+    let watts = charge_watts.filter(|w| plausible_charge_watts(*w));
+    if watts.is_none() {
+        return Some("charge rate not read or implausible");
+    }
+    let missing_wh = full_mwh.unwrap() as f64 / 1000.0 * (100 - percent) as f64 / 100.0;
+    let minutes = missing_wh / watts.unwrap() as f64 * 60.0;
+    if !minutes.is_finite() || minutes < 1.0 || minutes > 24.0 * 60.0 {
+        return Some("time-to-full estimate out of range");
+    }
+    None
 }
 
 /// Plain label for a runtime estimate, for example "about 3 h 20 min
@@ -8831,7 +10763,7 @@ pub fn battery_charge_minutes(
     let full_mwh = full_mwh.filter(|f| (1_000..=300_000).contains(f))?;
     // 0.5 W trickle to 300 W fast charge; outside that the rate is a
     // placeholder, not a measurement.
-    let watts = charge_watts.filter(|w| w.is_finite() && (0.5..=300.0).contains(w))?;
+    let watts = charge_watts.filter(|w| plausible_charge_watts(*w))?;
     let missing_wh = full_mwh as f64 / 1000.0 * (100 - percent) as f64 / 100.0;
     let minutes = missing_wh / watts as f64 * 60.0;
     if !minutes.is_finite() || minutes < 1.0 || minutes > 24.0 * 60.0 {
@@ -8870,6 +10802,435 @@ pub fn battery_charge_short_label(minutes: u32) -> String {
     } else {
         format!("~{minutes} min to full")
     }
+}
+
+/// Dashboard Battery gauge sub-text: the one-line version of the
+/// scan line's battery branch — short estimate labels, and the same
+/// missing-reason honesty when the estimate cannot be computed, so
+/// the gauge never shows a bare wattage with a silently dropped
+/// estimate (runs 7/15 fixed the scan line; the gauge kept the
+/// silence). Extracted from `gauge_strip` so it is unit-testable
+/// without an egui context. Rates resolve live-first, scan-fallback:
+/// the gauge already falls back to the scan for percent and power
+/// source, but passed only the live rates, so a missed live poll
+/// dropped the wattage and the estimate even though the scan knew
+/// them (same rule runs 32/36 applied to diagnose).
+#[allow(clippy::too_many_arguments)]
+pub fn battery_gauge_sub(
+    on_ac: Option<bool>,
+    discharge_watts: Option<f32>,
+    charge_watts: Option<f32>,
+    scan_discharge_watts: Option<f32>,
+    scan_charge_watts: Option<f32>,
+    percent: Option<u32>,
+    full_mwh: Option<u32>,
+    health: Option<u32>,
+) -> String {
+    let discharge_watts = discharge_watts.or(scan_discharge_watts);
+    let charge_watts = charge_watts.or(scan_charge_watts);
+    // No-rate arms name why the estimate is missing when one is
+    // expected (run 41 fixed the same silence on the summary line;
+    // the gauge kept it): percent 1-100 on battery is draining, so
+    // a missing rate means a missing runtime estimate; on AC a
+    // percent below 100 means a missing time-to-full. Percent
+    // unknown or 0 stays bare, as on the summary line.
+    let runtime_suffix = percent
+        .filter(|p| (1..=100).contains(p))
+        .and_then(|_| battery_runtime_missing_reason(percent, full_mwh, discharge_watts))
+        .map(|r| format!(" · estimate unavailable ({r})"))
+        .unwrap_or_default();
+    let charge_suffix = battery_charge_missing_reason(percent, full_mwh, charge_watts)
+        .map(|r| format!(" · estimate unavailable ({r})"))
+        .unwrap_or_default();
+    // Health used to show only in the no-rate arms ("On battery ·
+    // health 90%") and vanished the moment a rate was known, so a
+    // worn battery read "Discharging · 42.0 W · ~45 min left" with
+    // no hint it was worn — the one number that says the battery is
+    // degraded disappeared in exactly the normal case. It now rides
+    // right after the wattage in the rate arms too, before the
+    // estimate, mirroring the no-rate arm order.
+    let health_suffix = health
+        .map(|h| format!(" · health {h}%"))
+        .unwrap_or_default();
+    match (on_ac, discharge_watts, charge_watts, health) {
+        (Some(false), Some(w), _, _) if plausible_discharge_watts(w) => {
+            let estimate = match battery_runtime_minutes(percent, full_mwh, discharge_watts) {
+                Some(m) => format!(" · {}", battery_runtime_short_label(m)),
+                None => battery_runtime_missing_reason(percent, full_mwh, discharge_watts)
+                    .map(|r| format!(" · estimate unavailable ({r})"))
+                    .unwrap_or_default(),
+            };
+            format!("Discharging · {w:.1} W{health_suffix}{estimate}")
+        }
+        // Implausible discharge while on battery (run 132, mirrors
+        // run 131's plugged-in arm and run 12's diagnose arm): a
+        // 500 W discharge reading is a misreporting driver, but the
+        // gauge fell through to "On battery · health 90% ·
+        // estimate unavailable (discharge rate not read or
+        // implausible)" and hid it — the flagship dashboard
+        // surface contradicted diagnose, which Infos the same
+        // reading. Only over-max counts: 0.0 / negative / NaN is
+        // the normal "not discharging" placeholder of a
+        // still-settling driver, not a misreport, and the 500 W is
+        // named as implausible, never as a real drain.
+        (Some(false), Some(w), _, _) if w.is_finite() && w > 200.0 => {
+            format!("On battery · discharge rate implausible ({w:.1} W){health_suffix}")
+        }
+        // Implausible charge while on battery (run 140, mirrors
+        // runs 131/132/134 for discharge and run 12's diagnose
+        // arm): a 500 W charge reading is a misreporting driver —
+        // no charge rate is expected while unplugged at all — but
+        // the gauge fell through to "On battery · health 90% ·
+        // estimate unavailable (discharge rate not read or
+        // implausible)" and hid it while diagnose Infos the same
+        // reading. Only over-max counts (> 300.0, the
+        // plausible-charge ceiling): 0.0 / negative / NaN is the
+        // normal placeholder of a still-settling driver, not a
+        // misreport, and the 500 W is named as implausible, never
+        // as a real charge. Sits below the discharge arms, so a
+        // real drain still wins.
+        (Some(false), _, Some(w), _) if w.is_finite() && w > 300.0 => {
+            format!("On battery · charge rate implausible ({w:.1} W){health_suffix}")
+        }
+        // No rate, or a placeholder 0 from a still-settling driver:
+        // never "0.0 W" — but the missing estimate is named, not
+        // dropped silently.
+        (Some(false), _, _, Some(h)) => {
+            format!("On battery · health {h}%{runtime_suffix}")
+        }
+        (Some(false), _, _, None) => format!("On battery{runtime_suffix}"),
+        // Discharging while plugged in (run 50's diagnose case): the
+        // charger cannot keep up, so the battery drains on AC. The
+        // gauge used to fall through to "Plugged in · health 90%"
+        // and hide the drain entirely — the flagship dashboard
+        // surface said nothing while diagnose warned. Same 35 W bar
+        // as the warning, so a small on-AC discharge stays driver
+        // noise and the charge arm still wins for it. Discharge
+        // wins over a contradictory charge reading, as the warning
+        // does in diagnose.
+        (Some(true), Some(w), _, _) if plausible_discharge_watts(w) && w > 35.0 => {
+            let estimate = match battery_runtime_minutes(percent, full_mwh, discharge_watts) {
+                Some(m) => format!(" · {}", battery_runtime_short_label(m)),
+                None => battery_runtime_missing_reason(percent, full_mwh, discharge_watts)
+                    .map(|r| format!(" · estimate unavailable ({r})"))
+                    .unwrap_or_default(),
+            };
+            format!("Discharging while plugged in · {w:.1} W{health_suffix}{estimate}")
+        }
+        // Slow discharge while plugged in (run 71, mirrors run 70's
+        // summary-line arm): an 8 W drain on AC fell through to
+        // "Plugged in · health 90% · estimate unavailable (charge
+        // rate not read)", implying the battery was charging while
+        // it drained — the flagship dashboard surface contradicted
+        // diagnose for the exact scenario run 69 fixed. Direction
+        // only — no wattage, no runtime estimate — so no precision
+        // is claimed the reading does not support. A plausible
+        // charge rate still wins; an implausible charge reading
+        // does not count as charging.
+        (Some(true), Some(w), _, _)
+            if plausible_discharge_watts(w)
+                && w <= 35.0
+                && !charge_watts.is_some_and(plausible_charge_watts) =>
+        {
+            format!("Discharging slowly while plugged in{health_suffix}")
+        }
+        (Some(true), _, Some(w), _) if plausible_charge_watts(w) => {
+            let estimate = match battery_charge_minutes(percent, full_mwh, charge_watts) {
+                Some(m) => format!(" · {}", battery_charge_short_label(m)),
+                // At 100% the reason fn returns None and the gauge
+                // stays bare, as no estimate is expected there.
+                None => battery_charge_missing_reason(percent, full_mwh, charge_watts)
+                    .map(|r| format!(" · estimate unavailable ({r})"))
+                    .unwrap_or_default(),
+            };
+            format!("Charging · {w:.1} W{health_suffix}{estimate}")
+        }
+        // Implausible discharge while plugged in (run 131, mirrors
+        // run 125's diagnose arm): a 500 W discharge reading is a
+        // misreporting driver, but the gauge fell through to
+        // "Plugged in · health 90% · estimate unavailable (charge
+        // rate not read or implausible)" and hid it — the flagship
+        // dashboard surface contradicted diagnose, which Infos the
+        // same reading. Only over-max counts: 0.0 / negative / NaN
+        // is the normal "not discharging" placeholder on AC, not a
+        // misreport, and the 500 W is named as implausible, never
+        // as a real drain. A plausible charge rate still wins — it
+        // is gaining charge — so this arm sits below the charge
+        // arm.
+        (Some(true), Some(w), _, _) if w.is_finite() && w > 200.0 => {
+            format!("Plugged in · discharge rate implausible ({w:.1} W){health_suffix}")
+        }
+        // Implausible charge while plugged in (run 140, mirrors
+        // run 131's discharge arm and run 12's diagnose arm): a
+        // 500 W charge reading is a misreporting driver, but the
+        // gauge fell through to "Plugged in · health 90% ·
+        // estimate unavailable (charge rate not read or
+        // implausible)" and hid it — conflating a misreport with
+        // a missing rate — while diagnose Infos the same reading.
+        // Only over-max counts (> 300.0, the plausible-charge
+        // ceiling); a plausible charge rate still wins, it is
+        // gaining charge, so this arm sits below the charge arm.
+        (Some(true), _, Some(w), _) if w.is_finite() && w > 300.0 => {
+            format!("Plugged in · charge rate implausible ({w:.1} W){health_suffix}")
+        }
+        (Some(true), _, _, Some(h)) => {
+            format!("Plugged in · health {h}%{charge_suffix}")
+        }
+        (Some(true), _, _, None) => format!("Plugged in (AC){charge_suffix}"),
+        // Unknown source with a known rate (run 65): diagnose has
+        // warned on a 42 W drain with an unread source since run
+        // 64, but the gauge still said only "Source unknown" and
+        // hid the drain — the flagship dashboard surface stayed
+        // silent while Diagnostics warned. A plausible discharge
+        // names the drain (with the source named as unknown, so
+        // no per-source advice is implied); a plausible charge
+        // names the charge the same way. Discharge wins over a
+        // contradictory charge reading, as elsewhere. Run 93
+        // splits the discharge arm at the 35 W bar, as the
+        // summary line does since run 92: a slow drain is
+        // direction-only, and a plausible charge wins over it.
+        (None, Some(w), _, _) if plausible_discharge_watts(w) && w > 35.0 => {
+            let estimate = match battery_runtime_minutes(percent, full_mwh, discharge_watts) {
+                Some(m) => format!(" · {}", battery_runtime_short_label(m)),
+                None => battery_runtime_missing_reason(percent, full_mwh, discharge_watts)
+                    .map(|r| format!(" · estimate unavailable ({r})"))
+                    .unwrap_or_default(),
+            };
+            format!("Discharging · {w:.1} W (source unknown){health_suffix}{estimate}")
+        }
+        // Slow discharge with an unread source (run 93, mirrors
+        // run 92's summary-line arm): below the 35 W bar the
+        // reading is driver noise as often as a real drain, and
+        // the machine may well be plugged in — direction only,
+        // no wattage, no runtime estimate. A plausible charge
+        // rate still wins; an implausible charge reading does
+        // not count as charging.
+        (None, Some(w), _, _)
+            if plausible_discharge_watts(w)
+                && w <= 35.0
+                && !charge_watts.is_some_and(plausible_charge_watts) =>
+        {
+            format!("Discharging slowly (source unknown){health_suffix}")
+        }
+        (None, _, Some(w), _) if plausible_charge_watts(w) => {
+            let estimate = match battery_charge_minutes(percent, full_mwh, charge_watts) {
+                Some(m) => format!(" · {}", battery_charge_short_label(m)),
+                None => battery_charge_missing_reason(percent, full_mwh, charge_watts)
+                    .map(|r| format!(" · estimate unavailable ({r})"))
+                    .unwrap_or_default(),
+            };
+            format!("Charging · {w:.1} W (source unknown){health_suffix}{estimate}")
+        }
+        // Implausible discharge with an unread source (run 134,
+        // mirrors run 131's plugged-in arm, run 132's on-battery
+        // arm and run 12's diagnose arm): a 500 W discharge
+        // reading is a misreporting driver, but the gauge fell
+        // through to "Source unknown · health 90%" and hid it —
+        // the flagship dashboard surface contradicted diagnose,
+        // which Infos the same reading with an unread source.
+        // Only over-max counts: 0.0 / negative / NaN is the
+        // normal "not discharging" placeholder of a
+        // still-settling driver, not a misreport, and the 500 W
+        // is named as implausible, never as a real drain. A
+        // plausible charge rate still wins — it is gaining
+        // charge — so this arm sits below the charge arm.
+        (None, Some(w), _, _) if w.is_finite() && w > 200.0 => {
+            format!("Source unknown · discharge rate implausible ({w:.1} W){health_suffix}")
+        }
+        // Implausible charge with an unread source (run 140,
+        // mirrors run 134's discharge arm and run 12's diagnose
+        // arm): a 500 W charge reading is a misreporting driver,
+        // but the gauge fell through to "Source unknown · health
+        // 90%" and hid it while diagnose Infos the same reading.
+        // Only over-max counts (> 300.0, the plausible-charge
+        // ceiling); a plausible charge rate still wins, so this
+        // arm sits below the charge arm.
+        (None, _, Some(w), _) if w.is_finite() && w > 300.0 => {
+            format!("Source unknown · charge rate implausible ({w:.1} W){health_suffix}")
+        }
+        // No rate and no source: health is still worth showing —
+        // the bare arm used to drop it.
+        (None, _, _, Some(h)) => format!("Source unknown · health {h}%"),
+        _ => "Source unknown".into(),
+    }
+}
+
+/// Scan-tile BATTERY detail estimate suffix: the full-label version
+/// of `battery_gauge_sub`'s estimate arm. The tile used to drop both
+/// estimates silently (`None => String::new()`), so a plugged-in
+/// laptop at 62% showed a bare "Plugged in · health 90%" with no
+/// hint the time-to-full estimate was missing (run 19 fixed the same
+/// silence on the gauge; the tile kept it). Gated on the power
+/// source, so only one side ever appears — except when the source is
+/// unknown, where a known rate still yields an estimate (the tile
+/// already says the source is unknown, so the suffix only adds the
+/// estimate); discharge wins over a contradictory charge reading,
+/// as on the summary line (run 63) and the gauge (run 65). Silent
+/// at 100% on the charge side (no estimate is expected there) and
+/// when no rate was read at all (nothing to name).
+pub fn battery_scan_estimate_suffix(
+    on_ac: Option<bool>,
+    percent: Option<u32>,
+    full_mwh: Option<u32>,
+    discharge_watts: Option<f32>,
+    charge_watts: Option<f32>,
+) -> String {
+    // Over-max discharge reading (run 135): a 500 W discharge is a
+    // misreporting driver, not a real drain — the gauge names the
+    // value since runs 131/132/134, but this suffix only said
+    // "not read or implausible", conflating a misreport with a
+    // missing rate (and on AC blaming the charge side). Only
+    // over-max counts: 0.0 / negative / NaN is the normal
+    // "not discharging" placeholder of a still-settling driver.
+    let implausible_discharge = discharge_watts.filter(|w| w.is_finite() && *w > 200.0);
+    match on_ac {
+        Some(false) => {
+            // Implausible discharge (run 135, mirrors gauge run
+            // 132 and run 12's diagnose arm): named by value
+            // instead of the generic "not read or implausible",
+            // which hid whether the rate was missing or the driver
+            // was misreporting.
+            if let Some(text) =
+                implausible_discharge.map(|w| format!(" · discharge rate implausible ({w:.1} W)"))
+            {
+                return text;
+            }
+            match battery_runtime_minutes(percent, full_mwh, discharge_watts) {
+                Some(m) => format!(" · {}", battery_runtime_label(m)),
+                None => battery_runtime_missing_reason(percent, full_mwh, discharge_watts)
+                    .map(|r| format!(" · estimate unavailable ({r})"))
+                    .unwrap_or_default(),
+            }
+        }
+        Some(true) => {
+            // Discharging while plugged in (runs 50/51/52/70/71):
+            // the charger cannot keep up, so the battery drains on
+            // AC. The charge arm below used to print "estimate
+            // unavailable (charge rate not read)" for this reading,
+            // implying charging while the battery drained —
+            // contradicting diagnose (run 69), the summary line
+            // (run 70) and the gauge (run 71) for the same reading.
+            // Same 35 W bar as those surfaces: above it the runtime
+            // estimate is named, at or below it only the direction
+            // (no wattage, no estimate — a small on-AC discharge
+            // is driver noise as often as a real drain). A plausible
+            // charge rate still wins; an implausible charge reading
+            // does not count as charging.
+            if matches!(discharge_watts, Some(w) if plausible_discharge_watts(w) && w > 35.0) {
+                match battery_runtime_minutes(percent, full_mwh, discharge_watts) {
+                    Some(m) => format!(" · {}", battery_runtime_label(m)),
+                    None => battery_runtime_missing_reason(percent, full_mwh, discharge_watts)
+                        .map(|r| format!(" · estimate unavailable ({r})"))
+                        .unwrap_or_default(),
+                }
+            } else if matches!(discharge_watts, Some(w) if plausible_discharge_watts(w) && w <= 35.0)
+                && !matches!(charge_watts, Some(c) if plausible_charge_watts(c))
+            {
+                " · discharging slowly while plugged in".into()
+            } else if let Some(text) = implausible_discharge
+                .filter(|_| !charge_watts.is_some_and(plausible_charge_watts))
+                .map(|w| format!(" · discharge rate implausible ({w:.1} W)"))
+            {
+                // Implausible discharge while plugged in (run 135,
+                // mirrors gauge run 131): the tile fell through to
+                // "estimate unavailable (charge rate not read or
+                // implausible)", misattributing a misreporting
+                // discharge driver to the charge side. A plausible
+                // charge rate still wins, as on the gauge.
+                text
+            } else {
+                match battery_charge_minutes(percent, full_mwh, charge_watts) {
+                    Some(m) => format!(" · {}", battery_charge_label(m)),
+                    None => battery_charge_missing_reason(percent, full_mwh, charge_watts)
+                        .map(|r| format!(" · estimate unavailable ({r})"))
+                        .unwrap_or_default(),
+                }
+            }
+        }
+        // Power source unread: the tile already says so, but a
+        // known rate still yields an estimate — a 42 W drain with
+        // an unread source printed a bare "Power source unknown"
+        // while the summary line (run 63), diagnose (run 64) and
+        // the gauge (run 65) all name it. Fast discharge wins
+        // over a contradictory charge reading, as on those
+        // surfaces; a slow drain (run 93) is direction-only and
+        // a plausible charge rate wins over it, as on the summary
+        // line (run 92) and the gauge; a rate that was read but
+        // is implausible is named as unread instead of printing
+        // a fake wattage; no rate at all stays bare, since there
+        // is nothing to name.
+        None => {
+            if matches!(discharge_watts, Some(w) if plausible_discharge_watts(w) && w > 35.0) {
+                match battery_runtime_minutes(percent, full_mwh, discharge_watts) {
+                    Some(m) => format!(" · {}", battery_runtime_label(m)),
+                    None => battery_runtime_missing_reason(percent, full_mwh, discharge_watts)
+                        .map(|r| format!(" · estimate unavailable ({r})"))
+                        .unwrap_or_default(),
+                }
+            } else if matches!(charge_watts, Some(w) if plausible_charge_watts(w)) {
+                match battery_charge_minutes(percent, full_mwh, charge_watts) {
+                    Some(m) => format!(" · {}", battery_charge_label(m)),
+                    None => battery_charge_missing_reason(percent, full_mwh, charge_watts)
+                        .map(|r| format!(" · estimate unavailable ({r})"))
+                        .unwrap_or_default(),
+                }
+            } else if let Some(text) =
+                implausible_discharge.map(|w| format!(" · discharge rate implausible ({w:.1} W)"))
+            {
+                // Implausible discharge with an unread source
+                // (run 135, mirrors gauge run 134): the tile fell
+                // through to the generic "not read or implausible",
+                // conflating a misreport with a missing rate. A
+                // plausible charge rate already won above.
+                text
+            } else if matches!(discharge_watts, Some(w) if plausible_discharge_watts(w) && w <= 35.0)
+            {
+                // Slow discharge with an unread source (run 93,
+                // mirrors run 92's summary-line arm and the gauge
+                // arm above): below the 35 W bar the reading is
+                // driver noise as often as a real drain, and the
+                // machine may well be plugged in — direction only,
+                // no wattage, no runtime estimate. Charge already
+                // won above, and the implausible-charge note below
+                // stays silent while the slow arm fires, as on the
+                // summary line.
+                " · discharging slowly (power source unknown)".into()
+            } else if discharge_watts.is_some() {
+                " · estimate unavailable (discharge rate not read or implausible)".into()
+            } else if charge_watts.is_some() {
+                " · estimate unavailable (charge rate not read or implausible)".into()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+/// Dashboard "Detected" card BATTERY tile detail: power source, health
+/// and the runtime/time-to-full estimate suffix. The Scan tab's tile
+/// names all of it since runs 19/20/66/72, but the Dashboard card
+/// printed only "Plugged in" / "On battery" / "Source unknown" — a
+/// 42 W drain on a losing charger read as plain "Plugged in" on the
+/// first screen, contradicting the gauge and the Scan tile for the
+/// same reading. Same suffix helper as the Scan tile, so the two
+/// surfaces can never drift apart; the capacity/cycles tail stays
+/// Scan-only, the card stays compact. Callers only use this when
+/// the machine has a battery.
+pub fn detected_battery_tile_detail(hw: &Hardware) -> String {
+    (match (hw.on_ac, hw.battery_health) {
+        (Some(true), Some(h)) => format!("Plugged in · health {h}%"),
+        (Some(true), None) => "Plugged in".into(),
+        (Some(false), Some(h)) => format!("On battery · health {h}%"),
+        (Some(false), None) => "On battery".into(),
+        (None, Some(h)) => format!("Power source unknown · health {h}%"),
+        _ => "Power source unknown".into(),
+    } + &battery_scan_estimate_suffix(
+        hw.on_ac,
+        hw.battery_percent,
+        hw.battery_full_mwh,
+        hw.discharge_watts,
+        hw.charge_watts,
+    ))
 }
 
 /// Fraction 0..1 for a stat bar. NaN, infinity and out-of-range inputs
@@ -9298,6 +11659,31 @@ pub fn drift_rows(lines: &[String]) -> (Vec<VerifyRow>, usize) {
         }
     }
     (rows, bad)
+}
+
+/// Toast for a finished drift check, so the result is visible at a
+/// glance like every other job (apply toasts its headline, rollback
+/// toasts "Rollback complete"). The log and the verify table keep
+/// the detail; the toast is only the outcome line itself, so it can
+/// never disagree with them. Returns (text, ok). None when the check
+/// produced no outcome to toast (needs-Windows stub, empty lines).
+pub fn drift_toast(lines: &[String]) -> Option<(String, bool)> {
+    if let Some(found) = lines.iter().find(|l| l.starts_with("Drift found:")) {
+        return Some((found.clone(), false));
+    }
+    if let Some(not_active) = lines
+        .iter()
+        .find(|l| l.starts_with("Drift: ") && l.contains("is not active"))
+    {
+        return Some((not_active.clone(), false));
+    }
+    if lines.iter().any(|l| l == "Active plan unreadable.") {
+        return Some(("Drift check could not read the active plan.".into(), false));
+    }
+    if let Some(clean) = lines.iter().find(|l| l.starts_with("No drift")) {
+        return Some((clean.clone(), true));
+    }
+    None
 }
 
 /// Timestamped sample ring buffer for the live graph. Only real samples are
@@ -9740,6 +12126,183 @@ pub fn app_category_counts(apps: &[DiscoveredApp]) -> Vec<(String, usize, Vec<St
     out
 }
 
+/// GPU assignment a discovered app receives when the current mode is
+/// applied, in plain words — the same category rule `gpu_pref_writes`
+/// applies at apply time: launchers and games get discrete, browsers
+/// follow the Settings GPU choice for this mode and power source, chat
+/// and other apps go integrated in Efficient on a hybrid machine and
+/// back to the system default in Maximum. None when nothing is written
+/// for it: GPU preferences off, no discrete GPU beside another adapter,
+/// or the user added the app themselves / pinned its name — their word
+/// beats the category default, so no assignment is shown rather than
+/// a wrong one.
+pub fn discovered_app_gpu_assignment(
+    app: &DiscoveredApp,
+    mode: Mode,
+    cfg: &Config,
+    hw: &Hardware,
+) -> Option<&'static str> {
+    if !cfg.apply_gpu_preferences || !hw.has_discrete_gpu() {
+        return None;
+    }
+    let app_keys = gpu_app_claim_keys(&app.path);
+    // The user's own word beats the category default — but it is
+    // still a real assignment, so name it instead of staying bare:
+    // a chip that reads just "Discord" under Efficient hid whether
+    // the app was unassigned or pinned to Discrete by the user
+    // themselves, the exact 42 W culprit. The stored choice goes
+    // through the same resolver the apply path uses (preference 1
+    // is the Discrete pin, 0 is Smart and follows the mode), and
+    // a legacy name pin is Discrete in both modes, as the apply
+    // path writes it.
+    let real = real_gpus(&hw.gpus);
+    let hybrid = real.iter().any(|g| is_integrated_gpu(g))
+        && real
+            .iter()
+            .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
+    if let Some(entry) = cfg.gpu_apps.iter().find(|g| {
+        gpu_app_claim_keys(&g.path)
+            .iter()
+            .any(|k| app_keys.contains(k))
+    }) {
+        return app_gpu_pref(entry.preference, mode, hw.on_ac, hybrid, true).map(gpu_pref_label);
+    }
+    if cfg.high_performance_gpu_apps.iter().any(|name| {
+        let file = app.path.rsplit(['\\', '/']).next().unwrap_or(&app.path);
+        file.eq_ignore_ascii_case(name)
+            || file
+                .strip_suffix(".exe")
+                .or_else(|| file.strip_suffix(".EXE"))
+                .map(|stem| stem.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+    }) {
+        return Some("Discrete");
+    }
+    let pref = if app.category.prefers_discrete() {
+        2
+    } else if app.category == AppCategory::Browser {
+        browser_gpu_pref(mode, cfg, hw.on_ac, hybrid)
+    } else if mode == Mode::Efficient && hybrid {
+        1
+    } else {
+        0
+    };
+    Some(gpu_pref_label(pref))
+}
+
+/// One scan-log line naming every discovered app and the GPU it gets
+/// under the running mode — the chips show this in the UI (run 28) but
+/// the scan log / copied report never listed the apps at all, so the
+/// 42 W hunt had nothing shareable to point at. Bare names when the
+/// mode is Mixed/Unknown or an app has no assignment to name; None
+/// when nothing was discovered and no app was added or pinned. The user's own added apps and legacy
+/// name pins are named too when their exe was never discovered (run
+/// 126): a Pico added by hand in Settings and pinned to the discrete
+/// GPU used to be invisible in the report, so a support reader could
+/// not see the user's own pin — the exact 42 W suspect. An added app
+/// matching a discovered one is shown once, through the discovered
+/// entry, and a legacy pin matching a discovered app the same way.
+/// The assignment for an added app is its stored choice through the
+/// same resolver the apply path uses; a legacy name pin is Discrete
+/// in both modes, as the apply path writes it. Nothing is claimed
+/// when preferences are off or there is no discrete GPU.
+pub fn discovered_apps_summary_line(
+    hw: &Hardware,
+    mode: Option<Mode>,
+    cfg: &Config,
+) -> Option<String> {
+    let mut parts: Vec<String> = hw
+        .discovered_apps
+        .iter()
+        .map(|app| match mode {
+            Some(m) => match discovered_app_gpu_assignment(app, m, cfg, hw) {
+                Some(gpu) => format!("{} · {gpu}", app.name),
+                None => app.name.clone(),
+            },
+            None => app.name.clone(),
+        })
+        .collect();
+    // The user's own added apps and legacy name pins are listed
+    // even when nothing is assignable (bare names, like a
+    // discovered app with no assignment); only the GPU label
+    // needs preferences on and a discrete GPU beside another
+    // adapter, the same gate as the apply path.
+    let assignable = cfg.apply_gpu_preferences && hw.has_discrete_gpu();
+    let real = real_gpus(&hw.gpus);
+    let hybrid = real.iter().any(|g| is_integrated_gpu(g))
+        && real
+            .iter()
+            .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
+    for entry in &cfg.gpu_apps {
+        // Already shown through the discovered entry.
+        let keys = gpu_app_claim_keys(&entry.path);
+        if hw.discovered_apps.iter().any(|app| {
+            gpu_app_claim_keys(&app.path)
+                .iter()
+                .any(|k| keys.contains(k))
+        }) {
+            continue;
+        }
+        let name = entry.display_name();
+        if parts.iter().any(|p| {
+            p.split(" · ")
+                .next()
+                .unwrap_or(p)
+                .eq_ignore_ascii_case(&name)
+        }) {
+            continue;
+        }
+        let part = match mode {
+            Some(m) if assignable => {
+                match app_gpu_pref(entry.preference, m, hw.on_ac, hybrid, true).map(gpu_pref_label)
+                {
+                    Some(gpu) => format!("{name} · {gpu}"),
+                    None => name,
+                }
+            }
+            _ => name,
+        };
+        parts.push(part);
+    }
+    for pin in &cfg.high_performance_gpu_apps {
+        // Already shown through a discovered app or an added app.
+        let named = hw
+            .discovered_apps
+            .iter()
+            .find(|app| {
+                let file = app.path.rsplit(['\\', '/']).next().unwrap_or(&app.path);
+                file.eq_ignore_ascii_case(pin)
+                    || file
+                        .strip_suffix(".exe")
+                        .or_else(|| file.strip_suffix(".EXE"))
+                        .map(|stem| stem.eq_ignore_ascii_case(pin))
+                        .unwrap_or(false)
+            })
+            .map(|app| app.name.clone())
+            .unwrap_or_else(|| pin.clone());
+        if parts.iter().any(|p| {
+            p.split(" · ")
+                .next()
+                .unwrap_or(p)
+                .eq_ignore_ascii_case(&named)
+        }) {
+            continue;
+        }
+        let part = match mode {
+            Some(_) if assignable => format!("{named} · Discrete"),
+            _ => named,
+        };
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(match mode {
+        Some(m) => format!("Apps found ({}): {}", m.label(), parts.join(", ")),
+        None => format!("Apps found: {}", parts.join(", ")),
+    })
+}
+
 /// Verified rows in skim order: failures first, then passes, then skipped
 /// or informational rows grouped at the bottom. Returns (applied, skipped)
 /// so the UI can show applied rows first and collapse the skipped group
@@ -9900,7 +12463,9 @@ pub fn dashboard_frame_interval(
     reduced: bool,
     cadence: std::time::Duration,
 ) -> std::time::Duration {
-    if reduced {
+    if reduced || cadence >= std::time::Duration::from_secs(2) {
+        // Low cadence means low repaint too: samples every 4 s do
+        // not need a 10 fps full dashboard redraw between them.
         cadence
     } else if focused {
         graph_frame_interval()
@@ -10332,6 +12897,22 @@ mod tests {
     }
 
     #[test]
+    fn text_size_clamps_and_scales() {
+        let (cfg, fixed) = Config::from_toml("ui_text_scale_percent = 50\n").unwrap();
+        assert_eq!(cfg.ui_text_scale_percent, 90);
+        assert_eq!(fixed.len(), 1);
+        let (cfg, fixed) = Config::from_toml("ui_text_scale_percent = 200\n").unwrap();
+        assert_eq!(cfg.ui_text_scale_percent, 150);
+        assert_eq!(fixed.len(), 1);
+        let cfg = Config::default();
+        assert_eq!(cfg.ui_text_scale_percent, 100);
+        assert_eq!(cfg.text_scale_factor(), 1.0);
+        let (cfg, notes) = Config::from_toml("ui_text_scale_percent = 125\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(cfg.text_scale_factor(), 1.25);
+    }
+
+    #[test]
     fn maximum_timers_are_opt_in_and_ac_only() {
         // Default: never plugged in, exactly the old Maximum table,
         // battery guardrails fixed.
@@ -10451,6 +13032,91 @@ mod tests {
         assert!(d.contains("2026-01-01 12:00"));
         assert!(d.contains("## Detected hardware"));
         assert!(d.contains("## Config in use"));
+    }
+
+    #[test]
+    fn diagnostic_report_lists_discovered_apps_with_gpu_assignment() {
+        let app = |name: &str, path: &str, category: AppCategory| DiscoveredApp {
+            name: name.into(),
+            path: path.into(),
+            category,
+        };
+        let hw = Hardware {
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            on_ac: Some(false),
+            has_battery: true,
+            current_mode: CurrentMode::Efficient,
+            discovered_apps: vec![
+                app(
+                    "Discord",
+                    r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+                    AppCategory::Chat,
+                ),
+                app(
+                    "Steam",
+                    r"C:\Program Files (x86)\Steam\steam.exe",
+                    AppCategory::Launcher,
+                ),
+            ],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let report = |hw: &Hardware| diagnostic(hw, &cfg, None, None, &[], "2026-01-01 12:00");
+        // Efficient on battery: same line the scan log shows.
+        assert!(
+            report(&hw).contains("Apps found (Efficient): Discord · Integrated, Steam · Discrete")
+        );
+        // Unknown mode: bare names, no assignment claimed.
+        let unknown = Hardware {
+            current_mode: CurrentMode::Unknown,
+            ..hw.clone()
+        };
+        let d = report(&unknown);
+        assert!(d.contains("Apps found: Discord, Steam"));
+        assert!(!d.contains("Integrated"));
+        // Nothing discovered: no line at all.
+        let empty = Hardware {
+            ..Default::default()
+        };
+        assert!(!report(&empty).contains("Apps found"));
+    }
+
+    #[test]
+    fn diagnostic_report_names_current_mode() {
+        let cfg = Config::default();
+        let report = |hw: &Hardware| diagnostic(hw, &cfg, None, None, &[], "2026-01-01 12:00");
+        // Cleanly running mode: named, so a support reader can tell
+        // Maximum from Efficient without guessing from the plan list.
+        let efficient = Hardware {
+            current_mode: CurrentMode::Efficient,
+            active_plan: "AetherMode Efficient".into(),
+            ..Default::default()
+        };
+        assert!(report(&efficient).contains("Current mode: Efficient"));
+        // Foreign plan: same "Unknown (Balanced)" the status line shows.
+        let foreign = Hardware {
+            current_mode: CurrentMode::Unknown,
+            active_plan: "Balanced".into(),
+            ..Default::default()
+        };
+        assert!(report(&foreign).contains("Current mode: Unknown (Balanced)"));
+        // Drifted mode plan: names which mode drifted.
+        let mixed = Hardware {
+            current_mode: CurrentMode::Mixed,
+            active_plan: "AetherMode Maximum".into(),
+            ..Default::default()
+        };
+        assert!(report(&mixed).contains("Current mode: Mixed (Maximum values changed)"));
+        // Unread plan: stays a plain "Unknown", never "Unknown ()".
+        let unread = Hardware {
+            ..Default::default()
+        };
+        let text = report(&unread);
+        assert!(text.contains("Current mode: Unknown"));
+        assert!(!text.contains("Current mode: Unknown ("));
     }
 
     #[test]
@@ -11198,6 +13864,9 @@ mod tests {
             browser_gpu_pref(Mode::Efficient, &smart, Some(false), true),
             1
         );
+        // Unread source fails safe in Efficient: integrated, never the
+        // system default that could hand the browser to the dGPU.
+        assert_eq!(browser_gpu_pref(Mode::Efficient, &smart, None, true), 1);
         // Discrete in Maximum: battery too, by explicit choice.
         let discrete = Config {
             browser_gpu_preference: 1,
@@ -11258,6 +13927,8 @@ mod tests {
             app_gpu_pref(0, Mode::Efficient, Some(false), true, true),
             Some(1)
         );
+        // Unread source fails safe in Efficient, same as the browser rule.
+        assert_eq!(app_gpu_pref(0, Mode::Efficient, None, true, true), Some(1));
         // Explicit choices hold in both modes and sources.
         assert_eq!(
             app_gpu_pref(1, Mode::Efficient, Some(false), true, true),
@@ -11914,6 +14585,9 @@ mod tests {
             vec!["Game DVR policy off".to_string()]
         );
         assert!(r.headline().contains("applied WITH ERRORS"));
+        assert!(r
+            .headline()
+            .contains("Roll back to restore the previous state"));
     }
 
     #[test]
@@ -14833,6 +17507,265 @@ mod tests {
     }
 
     #[test]
+    fn discovered_app_gpu_assignment_names_the_apply_time_gpu() {
+        let hw = Hardware {
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            on_ac: Some(false),
+            has_battery: true,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let app = |name: &str, path: &str, category: AppCategory| DiscoveredApp {
+            name: name.into(),
+            path: path.into(),
+            category,
+        };
+        let discord = app(
+            "Discord",
+            r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+            AppCategory::Chat,
+        );
+        let steam = app(
+            "Steam",
+            r"C:\Program Files (x86)\Steam\steam.exe",
+            AppCategory::Launcher,
+        );
+        let chrome = app(
+            "Chrome",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            AppCategory::Browser,
+        );
+        // Efficient on battery: chat integrated, launcher discrete,
+        // browser Smart goes integrated on battery too.
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Efficient, &cfg, &hw),
+            Some("Integrated")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&steam, Mode::Efficient, &cfg, &hw),
+            Some("Discrete")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&chrome, Mode::Efficient, &cfg, &hw),
+            Some("Integrated")
+        );
+        // Maximum on battery: chat falls back to the system default,
+        // launcher stays discrete, browser stays integrated on battery.
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Maximum, &cfg, &hw),
+            Some("System default")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&steam, Mode::Maximum, &cfg, &hw),
+            Some("Discrete")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&chrome, Mode::Maximum, &cfg, &hw),
+            Some("Integrated")
+        );
+        // Unread source: the browser chip still names Integrated under
+        // Efficient (fail-safe), Discrete under Maximum (unchanged).
+        let unknown = Hardware {
+            on_ac: None,
+            ..hw.clone()
+        };
+        assert_eq!(
+            discovered_app_gpu_assignment(&chrome, Mode::Efficient, &cfg, &unknown),
+            Some("Integrated")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&chrome, Mode::Maximum, &cfg, &unknown),
+            Some("Discrete")
+        );
+        // One adapter: nothing is written, so nothing is named.
+        let single = Hardware {
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Efficient, &cfg, &single),
+            None
+        );
+        // The user added the app themselves: their choice wins over
+        // the category default, and the chip names what they chose
+        // instead of going bare — preference 1 is the Discrete pin,
+        // 2 is Integrated, 0 is Smart (Integrated under Efficient
+        // on battery, same as the browser rule).
+        let mut user_cfg = Config::default();
+        user_cfg.gpu_apps.push(GpuApp {
+            path: discord.path.clone(),
+            preference: 1,
+        });
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Efficient, &user_cfg, &hw),
+            Some("Discrete")
+        );
+        let mut integrated_cfg = Config::default();
+        integrated_cfg.gpu_apps.push(GpuApp {
+            path: discord.path.clone(),
+            preference: 2,
+        });
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Efficient, &integrated_cfg, &hw),
+            Some("Integrated")
+        );
+        let mut smart_cfg = Config::default();
+        smart_cfg.gpu_apps.push(GpuApp {
+            path: discord.path.clone(),
+            preference: 0,
+        });
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Efficient, &smart_cfg, &hw),
+            Some("Integrated")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Maximum, &smart_cfg, &hw),
+            Some("Integrated")
+        );
+        // A legacy name pin is Discrete in both modes, as the apply
+        // path writes it.
+        let mut pin_cfg = Config::default();
+        pin_cfg.high_performance_gpu_apps.push("Discord".into());
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Efficient, &pin_cfg, &hw),
+            Some("Discrete")
+        );
+        assert_eq!(
+            discovered_app_gpu_assignment(&discord, Mode::Maximum, &pin_cfg, &hw),
+            Some("Discrete")
+        );
+        // Preferences off: nothing is written, so nothing is named.
+        let mut off_cfg = Config::default();
+        off_cfg.apply_gpu_preferences = false;
+        assert_eq!(
+            discovered_app_gpu_assignment(&steam, Mode::Efficient, &off_cfg, &hw),
+            None
+        );
+    }
+
+    #[test]
+    fn discovered_apps_summary_line_names_apps_and_gpus() {
+        let app = |name: &str, path: &str, category: AppCategory| DiscoveredApp {
+            name: name.into(),
+            path: path.into(),
+            category,
+        };
+        let hw = Hardware {
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            on_ac: Some(false),
+            has_battery: true,
+            discovered_apps: vec![
+                app(
+                    "Discord",
+                    r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+                    AppCategory::Chat,
+                ),
+                app(
+                    "Steam",
+                    r"C:\Program Files (x86)\Steam\steam.exe",
+                    AppCategory::Launcher,
+                ),
+            ],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // Efficient on battery: chat integrated, launcher discrete.
+        assert_eq!(
+            discovered_apps_summary_line(&hw, Some(Mode::Efficient), &cfg),
+            Some("Apps found (Efficient): Discord · Integrated, Steam · Discrete".to_string())
+        );
+        // No mode (Mixed/Unknown): bare names, no assignment claimed.
+        assert_eq!(
+            discovered_apps_summary_line(&hw, None, &cfg),
+            Some("Apps found: Discord, Steam".to_string())
+        );
+        // Nothing discovered: no line at all.
+        let empty = Hardware {
+            ..Default::default()
+        };
+        assert_eq!(
+            discovered_apps_summary_line(&empty, Some(Mode::Efficient), &cfg),
+            None
+        );
+        // The user's own added app, never discovered, is named with
+        // its assignment (run 126): Pico pinned Discrete under
+        // Efficient, and the unmatched legacy pin Zoom too. The
+        // "steam" pin matches the discovered Steam, so it is shown
+        // once, through the discovered entry.
+        let added = Config {
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Apps\Pico.exe".into(),
+                preference: 1,
+            }],
+            high_performance_gpu_apps: vec!["Zoom".into(), "steam".into()],
+            ..Config::default()
+        };
+        assert_eq!(
+            discovered_apps_summary_line(&hw, Some(Mode::Efficient), &added),
+            Some(
+                "Apps found (Efficient): Discord · Integrated, Steam · Discrete, Pico · Discrete, Zoom · Discrete"
+                    .to_string()
+            )
+        );
+        // No mode: bare names, no assignment claimed, added apps
+        // and pins included.
+        assert_eq!(
+            discovered_apps_summary_line(&hw, None, &added),
+            Some("Apps found: Discord, Steam, Pico, Zoom".to_string())
+        );
+        // An added app matching a discovered one is shown once, not
+        // twice: the discovered Discord entry already names the
+        // user's pin through the assignment.
+        let dup = Config {
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe".into(),
+                preference: 1,
+            }],
+            ..Config::default()
+        };
+        assert_eq!(
+            discovered_apps_summary_line(&hw, Some(Mode::Efficient), &dup),
+            Some("Apps found (Efficient): Discord · Discrete, Steam · Discrete".to_string())
+        );
+        // Nothing discovered but an app added: the line still
+        // exists, so the report carries the user's own pin. The
+        // "steam" pin has no discovered app to take a display name
+        // from here, so it is named by its own spelling.
+        let empty_apps = Hardware {
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            on_ac: Some(false),
+            has_battery: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            discovered_apps_summary_line(&empty_apps, Some(Mode::Efficient), &added),
+            Some(
+                "Apps found (Efficient): Pico · Discrete, Zoom · Discrete, steam · Discrete"
+                    .to_string()
+            )
+        );
+        // Preferences off: added apps and pins are still listed,
+        // bare — the same as a discovered app with no assignment.
+        let off = Config {
+            apply_gpu_preferences: false,
+            ..added.clone()
+        };
+        assert_eq!(
+            discovered_apps_summary_line(&hw, Some(Mode::Efficient), &off),
+            Some("Apps found (Efficient): Discord, Steam, Pico, Zoom".to_string())
+        );
+    }
+
+    #[test]
     fn candidate_paths_expand_env_tokens() {
         let lookup = |k: &str| match k {
             "ProgramFiles(x86)" => Some("C:\\PF86".to_string()),
@@ -14908,6 +17841,36 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].ok, Some(true));
         assert_eq!(rows[1].ok, Some(false));
+    }
+
+    #[test]
+    fn drift_toast_names_the_outcome() {
+        let (text, ok) = drift_toast(&[
+            "Active plan: AetherMode Maximum (x)".into(),
+            "Drift: CPU max differs".into(),
+            "Drift found: 1 power value(s), 0 registry value(s). Press Apply Maximum to self-correct.".into(),
+        ])
+        .unwrap();
+        assert!(text.starts_with("Drift found: 1 power"), "{text}");
+        assert!(!ok);
+        let (text, ok) = drift_toast(&[
+            "Active plan: Balanced (x)".into(),
+            "Drift: AetherMode Maximum is not active. Press Apply Maximum to self-correct.".into(),
+        ])
+        .unwrap();
+        assert!(text.contains("is not active"), "{text}");
+        assert!(!ok);
+        let (text, ok) = drift_toast(&[
+            "No drift: all readable Maximum power values and 9 registry values match.".into(),
+        ])
+        .unwrap();
+        assert!(text.starts_with("No drift"), "{text}");
+        assert!(ok);
+        let (text, ok) = drift_toast(&["Active plan unreadable.".into()]).unwrap();
+        assert!(text.contains("could not read"), "{text}");
+        assert!(!ok);
+        assert!(drift_toast(&["Drift check needs Windows.".into()]).is_none());
+        assert!(drift_toast(&[]).is_none());
     }
 
     #[test]
@@ -15629,6 +18592,306 @@ mod tests {
     }
 
     #[test]
+    fn maximum_timers_shorter_plugged_in_than_on_battery_warn() {
+        // Same pair as Efficient: a plugged-in timer shorter than the
+        // battery one is backwards for battery saving and is named.
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            maximum_standby_minutes: 10,
+            maximum_standby_battery_minutes: 30,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains(
+                "Maximum sleep timer plugged in (10 min) is shorter than on battery (30 min)"
+            )),
+            "{:?}",
+            cfg.warnings()
+        );
+        let cfg = Config {
+            maximum_monitor_minutes: 5,
+            maximum_monitor_battery_minutes: 10,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains(
+                "Maximum screen-off timer plugged in (5 min) is shorter than on battery (10 min)"
+            )),
+            "{:?}",
+            cfg.warnings()
+        );
+        // 0 is never / stays on plugged in, the normal default: no
+        // warning, and a longer plugged-in timer is fine too.
+        let cfg = Config {
+            maximum_standby_minutes: 0,
+            maximum_monitor_minutes: 0,
+            ..Default::default()
+        };
+        assert!(cfg.warnings().is_empty());
+        let cfg = Config {
+            maximum_standby_minutes: 60,
+            maximum_monitor_minutes: 30,
+            ..Default::default()
+        };
+        assert!(cfg.warnings().is_empty());
+        // Every preset still warns about nothing.
+        for preset in SettingsPreset::ALL {
+            let mut cfg = Config::default();
+            preset.apply_to(&mut cfg);
+            assert!(cfg.warnings().is_empty(), "{} warns", preset.label());
+        }
+    }
+
+    #[test]
+    fn efficient_timers_longer_than_maximum_warn() {
+        // Cross-mode sleep: the saving mode must not keep the machine
+        // awake longer than the performance mode on the same source.
+        // Screen-off is deliberately exempt (Present stretches
+        // Efficient screen-off on battery to 15 against Maximum's 10).
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            efficient_standby_minutes: 60,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains(
+                "Efficient sleep timer on battery (60 min) is longer than Maximum (30 min)"
+            )),
+            "{:?}",
+            cfg.warnings()
+        );
+        let cfg = Config {
+            maximum_standby_minutes: 30,
+            efficient_standby_plugged_minutes: 60,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains(
+                "Efficient sleep timer plugged in (60 min) is longer than Maximum (30 min)"
+            )),
+            "{:?}",
+            cfg.warnings()
+        );
+        // Maximum plugged in 0 is the normal "never sleep" default:
+        // the default Efficient plugged-in timer stays silent, and a
+        // shorter Efficient timer is fine too.
+        let cfg = Config {
+            efficient_standby_minutes: 15,
+            efficient_monitor_minutes: 5,
+            ..Default::default()
+        };
+        assert!(cfg.warnings().is_empty());
+        // Every preset still warns about nothing.
+        for preset in SettingsPreset::ALL {
+            let mut cfg = Config::default();
+            preset.apply_to(&mut cfg);
+            assert!(cfg.warnings().is_empty(), "{} warns", preset.label());
+        }
+    }
+
+    #[test]
+    fn discrete_gpu_pin_warns_it_defeats_efficient() {
+        // A discrete pin is written in both modes, so Efficient
+        // cannot keep the discrete GPU asleep while the pinned app
+        // runs — the 42 W hunt starts with the pin, not the plan.
+        assert!(Config::default().warnings().is_empty());
+        let cfg = Config {
+            apply_gpu_preferences: true,
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Program Files\Discord\Discord.exe".into(),
+                preference: 1,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains(
+                "Discord is pinned to the discrete GPU, so Efficient cannot keep the discrete GPU asleep"
+            )),
+            "{:?}",
+            cfg.warnings()
+        );
+        let cfg = Config {
+            apply_gpu_preferences: true,
+            high_performance_gpu_apps: vec!["Steam".into()],
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings().iter().any(|w| w.contains(
+                "Steam is pinned to the discrete GPU in both modes, so Efficient cannot keep the discrete GPU asleep"
+            )),
+            "{:?}",
+            cfg.warnings()
+        );
+        // Smart, Integrated and Default never pin discrete in
+        // Efficient, and preferences off means nothing is written.
+        for preference in [0, 2, 3] {
+            let cfg = Config {
+                apply_gpu_preferences: true,
+                gpu_apps: vec![GpuApp {
+                    path: r"C:\Program Files\Discord\Discord.exe".into(),
+                    preference,
+                }],
+                ..Default::default()
+            };
+            assert!(cfg.warnings().is_empty(), "preference {preference} warns");
+        }
+        let cfg = Config {
+            apply_gpu_preferences: false,
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Program Files\Discord\Discord.exe".into(),
+                preference: 1,
+            }],
+            high_performance_gpu_apps: vec!["Steam".into()],
+            ..Default::default()
+        };
+        assert!(cfg.warnings().is_empty());
+        // Hardware gate: on a machine with no discrete GPU the pin
+        // cannot defeat Efficient — apply writes nothing for it — so
+        // both pin warnings drop, while any other warning survives.
+        let cfg = Config {
+            apply_gpu_preferences: true,
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Program Files\Discord\Discord.exe".into(),
+                preference: 1,
+            }],
+            high_performance_gpu_apps: vec!["Steam".into()],
+            maximum_standby_minutes: 30,
+            maximum_monitor_minutes: 60,
+            ..Default::default()
+        };
+        assert_eq!(cfg.warnings().len(), 3, "{:?}", cfg.warnings());
+        let gated = cfg.warnings_for_hardware(false);
+        assert!(
+            !gated
+                .iter()
+                .any(|w| w.contains("pinned to the discrete GPU")),
+            "{gated:?}"
+        );
+        assert!(
+            gated.iter().any(|w| w.contains("Maximum screen-off timer")),
+            "{gated:?}"
+        );
+        assert_eq!(
+            cfg.warnings_for_hardware(true),
+            cfg.warnings(),
+            "hybrid keeps every warning"
+        );
+        // Every preset still warns about nothing.
+        for preset in SettingsPreset::ALL {
+            let mut cfg = Config::default();
+            preset.apply_to(&mut cfg);
+            assert!(cfg.warnings().is_empty(), "{} warns", preset.label());
+        }
+    }
+
+    #[test]
+    fn diagnose_pin_warning_silent_without_discrete_gpu() {
+        // A discrete pin carried onto a single-GPU machine (config
+        // copied over, or hand-edited) cannot defeat Efficient:
+        // apply writes nothing for it, so Diagnostics must not warn
+        // about it — while a hybrid machine still names the pin.
+        let cfg = Config {
+            apply_gpu_preferences: true,
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Program Files\Discord\Discord.exe".into(),
+                preference: 1,
+            }],
+            ..Default::default()
+        };
+        let single = Hardware {
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ..Default::default()
+        };
+        assert!(!single.has_discrete_gpu());
+        let found = diagnose(&single, &cfg, None, None, &[]);
+        assert!(
+            !found
+                .iter()
+                .any(|p| p.area == "Config" && p.finding.contains("pinned to the discrete GPU")),
+            "{found:?}"
+        );
+        let hybrid = Hardware {
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(hybrid.has_discrete_gpu());
+        let found = diagnose(&hybrid, &cfg, None, None, &[]);
+        assert!(
+            found.iter().any(|p| p.area == "Config"
+                && p.finding.contains("Discord is pinned to the discrete GPU")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn screen_off_longer_than_never_sleep_is_not_a_mistake() {
+        // A 0 sleep timer is Never: the screen turning off first is
+        // the plan, not a mistake, so "sleep will happen first" must
+        // never be claimed for it. Only Maximum plugged in guarded
+        // this before; the other three pairs warned on a lie.
+        let never_sleeps = [
+            Config {
+                efficient_standby_minutes: 0,
+                efficient_monitor_minutes: 5,
+                ..Default::default()
+            },
+            Config {
+                efficient_standby_plugged_minutes: 0,
+                efficient_monitor_plugged_minutes: 20,
+                ..Default::default()
+            },
+            Config {
+                maximum_standby_battery_minutes: 0,
+                maximum_monitor_battery_minutes: 5,
+                ..Default::default()
+            },
+            Config {
+                maximum_standby_minutes: 0,
+                maximum_monitor_minutes: 20,
+                ..Default::default()
+            },
+        ];
+        for cfg in never_sleeps {
+            assert!(
+                !cfg.warnings()
+                    .iter()
+                    .any(|w| w.contains("sleep will happen first")),
+                "{:?}",
+                cfg.warnings()
+            );
+        }
+        // A real sleep timer still warns when the screen outlasts it.
+        let cfg = Config {
+            efficient_standby_minutes: 15,
+            efficient_monitor_minutes: 20,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings()
+                .iter()
+                .any(|w| w.contains("sleep will happen first")),
+            "{:?}",
+            cfg.warnings()
+        );
+        let cfg = Config {
+            maximum_standby_battery_minutes: 5,
+            maximum_monitor_battery_minutes: 10,
+            ..Default::default()
+        };
+        assert!(
+            cfg.warnings()
+                .iter()
+                .any(|w| w.contains("sleep will happen first")),
+            "{:?}",
+            cfg.warnings()
+        );
+        assert!(Config::default().warnings().is_empty());
+    }
+
+    #[test]
     fn brightness_is_per_power_source_and_old_configs_keep_their_pair() {
         // Defaults keep the old pair exactly: Maximum 100/80,
         // Efficient 60/45.
@@ -15658,6 +18921,23 @@ mod tests {
         assert_eq!(live_brightness(Mode::Efficient, &cfg, Some(false)), 35);
         assert_eq!(live_brightness(Mode::Maximum, &cfg, None), 90);
         assert_eq!(live_brightness(Mode::Efficient, &cfg, None), 35);
+
+        // The pair handed to the Windows driver payload is the same
+        // per-source pick, so AC and DC can never drift apart — and
+        // this is the only Linux-visible use of brightness_pair, whose
+        // only other caller is the Windows-only apply path.
+        let def = Config::default();
+        assert_eq!(brightness_pair(Mode::Maximum, &def), (100, 80));
+        assert_eq!(brightness_pair(Mode::Efficient, &def), (60, 45));
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            assert_eq!(
+                brightness_pair(mode, &cfg),
+                (
+                    live_brightness(mode, &cfg, Some(true)),
+                    live_brightness(mode, &cfg, Some(false))
+                )
+            );
+        }
 
         // An old config without the new fields derives them exactly as
         // the old table computed them: nothing changes until a slider
@@ -16266,6 +19546,9 @@ mod tests {
             Duration::from_millis(500)
         );
         assert_eq!(dashboard_frame_interval(true, true, cadence), cadence);
+        // Low cadence repaints at cadence, not 10 fps.
+        let low = Duration::from_secs(4);
+        assert_eq!(dashboard_frame_interval(true, false, low), low);
         assert_eq!(dashboard_frame_interval(false, true, cadence), cadence);
         assert_eq!(animation_time_secs(true), 0.0);
         assert!(animation_time_secs(false) > 0.0);
@@ -16418,6 +19701,24 @@ mod tests {
             None,
         );
         assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &[], &[entry, dup], 60,).is_err());
+        // Non-ASCII hive rejects, never panics on a byte slice.
+        let bad_hive = (
+            "HKUéx".to_string(),
+            GPU_PREF_KEY.to_string(),
+            r"C:\app.exe".to_string(),
+            None,
+        );
+        assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &[], &[bad_hive], 60).is_err());
+        // Overlay schemes are protected created plans too.
+        assert!(validate_snapshot(
+            "Maximum",
+            BALANCED_GUID,
+            POWER_MODE_BEST_PERFORMANCE,
+            &[],
+            &[],
+            60,
+        )
+        .is_err());
     }
 
     #[test]
@@ -17008,6 +20309,1880 @@ mod tests {
     }
 
     #[test]
+    fn diagnose_names_active_plan_in_high_discharge_warning() {
+        // 42 W under Efficient: the warning names the plan and says
+        // the drain is not the plan, so the user hunts the draining
+        // app instead of re-applying the mode that is already active.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            active_plan: Mode::Efficient.plan_name(),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(battery.finding.contains("42.0 W"));
+        assert!(battery.finding.contains("AetherMode Efficient"));
+        assert!(battery.fix.contains("already the saving plan"));
+        // Same drain under Maximum: the warning names the plan and
+        // says the drain is the plan itself, so the fix is to
+        // switch to Efficient instead of hunting a draining app.
+        let hw_maximum = Hardware {
+            active_plan: Mode::Maximum.plan_name(),
+            ..hw
+        };
+        let problems = diagnose(&hw_maximum, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(battery.finding.contains("AetherMode Maximum"));
+        assert!(battery.fix.contains("switch to Efficient"));
+        // Same drain under an unknown plan keeps the generic text.
+        let hw_unknown = Hardware {
+            active_plan: String::new(),
+            ..hw_maximum
+        };
+        let problems = diagnose(&hw_unknown, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(!battery.finding.contains("Efficient"));
+    }
+
+    #[test]
+    fn diagnose_warns_high_discharge_from_scan_when_no_live_poll() {
+        // Same 42 W drain, but the scan record is the only source:
+        // no live poll has ever completed (first poll not back yet,
+        // sensor thread stuck, demo mode), so `sensors` is None and
+        // the scan's own rate and power source must carry the
+        // warning. Before this the whole sensor block was gated on
+        // a poll, so Diagnostics and the copied report stayed silent
+        // about a drain the scan already knew.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            on_ac: Some(false),
+            discharge_watts: Some(42.0),
+            active_plan: Mode::Efficient.plan_name(),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning from scan rate");
+        assert!(battery.finding.contains("42.0 W"));
+        assert!(battery.fix.contains("already the saving plan"));
+        // No poll also means no counter failure: the CPU/RAM
+        // warnings and the GPU-not-measured Info stay silent.
+        assert!(!problems.iter().any(|p| p.area == "Sensors"));
+        assert!(!problems.iter().any(|p| p.area == "GPU"));
+        // A missing scan rate stays silent without a poll: no poll
+        // has run, so a snapshot alone does not prove the driver
+        // never reports a rate.
+        let hw_no_rate = Hardware {
+            discharge_watts: None,
+            ..hw.clone()
+        };
+        let problems = diagnose(&hw_no_rate, &Config::default(), None, None, &[]);
+        assert!(!problems.iter().any(|p| p.area == "Battery"));
+        // An implausible scan rate is a positive reading, so it is
+        // named from the scan too: the warning cannot fire on it.
+        let hw_implausible = Hardware {
+            discharge_watts: Some(500.0),
+            ..hw.clone()
+        };
+        let problems = diagnose(&hw_implausible, &Config::default(), None, None, &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("implausible-rate info from scan");
+        assert!(battery.finding.contains("implausible (500.0 W)"));
+    }
+
+    #[test]
+    fn diagnose_high_discharge_names_discrete_pinned_apps() {
+        // 42 W under Efficient with Steam pinned Discrete and
+        // Discord Integrated: the fix names Steam as the first
+        // thing to close instead of only the generic "close apps
+        // that wake the discrete GPU". The wording says "pinned",
+        // not "running on": the assignment is the preference the
+        // app is pinned to, not proof it is on the dGPU now.
+        let app = |name: &str, path: &str, category: AppCategory| DiscoveredApp {
+            name: name.into(),
+            path: path.into(),
+            category,
+        };
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            on_ac: Some(false),
+            active_plan: Mode::Efficient.plan_name(),
+            current_mode: CurrentMode::Efficient,
+            discovered_apps: vec![
+                app(
+                    "Discord",
+                    r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+                    AppCategory::Chat,
+                ),
+                app(
+                    "Steam",
+                    r"C:\Program Files (x86)\Steam\steam.exe",
+                    AppCategory::Launcher,
+                ),
+            ],
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(battery
+            .fix
+            .contains("Pinned to the discrete GPU under Efficient: Steam — close these first."));
+        assert!(!battery.fix.contains("Discord"));
+        // Unknown mode: no assignment is claimed, generic text only.
+        let unknown = Hardware {
+            current_mode: CurrentMode::Unknown,
+            ..hw.clone()
+        };
+        let problems = diagnose(&unknown, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(!battery.fix.contains("Pinned to the discrete GPU"));
+        // Nothing discovered: generic text only.
+        let empty = Hardware {
+            discovered_apps: vec![],
+            ..hw.clone()
+        };
+        let problems = diagnose(&empty, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(!battery.fix.contains("Pinned to the discrete GPU"));
+        // The user's own added app pinned to Discrete is named too:
+        // the discovered list says nothing about it (their word beats
+        // the category default), so with only Discord discovered the
+        // fix used to stay generic even though the user pinned
+        // Discord to the dGPU themselves.
+        let pinned = Config {
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Apps\Discord.exe".into(),
+                preference: 1,
+            }],
+            ..Config::default()
+        };
+        let problems = diagnose(&hw, &pinned, None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(battery.fix.contains("Discord — close these first."));
+        // A legacy name pin is named, and a pin matching a
+        // discovered app is not listed twice. Order is discovery
+        // order first, then unmatched pins: the "steam" pin now
+        // names Steam through the assignment itself (run 115),
+        // so Steam leads and the unmatched "Pico" pin follows.
+        let named = Config {
+            high_performance_gpu_apps: vec!["Pico".into(), "steam".into()],
+            ..Config::default()
+        };
+        let problems = diagnose(&hw, &named, None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(battery
+            .fix
+            .contains("Pinned to the discrete GPU under Efficient: Steam, Pico"));
+        // An added app on Smart or Integrated is not discrete under
+        // Efficient on battery, and preferences off names nothing.
+        // Chat-only discovery here, so no discovered app is discrete
+        // and only the added app could be named.
+        let chat_only = Hardware {
+            discovered_apps: vec![app(
+                "Discord",
+                r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+                AppCategory::Chat,
+            )],
+            ..hw.clone()
+        };
+        for preference in [0, 2] {
+            let other = Config {
+                gpu_apps: vec![GpuApp {
+                    path: r"C:\Apps\Discord.exe".into(),
+                    preference,
+                }],
+                ..Config::default()
+            };
+            let problems = diagnose(&chat_only, &other, None, Some(&sensors), &[]);
+            let battery = problems
+                .iter()
+                .find(|p| p.area == "Battery")
+                .expect("battery warning");
+            assert!(!battery.fix.contains("Pinned to the discrete GPU"));
+        }
+        let off = Config {
+            apply_gpu_preferences: false,
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Apps\Discord.exe".into(),
+                preference: 1,
+            }],
+            high_performance_gpu_apps: vec!["Pico".into()],
+            ..Config::default()
+        };
+        let problems = diagnose(&chat_only, &off, None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(!battery.fix.contains("Pinned to the discrete GPU"));
+    }
+
+    #[test]
+    fn diagnose_warns_discrete_gpu_awake_under_efficient() {
+        // The 42 W hunt's blind spot: a dGPU awake under Efficient
+        // at a small load never raised a finding — the discharge
+        // warning needs 35 W — so Diagnostics read "no problems"
+        // while the saving plan was defeated. Classic hybrid:
+        // integrated drives the display, discrete load 12% on the
+        // other slot. Steam pinned Discrete is named as the
+        // suspect; Discord Integrated is not.
+        let app = |name: &str, path: &str, category: AppCategory| DiscoveredApp {
+            name: name.into(),
+            path: path.into(),
+            category,
+        };
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            display_gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            active_plan: Mode::Efficient.plan_name(),
+            current_mode: CurrentMode::Efficient,
+            discovered_apps: vec![
+                app(
+                    "Discord",
+                    r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+                    AppCategory::Chat,
+                ),
+                app(
+                    "Steam",
+                    r"C:\Program Files (x86)\Steam\steam.exe",
+                    AppCategory::Launcher,
+                ),
+            ],
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(8.0),
+            on_ac: Some(false),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            gpu_display_percent: Some(5.0),
+            gpu_other_percent: Some(12.0),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let gpu = problems
+            .iter()
+            .find(|p| p.area == "GPU" && p.finding.contains("awake under Efficient"))
+            .expect("discrete-awake warning");
+        assert!(gpu.finding.contains("12.0%"));
+        assert!(gpu.fix.contains("Steam — close these first."));
+        assert!(!gpu.fix.contains("Discord"));
+        // The fix points at the app's own verdicts first: Settings >
+        // Apps on GPU shows a per-app "Running on:" verdict, so the
+        // user names the waker without leaving the app. Task Manager
+        // stays only as the fallback for an app not in the list.
+        assert!(gpu.fix.contains("Settings > Apps on GPU"));
+        assert!(gpu.fix.contains("which GPU it is on"));
+        assert!(gpu.fix.contains("Task Manager's GPU column"));
+        // No discharge warning at 8 W: the GPU finding is the only
+        // voice for a small awake-dGPU drain.
+        assert!(!problems
+            .iter()
+            .any(|p| { p.area == "Battery" && p.finding.contains("High battery discharge") }));
+        // Under Maximum an awake dGPU is expected: silent.
+        let maximum = Hardware {
+            active_plan: Mode::Maximum.plan_name(),
+            current_mode: CurrentMode::Maximum,
+            ..hw.clone()
+        };
+        let problems = diagnose(&maximum, &Config::default(), None, Some(&sensors), &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| { p.area == "GPU" && p.finding.contains("awake under Efficient") }));
+        // No load reading: silent (the "not measured" Info owns it).
+        let no_load = Sensors {
+            gpu_other_percent: None,
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&no_load), &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| { p.area == "GPU" && p.finding.contains("awake under Efficient") }));
+        // A 0.0 instance reading is an awake-but-idle adapter,
+        // not a sleeping one: a sleeping discrete GPU has no
+        // counter instances at all ("None not fake 0"), and the
+        // gauge's gpu_state already calls Some(0.0) Active — so
+        // the warning fires, named as idle, with the pinned-app
+        // note. Only None stays silent (the "not measured" Info
+        // owns it).
+        let zero_load = Sensors {
+            gpu_other_percent: Some(0.0),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&zero_load), &[]);
+        let gpu = problems
+            .iter()
+            .find(|p| p.area == "GPU" && p.finding.contains("awake under Efficient"))
+            .expect("discrete-awake warning on idle 0.0% reading");
+        assert!(gpu.finding.contains("idle at 0.0% load"));
+        assert!(gpu.evidence.contains("awake-but-idle"));
+        assert!(gpu.fix.contains("Steam — close these first."));
+        // Mux: the discrete GPU drives the display, so it is awake
+        // by design — silent even with a load reading.
+        let mux = Hardware {
+            display_gpus: vec!["NVIDIA GeForce RTX 4070 Ti Laptop GPU".into()],
+            ..hw.clone()
+        };
+        let problems = diagnose(&mux, &Config::default(), None, Some(&sensors), &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| { p.area == "GPU" && p.finding.contains("awake under Efficient") }));
+        // No live poll yet: the scan carries no GPU load, so the
+        // finding cannot fire — silent, not invented.
+        let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| { p.area == "GPU" && p.finding.contains("awake under Efficient") }));
+        // Active plan unread: the awake dGPU still gets a voice,
+        // as an Info, never a Warn — it may be awake by design
+        // under a performance plan, but silence would hide the
+        // 42 W suspect exactly when the plan state is unknown.
+        let unread_plan = Hardware {
+            active_plan: String::new(),
+            current_mode: CurrentMode::Mixed,
+            ..hw.clone()
+        };
+        let problems = diagnose(&unread_plan, &Config::default(), None, Some(&sensors), &[]);
+        let gpu = problems
+            .iter()
+            .find(|p| p.area == "GPU" && p.finding.contains("Discrete GPU is awake"))
+            .expect("discrete-awake info on unread plan");
+        assert_eq!(gpu.severity, Severity::Info);
+        assert!(gpu.finding.contains("12.0%"));
+        assert!(gpu.finding.contains("active plan could not be read"));
+        assert!(!gpu.finding.contains("under Efficient"));
+        assert!(gpu.fix.contains("Re-scan so the active plan is read"));
+        // No pinned-app note here: the mode is Mixed when the
+        // plan is unread, so the pin resolution that needs a mode
+        // has nothing to resolve — the fix still names the action.
+        assert!(gpu.fix.contains("close the apps using the discrete GPU"));
+        // A third-party plan name is different: the plan WAS read,
+        // it is just not an AetherMode mode, so the finding names it
+        // and the fix says to apply a mode — a re-scan would re-read
+        // the same name, so it never asks for one.
+        let other_plan = Hardware {
+            active_plan: "Balanced".into(),
+            current_mode: CurrentMode::Mixed,
+            ..hw.clone()
+        };
+        let problems = diagnose(&other_plan, &Config::default(), None, Some(&sensors), &[]);
+        let gpu = problems
+            .iter()
+            .find(|p| p.area == "GPU" && p.finding.contains("Discrete GPU is awake"))
+            .expect("discrete-awake info on third-party plan");
+        assert_eq!(gpu.severity, Severity::Info);
+        assert!(gpu.finding.contains("the active plan is 'Balanced'"));
+        assert!(!gpu.finding.contains("could not be read"));
+        assert!(gpu.fix.contains("Apply Efficient in the dashboard"));
+        assert!(!gpu.fix.contains("Re-scan"));
+    }
+
+    #[test]
+    fn diagnose_infos_no_apps_found_to_pin_on_hybrid() {
+        // Empty Apps-found chips read as "nothing to pin" instead of
+        // "nothing found": with the switch on, hybrid graphics and
+        // no discovered or user-added app, Diagnostics stayed silent
+        // while the 42 W hunt had no lever. Classic hybrid laptop,
+        // no apps discovered, no live poll.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            display_gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            active_plan: Mode::Efficient.plan_name(),
+            current_mode: CurrentMode::Efficient,
+            discovered_apps: vec![],
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+        let gpu = problems
+            .iter()
+            .find(|p| p.area == "GPU" && p.finding.contains("No apps were found to pin"))
+            .expect("no-apps-to-pin info");
+        assert_eq!(gpu.severity, Severity::Info);
+        assert!(gpu.fix.contains("Per-app GPU preferences"));
+        // One discovered app is enough: silent.
+        let one_app = Hardware {
+            discovered_apps: vec![DiscoveredApp {
+                name: "Discord".into(),
+                path: r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe".into(),
+                category: AppCategory::Chat,
+            }],
+            ..hw.clone()
+        };
+        let problems = diagnose(&one_app, &Config::default(), None, None, &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| p.finding.contains("No apps were found to pin")));
+        // Switch off: the existing "preferences are off" Info owns
+        // the lever, so no second message.
+        let off = Config {
+            apply_gpu_preferences: false,
+            ..Config::default()
+        };
+        let problems = diagnose(&hw, &off, None, None, &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| p.finding.contains("No apps were found to pin")));
+        assert!(problems
+            .iter()
+            .any(|p| p.finding.contains("Per-app GPU preferences are off")));
+        // Single-GPU machine: nothing to pin to, silent.
+        let single = Hardware {
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ..hw.clone()
+        };
+        let problems = diagnose(&single, &Config::default(), None, None, &[]);
+        assert!(!problems
+            .iter()
+            .any(|p| p.finding.contains("No apps were found to pin")));
+    }
+
+    #[test]
+    fn diagnose_plugged_in_discharge_names_discrete_pinned_apps() {
+        // Same 42 W drain while plugged in: the charger fix used to
+        // send the user to buy a charger without naming the app
+        // pinned to the dGPU, even though the drain is the same
+        // dGPU drain the on-battery warning already names (run 46).
+        // Steam pinned Discrete under Efficient is named here too.
+        let app = |name: &str, path: &str, category: AppCategory| DiscoveredApp {
+            name: name.into(),
+            path: path.into(),
+            category,
+        };
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            on_ac: Some(true),
+            active_plan: Mode::Efficient.plan_name(),
+            current_mode: CurrentMode::Efficient,
+            discovered_apps: vec![
+                app(
+                    "Discord",
+                    r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe",
+                    AppCategory::Chat,
+                ),
+                app(
+                    "Steam",
+                    r"C:\Program Files (x86)\Steam\steam.exe",
+                    AppCategory::Launcher,
+                ),
+            ],
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(battery.finding.contains("while plugged in"));
+        assert!(battery
+            .fix
+            .contains("Pinned to the discrete GPU under Efficient: Steam — close these first."));
+        assert!(!battery.fix.contains("Discord"));
+        // Nothing discrete: the charger fix stays generic.
+        let empty = Hardware {
+            discovered_apps: vec![],
+            ..hw.clone()
+        };
+        let problems = diagnose(&empty, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery")
+            .expect("battery warning");
+        assert!(!battery.fix.contains("Pinned to the discrete GPU"));
+    }
+
+    #[test]
+    fn diagnose_flags_active_plan_that_is_no_aethermode_mode() {
+        // Windows running a foreign plan (switched in Settings, or an
+        // apply that never stuck) must be named: the dashboard only
+        // says "Current mode: Unknown" and the mode buttons still
+        // invite believing a mode is running.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            active_plan: "Balanced".into(),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+        let plan = problems
+            .iter()
+            .find(|p| p.area == "Power plan")
+            .expect("power plan warning");
+        assert!(plan.finding.contains("Balanced"));
+        assert!(plan.finding.contains("no AetherMode mode is running"));
+        assert!(plan.fix.contains("Apply Maximum or Efficient"));
+        // Both mode plans stay silent, and an unread active plan is
+        // not proof a foreign plan is running.
+        for active in [
+            Mode::Maximum.plan_name(),
+            Mode::Efficient.plan_name(),
+            String::new(),
+        ] {
+            let hw = Hardware {
+                active_plan: active,
+                ..hw.clone()
+            };
+            let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+            assert!(
+                problems.iter().all(|p| p.area != "Power plan"),
+                "active plan '{}' must not warn",
+                hw.active_plan
+            );
+        }
+    }
+
+    #[test]
+    fn diagnose_flags_drifted_mode_plan() {
+        // A mode plan whose values drifted outside the app must be
+        // named: the dashboard only says "Mixed (Maximum values
+        // changed)" and diagnose otherwise reports no problems while
+        // the mode is only half applied.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            active_plan: Mode::Maximum.plan_name(),
+            current_mode: CurrentMode::Mixed,
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+        let plan = problems
+            .iter()
+            .find(|p| p.area == "Power plan")
+            .expect("power plan warning");
+        assert!(plan.finding.contains("Mixed (Maximum values changed)"));
+        assert!(plan.fix.contains("Re-apply Maximum"));
+        // Efficient drifts the same way; a renamed mode plan falls
+        // back to the generic mode name.
+        for (active, fix_part) in [
+            (Mode::Efficient.plan_name(), "Re-apply Efficient"),
+            ("My Custom Plan".to_string(), "Re-apply the mode"),
+        ] {
+            let hw = Hardware {
+                active_plan: active,
+                ..hw.clone()
+            };
+            let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+            let plan = problems
+                .iter()
+                .find(|p| p.area == "Power plan")
+                .expect("power plan warning");
+            assert!(plan.fix.contains(fix_part), "fix: {}", plan.fix);
+        }
+        // A cleanly running mode stays silent, and so does an
+        // undetected mode (the foreign-plan branch owns foreign names).
+        for current in [CurrentMode::Maximum, CurrentMode::Unknown] {
+            let hw = Hardware {
+                current_mode: current,
+                ..hw.clone()
+            };
+            let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+            assert!(
+                problems.iter().all(|p| p.area != "Power plan"),
+                "mode {current:?} must not warn"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnose_flags_gpu_preferences_off_on_hybrid_laptop() {
+        // With per-app GPU preferences off on a hybrid laptop,
+        // nothing pins chat apps or browsers to the integrated GPU,
+        // so Efficient cannot keep the discrete GPU asleep — yet
+        // Diagnostics said nothing about it. Info, not Warn: turning
+        // it off is a legitimate choice, and the fix names the cost.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            active_plan: Mode::Efficient.plan_name(),
+            current_mode: CurrentMode::Efficient,
+            // One app discovered, so the "no apps found to pin" Info
+            // stays out of the way of the switch-off Info below.
+            discovered_apps: vec![DiscoveredApp {
+                name: "Discord".into(),
+                path: r"C:\Users\x\AppData\Local\Discord\app-1.0.0\Discord.exe".into(),
+                category: AppCategory::Chat,
+            }],
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.apply_gpu_preferences = false;
+        let problems = diagnose(&hw, &cfg, None, None, &[]);
+        let gpu = problems.iter().find(|p| p.area == "GPU").expect("GPU info");
+        assert!(gpu.finding.contains("Per-app GPU preferences are off"));
+        assert!(gpu.evidence.contains("Hybrid graphics detected"));
+        assert!(gpu.fix.contains("Per-app GPU preferences"));
+        // Preferences on: silent. Single GPU: silent. No real GPU:
+        // silent (the "No real GPU" branch owns that case).
+        let problems = diagnose(&hw, &Config::default(), None, None, &[]);
+        assert!(problems.iter().all(|p| p.area != "GPU"));
+        let single = Hardware {
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ..hw.clone()
+        };
+        let problems = diagnose(&single, &cfg, None, None, &[]);
+        assert!(problems.iter().all(|p| p.area != "GPU"));
+        let none = Hardware {
+            gpus: vec![],
+            ..hw.clone()
+        };
+        let problems = diagnose(&none, &cfg, None, None, &[]);
+        assert!(problems.iter().all(|p| p.area != "GPU"));
+    }
+
+    #[test]
+    fn current_mode_display_names_foreign_plan_and_drifted_mode() {
+        // The status line, header chip and re-detect log all show the
+        // mode through this one helper: a bare "Unknown" hides that
+        // Windows is on Balanced, and a bare "Mixed" hides which
+        // mode's values changed.
+        assert_eq!(
+            current_mode_display(CurrentMode::Maximum, "AetherMode Maximum"),
+            "Maximum"
+        );
+        assert_eq!(
+            current_mode_display(CurrentMode::Efficient, "AetherMode Efficient"),
+            "Efficient"
+        );
+        assert_eq!(
+            current_mode_display(CurrentMode::Unknown, "Balanced"),
+            "Unknown (Balanced)"
+        );
+        assert_eq!(current_mode_display(CurrentMode::Unknown, ""), "Unknown");
+        assert_eq!(
+            current_mode_display(CurrentMode::Mixed, "AetherMode Maximum"),
+            "Mixed (Maximum values changed)"
+        );
+        assert_eq!(
+            current_mode_display(CurrentMode::Mixed, "AetherMode Efficient"),
+            "Mixed (Efficient values changed)"
+        );
+        // A renamed recorded plan has no name to match: plain Mixed.
+        assert_eq!(
+            current_mode_display(CurrentMode::Mixed, "My Custom Plan"),
+            "Mixed"
+        );
+    }
+
+    #[test]
+    fn ready_status_text_names_missing_hardware() {
+        // No scan result yet: the bar must not claim "Ready. Current
+        // mode: Unknown." while the app can apply nothing.
+        assert_eq!(
+            ready_status_text(CurrentMode::Unknown, None, None),
+            "Hardware not detected yet — open the Scan tab to re-scan."
+        );
+        assert_eq!(
+            ready_status_text(CurrentMode::Maximum, Some("AetherMode Maximum"), Some(true)),
+            "Ready. Current mode: Maximum."
+        );
+        assert_eq!(
+            ready_status_text(CurrentMode::Unknown, Some("Balanced"), Some(false)),
+            "Ready. Current mode: Unknown (Balanced). Not running as administrator."
+        );
+        // Hardware present but plan name empty: same as before, no
+        // not-detected message — only None means no scan result.
+        assert_eq!(
+            ready_status_text(CurrentMode::Unknown, Some(""), None),
+            "Ready. Current mode: Unknown."
+        );
+    }
+
+    #[test]
+    fn diagnose_flags_unread_discharge_rate_on_battery() {
+        // No discharge rate on battery: an Info says the drain is
+        // unmeasurable, so a missing high-discharge warning is not
+        // mistaken for a healthy battery.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: None,
+            on_ac: Some(false),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("not read"))
+            .expect("unread discharge rate flagged");
+        assert_eq!(battery.severity, Severity::Info);
+        assert!(battery.fix.contains("cannot fire"));
+        // Rate present: no such finding. On AC: no such finding.
+        let sensors = Sensors {
+            discharge_watts: Some(10.0),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("discharge rate was not read")));
+        let sensors = Sensors {
+            discharge_watts: None,
+            on_ac: Some(true),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("discharge rate was not read")));
+    }
+
+    #[test]
+    fn diagnose_flags_unread_discharge_rate_when_power_source_unknown() {
+        // Source unread and no discharge rate: the on-battery arm
+        // above stays silent, and the unknown-source Info names
+        // only the source — without this the user could read that
+        // Info and still not know the high-discharge warning is
+        // blind. The finding names both unread readings.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: None,
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let battery = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("not read"))
+            .expect("unread discharge rate flagged with unknown source");
+        assert_eq!(battery.severity, Severity::Info);
+        assert!(battery.finding.contains("power source unknown"));
+        assert!(battery.fix.contains("cannot fire"));
+        // Scan fallback supplies a rate: no such finding.
+        let hw = Hardware {
+            discharge_watts: Some(10.0),
+            ..hw
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("discharge rate was not read")));
+    }
+
+    #[test]
+    fn diagnose_flags_unknown_power_source_on_battery_laptop() {
+        // Source unread in both the scan and the live poll: every
+        // battery branch gates on Some(true)/Some(false), so none
+        // fires — diagnose must still say the app cannot tell
+        // plugged in from on battery instead of showing no Battery
+        // problem at all.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let source = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("Power source could not be read"))
+            .expect("unknown power source flagged");
+        assert_eq!(source.severity, Severity::Info);
+        // Source known in either place: silent.
+        let mut known_live = sensors;
+        known_live.on_ac = Some(false);
+        assert!(
+            diagnose(&hw, &Config::default(), None, Some(&known_live), &[])
+                .iter()
+                .all(|p| !p.finding.contains("Power source could not be read")),
+            "live source known stays silent"
+        );
+        let mut known_scan = hw.clone();
+        known_scan.on_ac = Some(true);
+        assert!(
+            diagnose(&known_scan, &Config::default(), None, Some(&sensors), &[])
+                .iter()
+                .all(|p| !p.finding.contains("Power source could not be read")),
+            "scan source known stays silent"
+        );
+        // Desktop: silent — no per-source battery settings exist
+        // to pause there.
+        let mut desktop = hw.clone();
+        desktop.chassis_kind = ChassisKind::Desktop;
+        assert!(
+            diagnose(&desktop, &Config::default(), None, Some(&sensors), &[])
+                .iter()
+                .all(|p| !p.finding.contains("Power source could not be read")),
+            "desktop stays silent"
+        );
+    }
+
+    #[test]
+    fn diagnose_uses_scan_power_source_when_live_poll_misses_it() {
+        // The live poll can miss the power source while the scan
+        // knows it: the battery branches must fall back to the scan
+        // reading (the dashboard already does, main.rs:6239), or
+        // the 42 W alarm and the rate Infos stay silent even though
+        // the source is known.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(62),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("High battery discharge: 42.0 W")),
+            "42 W warns from the scan source when the live poll misses it"
+        );
+        // Live reading wins over the scan: plugged-in live plus
+        // on-battery scan must not fire the on-battery warning.
+        let mut live_ac = sensors;
+        live_ac.on_ac = Some(true);
+        assert!(
+            diagnose(&hw, &Config::default(), None, Some(&live_ac), &[])
+                .iter()
+                .all(|p| !p.finding.contains("High battery discharge")),
+            "live plugged-in wins over scan on-battery"
+        );
+        // Charge side: scan says plugged in, live poll missed it,
+        // no charge rate — the unread-charge-rate Info must fire.
+        let mut hw_ac = hw.clone();
+        hw_ac.on_ac = Some(true);
+        let sensors_ac = Sensors {
+            charge_watts: None,
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(62),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw_ac, &Config::default(), None, Some(&sensors_ac), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("Battery charge rate was not read")),
+            "unread charge rate flags from the scan source"
+        );
+        // Both unread: the unknown-source Info still fires, and
+        // since run 64 the 42 W drain warns too — a drain is a
+        // drain even when the source is unread, with the source
+        // unknown named in the finding.
+        let mut hw_unknown = hw.clone();
+        hw_unknown.on_ac = None;
+        let problems = diagnose(&hw_unknown, &Config::default(), None, Some(&sensors), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("Power source could not be read")),
+            "both unread still flags the unknown source"
+        );
+        assert!(
+            problems.iter().any(|p| p
+                .finding
+                .contains("High battery discharge: 42.0 W (power source unknown)")),
+            "42 W warns with no source anywhere"
+        );
+    }
+
+    #[test]
+    fn diagnose_unknown_source_high_discharge_names_efficient_switch_when_maximum_active() {
+        // The unknown-source arm (run 64) said only "close apps
+        // and re-scan", but when Maximum is the active plan the
+        // drain may be the plan itself — the on-battery arm names
+        // the switch, so this arm must too. Efficient, Balanced
+        // and an unread plan keep the plain wording.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: None,
+            discharge_watts: Some(42.0),
+            active_plan: Mode::Maximum.plan_name(),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(62),
+            ..Default::default()
+        };
+        let warn = |hw: &Hardware| {
+            diagnose(hw, &Config::default(), None, Some(&sensors), &[])
+                .into_iter()
+                .find(|p| p.finding.contains("High battery discharge"))
+                .expect("high-discharge warning")
+        };
+        let p = warn(&hw);
+        assert!(
+            p.finding
+                .contains(&format!("while {} is active", Mode::Maximum.plan_name())),
+            "{}",
+            p.finding
+        );
+        assert!(p.finding.contains("power source unknown"), "{}", p.finding);
+        assert!(p.fix.contains("switch to Efficient"), "{}", p.fix);
+        assert!(p.fix.contains("re-scan"), "{}", p.fix);
+        // Efficient active: no switch tip, re-scan advice kept.
+        let hw_eff = Hardware {
+            active_plan: Mode::Efficient.plan_name(),
+            ..hw.clone()
+        };
+        let p_eff = warn(&hw_eff);
+        assert!(!p_eff.fix.contains("switch to Efficient"), "{}", p_eff.fix);
+        assert!(p_eff.fix.contains("re-scan"), "{}", p_eff.fix);
+        assert!(
+            p_eff
+                .finding
+                .contains("High battery discharge: 42.0 W (power source unknown)"),
+            "{}",
+            p_eff.finding
+        );
+        // Balanced active, and no plan read at all: same silence.
+        for plan in ["Balanced", ""] {
+            let hw_other = Hardware {
+                active_plan: plan.to_string(),
+                ..hw.clone()
+            };
+            let p_other = warn(&hw_other);
+            assert!(
+                !p_other.fix.contains("switch to Efficient"),
+                "{}",
+                p_other.fix
+            );
+            assert!(p_other.fix.contains("re-scan"), "{}", p_other.fix);
+        }
+    }
+
+    #[test]
+    fn diagnose_uses_scan_discharge_rate_when_live_poll_misses_it() {
+        // The live poll can miss the discharge rate while the scan
+        // knows it: the discharge branches must fall back to the
+        // scan rate (same live-first/scan-fallback rule as the
+        // source in run 32 and the gauge in run 37), or the 42 W
+        // alarm and the rate Infos stay silent even though the
+        // rate is known.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            discharge_watts: Some(42.0),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: None,
+            on_ac: Some(false),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(62),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("High battery discharge: 42.0 W")),
+            "42 W warns from the scan rate when the live poll misses it"
+        );
+        assert!(
+            problems
+                .iter()
+                .all(|p| !p.finding.contains("Battery discharge rate was not read")),
+            "scan rate present means no unread-rate Info"
+        );
+        // Live reading wins over the scan: live 38 W plus scan
+        // 42 W must warn at 38 W, not 42 W.
+        let mut live_low = sensors;
+        live_low.discharge_watts = Some(38.0);
+        let problems = diagnose(&hw, &Config::default(), None, Some(&live_low), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("High battery discharge: 38.0 W")),
+            "live rate wins over scan rate"
+        );
+        // Implausible scan rate, live missed: the Info fires on the
+        // scan value, no warning.
+        let mut hw_implausible = hw.clone();
+        hw_implausible.discharge_watts = Some(500.0);
+        let problems = diagnose(
+            &hw_implausible,
+            &Config::default(),
+            None,
+            Some(&sensors),
+            &[],
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("implausible (500.0 W)")),
+            "implausible scan rate flags when live poll misses it"
+        );
+        assert!(
+            problems
+                .iter()
+                .all(|p| !p.finding.contains("High battery discharge")),
+            "no warning on an implausible scan rate"
+        );
+        // Both unread: the unread-rate Info still fires.
+        let mut hw_none = hw.clone();
+        hw_none.discharge_watts = None;
+        let problems = diagnose(&hw_none, &Config::default(), None, Some(&sensors), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("Battery discharge rate was not read")),
+            "both unread still flags the unread rate"
+        );
+    }
+
+    #[test]
+    fn diagnose_uses_scan_charge_rate_when_live_poll_misses_it() {
+        // The live poll can miss the charge rate while the scan
+        // knows it: the charge branches must fall back to the scan
+        // rate (same live-first/scan-fallback rule as the discharge
+        // rate in run 38), or the unread/implausible-rate Infos stay
+        // silent even though the rate is known.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            charge_watts: Some(45.0),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            charge_watts: None,
+            on_ac: Some(true),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(62),
+            ..Default::default()
+        };
+        // Scan rate present: no unread-rate Info, even though the
+        // live poll has no rate at all.
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(
+            problems
+                .iter()
+                .all(|p| !p.finding.contains("Battery charge rate was not read")),
+            "scan rate present means no unread-rate Info"
+        );
+        // Implausible scan rate, live missed: the Info fires on the
+        // scan value.
+        let mut hw_implausible = hw.clone();
+        hw_implausible.charge_watts = Some(500.0);
+        let problems = diagnose(
+            &hw_implausible,
+            &Config::default(),
+            None,
+            Some(&sensors),
+            &[],
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("implausible (500.0 W)")),
+            "implausible scan rate flags when live poll misses it"
+        );
+        // Live reading wins over the scan: live 0.0 W plus scan
+        // 45 W must flag the live value, not stay silent on the
+        // plausible scan rate.
+        let mut live_bad = sensors;
+        live_bad.charge_watts = Some(0.0);
+        let problems = diagnose(&hw, &Config::default(), None, Some(&live_bad), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("implausible (0.0 W)")),
+            "live rate wins over scan rate"
+        );
+        // Both unread: the unread-rate Info still fires.
+        let mut hw_none = hw.clone();
+        hw_none.charge_watts = None;
+        let problems = diagnose(&hw_none, &Config::default(), None, Some(&sensors), &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.finding.contains("Battery charge rate was not read")),
+            "both unread still flags the unread rate"
+        );
+    }
+
+    #[test]
+    fn diagnose_flags_implausible_discharge_rate_on_battery() {
+        // A driver reporting 500 W (or a settling 0.0 W) must not
+        // fire the scary high-discharge warning, and must not pass
+        // silently either: an Info names the implausible reading.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(500.0),
+            on_ac: Some(false),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("implausible"))
+            .expect("implausible discharge rate flagged");
+        assert_eq!(flagged.severity, Severity::Info);
+        assert!(flagged.finding.contains("500.0 W"));
+        assert!(flagged.finding.contains("cannot fire"));
+        assert!(flagged.fix.contains("cannot be trusted"));
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("High battery discharge")));
+        // Placeholder 0.0 and NaN: same Info, no warning.
+        for rate in [0.0f32, f32::NAN, f32::INFINITY] {
+            let sensors = Sensors {
+                discharge_watts: Some(rate),
+                ..sensors
+            };
+            let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.area == "Battery" && p.finding.contains("implausible")),
+                "rate {rate} flagged"
+            );
+            assert!(
+                problems
+                    .iter()
+                    .all(|p| !p.finding.contains("inf W") && !p.finding.contains("NaN W")),
+                "rate {rate} never prints a non-finite wattage"
+            );
+            assert!(problems
+                .iter()
+                .all(|p| !p.finding.contains("High battery discharge")));
+        }
+        // Non-finite: the Info still fires, but the value is
+        // dropped — the line never prints "inf W" (run 137).
+        let sensors = Sensors {
+            discharge_watts: Some(f32::INFINITY),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("implausible"))
+            .expect("non-finite discharge rate flagged");
+        assert_eq!(
+            flagged.finding,
+            "Battery discharge rate is implausible, so the high-discharge warning cannot fire on it."
+        );
+        // Real 42 W still warns; implausible on AC now Infos
+        // (run 125 overturns run 12's silence: the gauge falls
+        // through to "Plugged in" and the summary line
+        // misattributes it to the charge side, so the misreport
+        // was invisible everywhere on AC).
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .any(|p| p.finding.contains("High battery discharge: 42.0 W")));
+        let sensors = Sensors {
+            discharge_watts: Some(500.0),
+            on_ac: Some(true),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("implausible"))
+            .expect("implausible discharge rate on AC flagged");
+        assert_eq!(flagged.severity, Severity::Info);
+        assert!(flagged.finding.contains("500.0 W"));
+        assert!(flagged.finding.contains("while plugged in"));
+        assert!(flagged.finding.contains("cannot fire"));
+        assert!(flagged.fix.contains("cannot be trusted"));
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("High battery discharge")));
+    }
+
+    #[test]
+    fn diagnose_warns_high_discharge_when_power_source_unknown() {
+        // Run 63 named a 42 W drain on the summary line when the
+        // power source is unread, but diagnose stayed silent:
+        // both warning arms needed on_ac Some(false) or
+        // Some(true). A 42 W drain is a drain either way, so it
+        // warns with the source unknown in the finding.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let warning = problems
+            .iter()
+            .find(|p| p.finding.contains("High battery discharge: 42.0 W"))
+            .expect("high-discharge warning with unknown source");
+        assert_eq!(warning.severity, Severity::Warn);
+        assert!(warning.finding.contains("(power source unknown)"));
+        assert!(warning.fix.contains("re-scan"));
+        // The unknown-source Info still fires alongside it: the
+        // warning names the drain, the Info names the unread
+        // source — different findings, both true.
+        assert!(problems
+            .iter()
+            .any(|p| p.finding.contains("Power source could not be read")));
+        // A small drain stays driver noise; a scan-only 42 W
+        // warns too (run 48's no-poll rule); a desktop never flags.
+        let sensors = Sensors {
+            discharge_watts: Some(8.0),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("High battery discharge")));
+        let hw_scan = Hardware {
+            discharge_watts: Some(42.0),
+            ..hw.clone()
+        };
+        let problems = diagnose(&hw_scan, &Config::default(), None, None, &[]);
+        assert!(problems
+            .iter()
+            .any(|p| p.finding.contains("High battery discharge: 42.0 W")));
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            discharge_watts: Some(42.0),
+            ..hw.clone()
+        };
+        let sensors = Sensors {
+            discharge_watts: Some(42.0),
+            on_ac: None,
+            ..sensors
+        };
+        let problems = diagnose(&hw_desktop, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("High battery discharge")));
+        // An implausible rate with an unknown source is named
+        // too, not warned on; on AC it stays silent (run 12).
+        let sensors = Sensors {
+            discharge_watts: Some(500.0),
+            on_ac: None,
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .any(|p| p.finding.contains("implausible (500.0 W)")));
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("High battery discharge")));
+    }
+
+    #[test]
+    fn diagnose_flags_unread_and_implausible_charge_rate_on_ac() {
+        // Charge side of runs 4 and 12: on AC the time-to-full
+        // estimate needs a charge rate, so a missing or placeholder
+        // one must be named, not passed silently.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let sensors = Sensors {
+            charge_watts: None,
+            on_ac: Some(true),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("Battery charge rate was not read"))
+            .expect("unread charge rate flagged");
+        assert_eq!(flagged.severity, Severity::Info);
+        assert!(flagged.fix.contains("time-to-full"));
+        // Rate present: no such finding. On battery: no such
+        // finding. Full battery: no such finding — no rate is
+        // expected once the battery is at 100%.
+        let sensors = Sensors {
+            charge_watts: Some(45.0),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("Battery charge rate was not read")));
+        let sensors = Sensors {
+            charge_watts: None,
+            on_ac: Some(false),
+            ..sensors
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("Battery charge rate was not read")));
+        let sensors = Sensors {
+            charge_watts: None,
+            on_ac: Some(true),
+            battery_percent: Some(100),
+            ..sensors
+        };
+        let hw = Hardware {
+            battery_percent: Some(100),
+            ..hw
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("Battery charge rate was not read")));
+        // Implausible 500 W, placeholder 0.0 and NaN: same Info,
+        // naming the rate, on AC while charging.
+        for rate in [500.0f32, 0.0, f32::NAN, f32::INFINITY] {
+            let sensors = Sensors {
+                charge_watts: Some(rate),
+                on_ac: Some(true),
+                battery_percent: Some(80),
+                ..sensors
+            };
+            let hw = Hardware {
+                battery_percent: Some(80),
+                ..hw.clone()
+            };
+            let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+            assert!(
+                problems.iter().any(
+                    |p| p.area == "Battery" && p.finding.contains("charge rate is implausible")
+                ),
+                "rate {rate} flagged"
+            );
+            assert!(
+                problems
+                    .iter()
+                    .all(|p| !p.finding.contains("inf W") && !p.finding.contains("NaN W")),
+                "rate {rate} never prints a non-finite wattage"
+            );
+            assert!(problems
+                .iter()
+                .all(|p| !p.finding.contains("Battery charge rate was not read")));
+        }
+    }
+
+    #[test]
+    fn diagnose_flags_implausible_charge_rate_when_power_source_unknown() {
+        // Charge side of the discharge arm's "Unknown source counts
+        // too": the AC charge arms need on_ac Some(true), so a 500 W
+        // charge reading with an unread source stayed silent in
+        // diagnose while the summary line names it.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        let base = Sensors {
+            charge_watts: None,
+            on_ac: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(80),
+            ..Default::default()
+        };
+        // Implausible 500 W, placeholder 0.0 and NaN: same Info,
+        // naming the rate and the unread source.
+        for rate in [500.0f32, 0.0, f32::NAN] {
+            let sensors = Sensors {
+                charge_watts: Some(rate),
+                ..base
+            };
+            let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+            let flagged = problems
+                .iter()
+                .find(|p| p.area == "Battery" && p.finding.contains("charge rate is implausible"))
+                .unwrap_or_else(|| panic!("rate {rate} flagged"));
+            assert_eq!(flagged.severity, Severity::Info);
+            assert!(flagged.finding.contains("power source unknown"));
+            assert!(flagged.evidence.contains("power source could not be read"));
+        }
+        // Plausible rate: no such finding. Full battery: no such
+        // finding — no rate is expected once the battery is at 100%.
+        // On battery: the unknown-source arm stays silent — a
+        // charge rate is not expected there — but the on-battery
+        // arm owns the case now, so the finding names the battery
+        // instead of the unread source.
+        let sensors = Sensors {
+            charge_watts: Some(45.0),
+            ..base
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("charge rate is implausible")));
+        let sensors = Sensors {
+            charge_watts: Some(500.0),
+            battery_percent: Some(100),
+            ..base
+        };
+        let hw = Hardware {
+            battery_percent: Some(100),
+            ..hw
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("charge rate is implausible")));
+        let sensors = Sensors {
+            charge_watts: Some(500.0),
+            on_ac: Some(false),
+            battery_percent: Some(80),
+            ..base
+        };
+        let hw = Hardware {
+            battery_percent: Some(80),
+            ..hw.clone()
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("charge rate is implausible"))
+            .unwrap_or_else(|| panic!("over-max charge rate on battery flagged"));
+        assert_eq!(flagged.severity, Severity::Info);
+        assert!(flagged.finding.contains("while on battery"));
+        assert!(!flagged.finding.contains("power source unknown"));
+    }
+
+    #[test]
+    fn diagnose_flags_charge_rate_while_on_battery() {
+        // A plausible charge rate while on battery is a
+        // contradiction: the battery cannot charge while
+        // unplugged. The summary line and the gauge both ignore
+        // a charge rate on battery, so without this Info the
+        // misreporting driver stayed invisible everywhere.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let base = Sensors {
+            charge_watts: None,
+            discharge_watts: Some(8.0),
+            on_ac: Some(false),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(40.0),
+            battery_percent: Some(62),
+            ..Default::default()
+        };
+        // Plausible charge rate on battery: flagged, Info, names
+        // the wattage and the contradiction.
+        let sensors = Sensors {
+            charge_watts: Some(20.0),
+            ..base
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("while on battery"))
+            .unwrap_or_else(|| panic!("charge rate on battery flagged"));
+        assert_eq!(flagged.severity, Severity::Info);
+        assert!(flagged.finding.contains("20.0 W"));
+        assert!(flagged.finding.contains("cannot charge while unplugged"));
+        // No charge rate: silent. Over-max charge rate: the new
+        // implausible arm owns it — flagged, Info, names the
+        // wattage and the contradiction, without the plausible
+        // arm's "cannot charge while unplugged" wording.
+        let problems = diagnose(&hw, &Config::default(), None, Some(&base), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("cannot charge while unplugged")));
+        let sensors = Sensors {
+            charge_watts: Some(500.0),
+            ..base
+        };
+        let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("cannot charge while unplugged")));
+        let flagged = problems
+            .iter()
+            .find(|p| p.area == "Battery" && p.finding.contains("charge rate is implausible"))
+            .unwrap_or_else(|| panic!("over-max charge rate on battery flagged"));
+        assert_eq!(flagged.severity, Severity::Info);
+        assert!(flagged.finding.contains("500.0 W"));
+        assert!(flagged.finding.contains("while on battery"));
+        assert!(flagged
+            .finding
+            .contains("no charge rate is expected while unplugged"));
+        assert!(!flagged.finding.contains("power source unknown"));
+        // Placeholder 0.0 / NaN / negative: the normal "not
+        // charging" reading on battery, not a misreport — silent.
+        for rate in [0.0f32, f32::NAN, -5.0] {
+            let sensors = Sensors {
+                charge_watts: Some(rate),
+                ..base
+            };
+            let problems = diagnose(&hw, &Config::default(), None, Some(&sensors), &[]);
+            assert!(problems
+                .iter()
+                .all(|p| !p.finding.contains("charge rate is implausible")
+                    && !p.finding.contains("while on battery")));
+        }
+        // On AC and source unknown: silent — the AC and
+        // unknown-source arms own those cases.
+        let sensors = Sensors {
+            charge_watts: Some(20.0),
+            on_ac: Some(true),
+            ..base
+        };
+        let hw_ac = Hardware {
+            on_ac: Some(true),
+            ..hw.clone()
+        };
+        let problems = diagnose(&hw_ac, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("cannot charge while unplugged")));
+        let sensors = Sensors {
+            charge_watts: Some(20.0),
+            on_ac: None,
+            ..base
+        };
+        let hw_unknown = Hardware {
+            on_ac: None,
+            ..hw.clone()
+        };
+        let problems = diagnose(&hw_unknown, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("cannot charge while unplugged")));
+        // Desktop: silent — no laptop battery to misreport.
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            has_battery: false,
+            ..hw.clone()
+        };
+        let sensors = Sensors {
+            charge_watts: Some(20.0),
+            on_ac: Some(false),
+            ..base
+        };
+        let problems = diagnose(&hw_desktop, &Config::default(), None, Some(&sensors), &[]);
+        assert!(problems
+            .iter()
+            .all(|p| !p.finding.contains("cannot charge while unplugged")));
+    }
+
+    #[test]
     fn battery_runtime_estimate_is_bounded_and_labelled() {
         // 80% of 50 Wh = 40 Wh at 10 W = 4 h exactly.
         assert_eq!(
@@ -17061,6 +22236,2486 @@ mod tests {
             .summary_lines()
             .iter()
             .all(|l| !l.contains("left at current drain")));
+    }
+
+    #[test]
+    fn maximum_confirm_asks_on_battery_or_unread_source_on_portable() {
+        // Known on battery asks on any chassis.
+        assert!(maximum_on_battery_confirm_needed(Some(false), true));
+        assert!(maximum_on_battery_confirm_needed(Some(false), false));
+        // Unread source asks on a portable (it may be on battery),
+        // never on a desktop (no battery to drain).
+        assert!(maximum_on_battery_confirm_needed(None, true));
+        assert!(!maximum_on_battery_confirm_needed(None, false));
+        // Plugged in never asks.
+        assert!(!maximum_on_battery_confirm_needed(Some(true), true));
+        assert!(!maximum_on_battery_confirm_needed(Some(true), false));
+        // Dialog text never claims unplugged when the source is unread.
+        let (title, body) = max_on_battery_dialog(Some(false));
+        assert!(title.contains("on battery"));
+        assert!(body.contains("not plugged in"));
+        let (title, body) = max_on_battery_dialog(None);
+        assert!(title.contains("unknown"));
+        assert!(body.contains("could not be read"));
+        assert!(body.contains("may be on battery"));
+        assert!(!body.contains("not plugged in"));
+    }
+
+    #[test]
+    fn max_on_battery_charge_note_names_percent_runtime_and_warning_level() {
+        // Critically low: percent, runtime and the warning-level flag.
+        let note =
+            max_on_battery_charge_note(Some(6), Some(5), 10, Some(40.0), Some(50_000)).unwrap();
+        assert!(note.contains("6%"));
+        assert!(note.contains("5 minutes"));
+        assert!(note.contains("low-battery warning level (10%)"));
+        // Healthy charge: percent + runtime, no warning-level flag.
+        let note =
+            max_on_battery_charge_note(Some(62), Some(45), 10, Some(10.0), Some(50_000)).unwrap();
+        assert!(note.contains("62%"));
+        assert!(note.contains("45 minutes"));
+        assert!(!note.contains("low-battery warning"));
+        // No readable rate: percent only, no invented runtime — and
+        // the missing estimate is named, not left to guess: the user
+        // confirming Maximum cannot tell 3 hours from 20 minutes
+        // by the percent alone.
+        let note = max_on_battery_charge_note(Some(62), None, 10, None, Some(50_000)).unwrap();
+        assert!(note.contains("62%"));
+        assert!(!note.contains("minutes"));
+        assert!(note.contains("Time left is unknown"));
+        assert!(note.contains("discharge rate could not be read"));
+        // Implausible rate (500 W misreport): same clause — the rate
+        // is not readable as a real drain, so no runtime is invented.
+        let note =
+            max_on_battery_charge_note(Some(62), None, 10, Some(500.0), Some(50_000)).unwrap();
+        assert!(note.contains("discharge rate could not be read"));
+        // Rate readable but capacity unread: the capacity is blamed,
+        // never the rate.
+        let note = max_on_battery_charge_note(Some(62), None, 10, Some(10.0), None).unwrap();
+        assert!(note.contains("battery capacity could not be read"));
+        assert!(!note.contains("discharge rate could not be read"));
+        // Rate unread wins over capacity unread: one clause, the rate
+        // one — the rate is checked first.
+        let note = max_on_battery_charge_note(Some(62), None, 10, None, None).unwrap();
+        assert!(note.contains("discharge rate could not be read"));
+        assert!(!note.contains("battery capacity"));
+        // Bounds case: readable rate and capacity whose estimate
+        // falls outside 1 minute–48 hours (0.5 W × 31 Wh ≈ 62 h) —
+        // neither input is broken, so nothing is blamed.
+        let note = max_on_battery_charge_note(Some(62), None, 10, Some(0.5), Some(50_000)).unwrap();
+        assert!(note.contains("62%"));
+        assert!(!note.contains("Time left is unknown"));
+        // Exactly at the warning level counts as at-or-below.
+        assert!(
+            max_on_battery_charge_note(Some(10), None, 10, None, Some(50_000))
+                .unwrap()
+                .contains("low-battery warning")
+        );
+        // Unread or implausible percent: no note, never invent one.
+        assert!(max_on_battery_charge_note(None, Some(30), 10, Some(10.0), Some(50_000)).is_none());
+        assert!(max_on_battery_charge_note(Some(255), None, 10, None, Some(50_000)).is_none());
+        // 0% is a real reading, not unread: named, with the shut-off
+        // warning instead of a runtime or the warning-level flag.
+        let note = max_on_battery_charge_note(Some(0), None, 10, None, Some(50_000)).unwrap();
+        assert!(note.contains("0%"));
+        assert!(note.contains("shut off"));
+    }
+
+    #[test]
+    fn max_on_battery_hibernate_note_names_missing_rescue_only_when_proven() {
+        // Explicitly disabled: the rescue is gone, name the hard
+        // power-off and the lost work.
+        let note = max_on_battery_hibernate_note(Some(false), None).unwrap();
+        assert!(note.contains("Hibernate is disabled"));
+        assert!(note.contains("no last-resort save at 5%"));
+        assert!(note.contains("powers off and unsaved work is lost"));
+        // Reduced hiberfile with hibernate not disabled: Fast
+        // Startup only, still no rescue at 5%.
+        let note = max_on_battery_hibernate_note(Some(true), Some(true)).unwrap();
+        assert!(note.contains("reduced type"));
+        assert!(note.contains("cannot save open work at 5%"));
+        // Disabled wins over reduced: one note, the disabled one.
+        let note = max_on_battery_hibernate_note(Some(false), Some(true)).unwrap();
+        assert!(note.contains("Hibernate is disabled"));
+        assert!(!note.contains("reduced type"));
+        // Full hibernate: silent.
+        assert!(max_on_battery_hibernate_note(Some(true), Some(false)).is_none());
+        assert!(max_on_battery_hibernate_note(Some(true), None).is_none());
+        // Unknown hibernate state with a reduced file: the file type
+        // alone proves no rescue, same as diagnose's reduced arm.
+        let note = max_on_battery_hibernate_note(None, Some(true)).unwrap();
+        assert!(note.contains("reduced type"));
+        // Fully unknown: never claim the rescue is gone.
+        assert!(max_on_battery_hibernate_note(None, None).is_none());
+    }
+
+    #[test]
+    fn max_on_battery_health_note_reframes_percent_only_when_worn() {
+        // 62% at 55% health is only ~34% of a new battery, and the
+        // worn tier names the sudden-drop risk.
+        let note = max_on_battery_health_note(Some(62), Some(55)).unwrap();
+        assert!(note.contains("health is 55%"));
+        assert!(note.contains("62% charge is only about 34%"));
+        assert!(note.contains("sudden drop"));
+        // Significantly degraded: names the thin real reserve.
+        let note = max_on_battery_health_note(Some(80), Some(35)).unwrap();
+        assert!(note.contains("80% charge is only about 28%"));
+        assert!(note.contains("little real reserve"));
+        // Noticeable wear: no extra tail, still reframes the percent.
+        let note = max_on_battery_health_note(Some(50), Some(79)).unwrap();
+        assert!(note.contains("50% charge is only about 39%"));
+        assert!(!note.contains("little real reserve"));
+        assert!(!note.contains("sudden drop"));
+        // Healthy battery: silent, the percent needs no reframing.
+        assert!(max_on_battery_health_note(Some(62), Some(80)).is_none());
+        assert!(max_on_battery_health_note(Some(62), Some(100)).is_none());
+        // Unread health or percent: never invent wear.
+        assert!(max_on_battery_health_note(Some(62), None).is_none());
+        assert!(max_on_battery_health_note(None, Some(55)).is_none());
+        assert!(max_on_battery_health_note(Some(255), Some(55)).is_none());
+    }
+
+    #[test]
+    fn max_on_battery_unread_charge_note_names_unknown_time_only_with_battery() {
+        // Battery present, charge unread: names the unknown time left
+        // and the plug-in advice, never invents a percent.
+        let note = max_on_battery_unread_charge_note(true).unwrap();
+        assert!(note.contains("could not be read"));
+        assert!(note.contains("how much time is left is unknown"));
+        assert!(note.contains("plug in"));
+        assert!(!note.contains('%'));
+        // No battery: nothing to drain, no note.
+        assert!(max_on_battery_unread_charge_note(false).is_none());
+    }
+
+    #[test]
+    fn apply_button_caption_warns_for_maximum_on_unread_source() {
+        // Known on battery: Maximum warns, Efficient reassures.
+        let (text, tone) = apply_button_caption(Some(false), true, true, false);
+        assert_eq!(tone, ApplyCaptionTone::Warning);
+        assert!(text.contains("drains fast"));
+        let (text, tone) = apply_button_caption(Some(false), true, false, false);
+        assert_eq!(tone, ApplyCaptionTone::Success);
+        assert!(text.contains("right mode"));
+        // Unread source on a portable: Maximum warns too (it may be on
+        // battery), and never claims the machine is unplugged.
+        let (text, tone) = apply_button_caption(None, true, true, false);
+        assert_eq!(tone, ApplyCaptionTone::Warning);
+        assert!(text.contains("Power source unknown"));
+        assert!(text.contains("may drain fast if on battery"));
+        assert!(!text.contains("not plugged in"));
+        // Unread source + Efficient: no unearned reassurance.
+        let (text, tone) = apply_button_caption(None, true, false, false);
+        assert_eq!(tone, ApplyCaptionTone::Neutral);
+        assert!(!text.contains("right mode"));
+        // Desktop with an unread source never warns: no battery to drain.
+        let (_, tone) = apply_button_caption(None, false, true, false);
+        assert_eq!(tone, ApplyCaptionTone::Neutral);
+        // Plugged in never warns; the dirty flag only switches the
+        // generic caption.
+        let (_, tone) = apply_button_caption(Some(true), true, true, false);
+        assert_eq!(tone, ApplyCaptionTone::Neutral);
+        let (clean, _) = apply_button_caption(Some(true), true, true, false);
+        let (dirty, _) = apply_button_caption(Some(true), true, true, true);
+        assert!(clean.contains("Settings save first"));
+        assert!(dirty.contains("Unsaved settings save first"));
+    }
+
+    #[test]
+    fn apply_button_caption_low_battery_names_charge_at_warning_level() {
+        // Known on battery at 6% (warning level 10%): names the charge
+        // and the hibernation risk.
+        let text = apply_button_caption_low_battery(Some(false), true, true, Some(6), 10).unwrap();
+        assert!(text.contains("Battery at 6%"));
+        assert!(text.contains("low-battery warning level (10%)"));
+        assert!(text.contains("hibernation"));
+        // Unread source at 6%: names the charge, never claims unplugged.
+        let text = apply_button_caption_low_battery(None, true, true, Some(6), 10).unwrap();
+        assert!(text.contains("Battery at 6%"));
+        assert!(text.contains("may drain it fast if on battery"));
+        assert!(!text.contains("not plugged in"));
+        // Exactly at the warning level counts as at-or-below.
+        assert!(apply_button_caption_low_battery(Some(false), true, true, Some(10), 10).is_some());
+        // Above the level, Efficient, desktop, plugged in, or unread
+        // percent: no escalation — the static caption owns those.
+        assert!(apply_button_caption_low_battery(Some(false), true, true, Some(11), 10).is_none());
+        assert!(apply_button_caption_low_battery(Some(false), true, false, Some(6), 10).is_none());
+        assert!(apply_button_caption_low_battery(None, false, true, Some(6), 10).is_none());
+        assert!(apply_button_caption_low_battery(Some(true), true, true, Some(6), 10).is_none());
+        assert!(apply_button_caption_low_battery(Some(false), true, true, None, 10).is_none());
+        assert!(apply_button_caption_low_battery(Some(false), true, true, Some(0), 10).is_none());
+        assert!(apply_button_caption_low_battery(Some(false), true, true, Some(255), 10).is_none());
+    }
+
+    #[test]
+    fn summary_line_names_why_runtime_estimate_is_missing() {
+        // 62% at 42 W with no capacity read: estimate is None, and the
+        // line must say why instead of silently dropping the time.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: None,
+            discharge_watts: Some(42.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("runtime estimate unavailable (full-charge capacity not read)")));
+        assert_eq!(
+            battery_runtime_missing_reason(Some(62), None, Some(42.0)),
+            Some("full-charge capacity not read")
+        );
+        assert_eq!(
+            battery_runtime_missing_reason(None, Some(50_000), Some(10.0)),
+            Some("battery percent not read")
+        );
+        assert_eq!(
+            battery_runtime_missing_reason(Some(80), Some(50_000), Some(0.0)),
+            Some("discharge rate not read or implausible")
+        );
+        // All inputs good: no reason, and the estimate itself shows.
+        assert_eq!(
+            battery_runtime_missing_reason(Some(80), Some(50_000), Some(10.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn summary_line_names_why_time_to_full_estimate_is_missing() {
+        // Charge side of the runtime test above: 62% on AC at 20 W
+        // with no capacity read — the estimate is None, and the line
+        // must say why instead of silently dropping the time-to-full.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: None,
+            charge_watts: Some(20.0),
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines.iter().any(
+            |l| l.contains("time-to-full estimate unavailable (full-charge capacity not read)")
+        ));
+        // No charge rate at all while charging: same naming, and the
+        // line never prints a bare "62% / AC".
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            charge_watts: None,
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("time-to-full estimate unavailable (charge rate not read)")));
+        // A full battery at 100% stays quiet: no rate is expected
+        // there, so no missing estimate is claimed.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(100),
+            battery_full_mwh: Some(50_000),
+            charge_watts: None,
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .all(|l| !l.contains("time-to-full estimate unavailable")));
+        assert_eq!(
+            battery_charge_missing_reason(Some(62), None, Some(20.0)),
+            Some("full-charge capacity not read")
+        );
+        assert_eq!(
+            battery_charge_missing_reason(Some(62), Some(50_000), Some(0.0)),
+            Some("charge rate not read or implausible")
+        );
+        assert_eq!(battery_charge_missing_reason(Some(100), None, None), None);
+        assert_eq!(
+            battery_charge_missing_reason(None, Some(50_000), Some(20.0)),
+            None
+        );
+        // All inputs good: no reason, and the estimate itself shows.
+        assert_eq!(
+            battery_charge_missing_reason(Some(62), Some(50_000), Some(20.0)),
+            None
+        );
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            charge_watts: Some(20.0),
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W") && l.contains("to full")));
+    }
+
+    #[test]
+    fn summary_line_names_missing_runtime_estimate_when_no_discharge_rate() {
+        // Discharge side of the charge test above: 62% on battery
+        // with no rate read at all — the line used to print a bare
+        // "62% / battery", while the charge side names the missing
+        // estimate since run 15 and the scan tile since the suffix
+        // helper. Some drivers never report a rate, so the silence
+        // was the normal case, not an edge.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: None,
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("runtime estimate unavailable (discharge rate not read)")));
+        // A full battery on battery still expects a rate: it is
+        // draining, unlike a full battery on AC which stays quiet.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(100),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: None,
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("runtime estimate unavailable (discharge rate not read)")));
+        // Unread percent stays silent: the unread charge level is
+        // flagged elsewhere, and no runtime can be framed without it.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: None,
+            battery_full_mwh: Some(50_000),
+            discharge_watts: None,
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .all(|l| !l.contains("runtime estimate unavailable")));
+        // 0% stays silent too: there is no runtime left to estimate.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(0),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: None,
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .all(|l| !l.contains("runtime estimate unavailable")));
+        // Good inputs: the estimate itself shows, no missing note.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(42.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            hw.summary_lines()
+                .iter()
+                .any(|l| l.contains("discharging about 42.0 W")
+                    && l.contains("left at current drain"))
+        );
+    }
+
+    #[test]
+    fn summary_line_shows_discharge_while_plugged_in() {
+        // Run 51's note: the gauge showed the on-AC drain, but the
+        // scan/report summary line fell through to the charge arm
+        // and printed "time-to-full estimate unavailable (charge
+        // rate not read)" while the battery was actually draining
+        // at 42 W — the surface users paste into bug reports hid
+        // the drain and implied charging.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(42.0),
+            charge_watts: None,
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharging about 42.0 W while plugged in")
+                && l.contains("left at current drain")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("charge rate not read") && !l.contains("time-to-full")));
+        // Contradictory charge reading: discharge wins, as in
+        // diagnose and the gauge — the line never claims charging
+        // and draining at once.
+        let hw = Hardware {
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharging about 42.0 W while plugged in")));
+        assert!(lines.iter().all(|l| !l.contains(", charging about")));
+        // Small on-AC discharge stays driver noise: the charge arm
+        // still wins below the same 35 W bar.
+        let hw = Hardware {
+            discharge_watts: Some(8.0),
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W") && l.contains("to full")));
+        assert!(lines.iter().all(|l| !l.contains("while plugged in")));
+        // Implausible discharge (500 W) is a misreporting driver,
+        // not a measurement (run 136, overturns the old pin): the
+        // line names the value instead of blaming the charge side
+        // — no fake wattage as a real drain, no time-to-full claim.
+        let hw = Hardware {
+            discharge_watts: Some(500.0),
+            charge_watts: None,
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (500.0 W) while plugged in")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("time-to-full estimate unavailable")));
+        assert!(lines.iter().all(|l| !l.contains("discharging about")));
+        // Missing capacity: the runtime estimate names why, full
+        // label, same as the on-battery arm.
+        let hw = Hardware {
+            discharge_watts: Some(42.0),
+            battery_full_mwh: None,
+            ..hw
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("discharging about 42.0 W while plugged in")
+                && l.contains("runtime estimate unavailable (full-charge capacity not read)")));
+    }
+
+    #[test]
+    fn summary_line_names_slow_discharge_while_plugged_in() {
+        // Run 70: an 8 W drain on AC with no charge rate printed
+        // "time-to-full estimate unavailable (charge rate not
+        // read)" — the line implied charging while the battery
+        // drained, contradicting the low-battery warning diagnose
+        // gives for the same reading (run 69: 6% on a losing
+        // charger). Below the 35 W bar the direction is named
+        // without a wattage or a runtime estimate, so no precision
+        // is claimed that the reading does not support.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(6),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(8.0),
+            charge_watts: None,
+            on_ac: Some(true),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Battery: 6% / AC, discharging slowly while plugged in")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("time-to-full") && !l.contains("charge rate not read")));
+        // Boundary: exactly 35 W is still slow; above it the full
+        // arm with wattage and runtime estimate owns the line.
+        let hw = Hardware {
+            battery_percent: Some(62),
+            discharge_watts: Some(35.0),
+            ..hw
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("discharging slowly while plugged in")
+                && !l.contains("discharging about")));
+        let hw = Hardware {
+            discharge_watts: Some(36.0),
+            ..hw
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("discharging about 36.0 W while plugged in")
+                && l.contains("left at current drain")));
+        // A plausible charge rate still wins (run 51's pin): the
+        // slow-discharge wording never fights a real charge.
+        let hw = Hardware {
+            discharge_watts: Some(8.0),
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W") && l.contains("to full")));
+        assert!(lines.iter().all(|l| !l.contains("discharging slowly")));
+        // An implausible charge reading does not count as charging:
+        // the slow drain is named and the charge arm stays silent.
+        let hw = Hardware {
+            charge_watts: Some(500.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharging slowly while plugged in")));
+        assert!(lines.iter().all(|l| !l.contains("charge rate not read")));
+        // Implausible discharge is a misreporting driver (run 136,
+        // overturns the old pin): named by value instead of the old
+        // charge-side wording, no slow-drain claim.
+        let hw = Hardware {
+            discharge_watts: Some(500.0),
+            charge_watts: None,
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (500.0 W) while plugged in")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("time-to-full estimate unavailable")));
+        assert!(lines.iter().all(|l| !l.contains("discharging slowly")));
+    }
+
+    #[test]
+    fn summary_line_names_rate_when_power_source_unknown() {
+        // Run 63: every discharge/charge arm needed on_ac
+        // Some(false) or Some(true), so a 42 W drain with an
+        // unread power source printed a bare "62% / source
+        // unknown" — the drain stayed invisible on the surface
+        // pasted into bug reports, same silence runs 51/52
+        // fixed for the known-source cases.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(42.0),
+            charge_watts: None,
+            on_ac: None,
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines.iter().any(|l| l
+            .contains("discharging about 42.0 W (power source unknown)")
+            && l.contains("left at current drain")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("charge rate not read") && !l.contains("time-to-full")));
+        // Slow drain (8 W) with an unread source: direction only
+        // — no wattage, no runtime estimate — same rule as the
+        // on-AC slow arm (run 70): below the 35 W bar the reading
+        // is driver noise as often as a real drain, and the
+        // machine may well be plugged in.
+        let hw = Hardware {
+            discharge_watts: Some(8.0),
+            charge_watts: None,
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharging slowly (power source unknown)")));
+        assert!(lines.iter().all(|l| {
+            !l.contains("8.0 W")
+                && !l.contains("left at current drain")
+                && !l.contains("time-to-full")
+        }));
+        // 35.0 W boundary: slow at 35.0, fast at 36.0.
+        let hw = Hardware {
+            discharge_watts: Some(35.0),
+            ..hw
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("discharging slowly (power source unknown)")));
+        let hw = Hardware {
+            discharge_watts: Some(36.0),
+            ..hw
+        };
+        assert!(hw.summary_lines().iter().any(|l| l
+            .contains("discharging about 36.0 W (power source unknown)")
+            && l.contains("left at current drain")));
+        // Slow drain beside a plausible charge rate: the charge
+        // wins, as on AC — the line never claims a drain while a
+        // charge rate says it is gaining, and never calls a
+        // plausible slow reading "not read".
+        let hw = Hardware {
+            discharge_watts: Some(8.0),
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W (power source unknown)")));
+        assert!(lines
+            .iter()
+            .all(|l| { !l.contains("discharging") && !l.contains("discharge rate not read") }));
+        // Placeholder 0.0 W discharge beside a plausible charge
+        // rate (run 138): the generic discharge clause printed
+        // alongside the charging clause — "discharge rate not
+        // read" while the line also says it is charging 20 W. A
+        // 0.0 placeholder while charging is not a missing rate,
+        // it is not discharging.
+        let hw = Hardware {
+            discharge_watts: Some(0.0),
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W (power source unknown)")));
+        assert!(lines.iter().all(|l| !l.contains("discharge rate not read")));
+        // Slow drain beside an implausible charge rate: the slow
+        // arm fires and the charge note stays silent, as on AC.
+        let hw = Hardware {
+            discharge_watts: Some(8.0),
+            charge_watts: Some(500.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharging slowly (power source unknown)")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("charge rate not read or implausible")));
+        // Contradictory charge reading: a fast discharge wins, as
+        // on AC — the line never claims charging and draining at
+        // once. (Discharge is 42.0 W again here: the slow-drain
+        // cases above left it at 8.0 W, where the charge wins.)
+        let hw = Hardware {
+            discharge_watts: Some(42.0),
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharging about 42.0 W (power source unknown)")));
+        assert!(lines.iter().all(|l| !l.contains(", charging about")));
+        // Charge-only with an unread source: named the same way,
+        // with the time-to-full estimate.
+        let hw = Hardware {
+            discharge_watts: None,
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines.iter().any(
+            |l| l.contains("charging about 20.0 W (power source unknown)") && l.contains("to full")
+        ));
+        // Implausible discharge (500 W) is a misreporting driver
+        // (run 136, overturns the old pin): named by value with the
+        // source unknown, no fake wattage as a real drain.
+        let hw = Hardware {
+            discharge_watts: Some(500.0),
+            charge_watts: None,
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (500.0 W) (power source unknown)")));
+        assert!(lines.iter().all(|l| !l.contains("discharging about")));
+        // Missing capacity: the runtime estimate names why, full
+        // label, same as the on-battery arm.
+        let hw = Hardware {
+            discharge_watts: Some(42.0),
+            battery_full_mwh: None,
+            ..hw
+        };
+        assert!(hw.summary_lines().iter().any(|l| l
+            .contains("discharging about 42.0 W (power source unknown)")
+            && l.contains("runtime estimate unavailable (full-charge capacity not read)")));
+    }
+
+    #[test]
+    fn summary_line_battery_detail_names_health() {
+        // The gauge (run 49), diagnose and healthy_checks all name
+        // battery health, but the scan/report summary line only
+        // showed design/full Wh — a worn battery stayed invisible
+        // on the surface users paste into bug reports unless the
+        // reader divided full by design.
+        let hw = Hardware {
+            has_battery: true,
+            battery_design_mwh: Some(60_000),
+            battery_full_mwh: Some(54_000),
+            battery_health: Some(90),
+            battery_cycles: Some(120),
+            battery_temperature_tenths_c: Some(285),
+            ..Default::default()
+        };
+        let detail = hw
+            .summary_lines()
+            .into_iter()
+            .find(|l| l.starts_with("Battery detail:"))
+            .expect("Battery detail line present");
+        assert_eq!(
+            detail,
+            "Battery detail: design 60.0 Wh, full 54.0 Wh, health 90%, 120 cycles, 28.5 °C"
+        );
+        // Worn battery: health named, not hidden behind the Wh.
+        let hw = Hardware {
+            battery_health: Some(55),
+            battery_full_mwh: Some(33_000),
+            ..hw
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("Battery detail:") && l.contains("health 55%")));
+        // Unread health: no "health" claim on the line at all.
+        let hw = Hardware {
+            battery_health: None,
+            ..hw
+        };
+        assert!(hw.summary_lines().iter().all(|l| !l.contains("health")));
+    }
+
+    #[test]
+    fn summary_line_never_prints_placeholder_wattage() {
+        // A still-settling driver reports 0 W on battery: the line
+        // must say the rate was not read, never "discharging about
+        // 0.0 W" next to an estimate that calls the same rate
+        // implausible. Same for a placeholder 0 W charge rate on AC.
+        for w in [0.0f32, 0.2, -3.0, f32::NAN, f32::INFINITY] {
+            let hw = Hardware {
+                has_battery: true,
+                battery_percent: Some(62),
+                battery_full_mwh: Some(50_000),
+                discharge_watts: Some(w),
+                on_ac: Some(false),
+                ..Default::default()
+            };
+            let lines = hw.summary_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("discharge rate not read or implausible")),
+                "discharge {w}: {lines:?}"
+            );
+            assert!(lines.iter().all(|l| !l.contains("0.0 W")));
+            assert!(!plausible_discharge_watts(w));
+        }
+        // Over-max but finite (250 W) is a misreporting driver, not
+        // a missing rate (run 136): named by value, as on the gauge
+        // and tile — still never printed as a real drain.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(250.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (250.0 W)")));
+        assert!(lines.iter().all(|l| !l.contains("discharging about")));
+        for w in [0.0f32, 0.2, -3.0, f32::NAN, f32::INFINITY, 400.0] {
+            let hw = Hardware {
+                has_battery: true,
+                battery_percent: Some(62),
+                battery_full_mwh: Some(50_000),
+                charge_watts: Some(w),
+                on_ac: Some(true),
+                ..Default::default()
+            };
+            let lines = hw.summary_lines();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("charge rate not read or implausible")),
+                "charge {w}: {lines:?}"
+            );
+            assert!(lines.iter().all(|l| !l.contains("0.0 W")));
+            assert!(!plausible_charge_watts(w));
+        }
+        // Real rates still print with their estimate.
+        assert!(plausible_discharge_watts(42.0));
+        assert!(plausible_charge_watts(45.0));
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(80),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(10.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        assert!(hw
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("discharging about 10.0 W")));
+    }
+
+    #[test]
+    fn summary_line_names_implausible_discharge_rate_by_value() {
+        // Run 136, mirrors the tile (run 135) and gauge (runs
+        // 131/132/134): a finite >200 W discharge is a misreporting
+        // driver, and the summary line was the last surface still
+        // hiding it behind "not read or implausible" — on battery,
+        // and behind a charge-side claim while plugged in.
+        // On battery: named by value, no generic wording, no fake
+        // drain.
+        let hw = Hardware {
+            has_battery: true,
+            battery_percent: Some(62),
+            battery_full_mwh: Some(50_000),
+            discharge_watts: Some(500.0),
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (500.0 W)")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("not read or implausible") && !l.contains("discharging about")));
+        // Plugged in, no charge rate: named by value, and the
+        // charge arms stay silent — no time-to-full claim for a
+        // misreporting discharge driver.
+        let hw = Hardware {
+            on_ac: Some(true),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (500.0 W) while plugged in")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("time-to-full estimate unavailable")
+                && !l.contains("charge rate not read")));
+        // Plugged in with a plausible charge rate: the charge wins,
+        // as on the tile — the real 20 W charge is named, the
+        // misreport stays silent.
+        let hw = Hardware {
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("charging about 20.0 W") && l.contains("to full")));
+        assert!(lines.iter().all(|l| !l.contains("implausible (500.0 W)")));
+        // Power source unread, no charge rate: named by value with
+        // the source unknown.
+        let hw = Hardware {
+            on_ac: None,
+            charge_watts: None,
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("discharge rate implausible (500.0 W) (power source unknown)")));
+        assert!(lines.iter().all(|l| !l.contains("discharging about")));
+        // Source unread with a plausible charge rate: the charge
+        // wins, as on the tile.
+        let hw = Hardware {
+            charge_watts: Some(20.0),
+            ..hw
+        };
+        let lines = hw.summary_lines();
+        assert!(lines.iter().any(
+            |l| l.contains("charging about 20.0 W (power source unknown)") && l.contains("to full")
+        ));
+        assert!(lines.iter().all(|l| !l.contains("implausible (500.0 W)")));
+    }
+
+    #[test]
+    fn battery_gauge_sub_names_why_estimate_is_missing() {
+        // Discharge with capacity unread: the gauge used to print a
+        // bare "Discharging · 42.0 W" with the estimate silently
+        // dropped; the scan line names the reason since runs 7/15.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(42.0),
+                None,
+                None,
+                None,
+                Some(62),
+                None,
+                None
+            ),
+            "Discharging · 42.0 W · estimate unavailable (full-charge capacity not read)"
+        );
+        // Percent unread: same silence, other reason.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(42.0),
+                None,
+                None,
+                None,
+                None,
+                Some(50_000),
+                None
+            ),
+            "Discharging · 42.0 W · estimate unavailable (battery percent not read)"
+        );
+        // Good inputs still get the short estimate: 50 Wh at 80% is
+        // 40 Wh / 10 W = 4 h.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(10.0),
+                None,
+                None,
+                None,
+                Some(80),
+                Some(50_000),
+                None
+            ),
+            "Discharging · 10.0 W · ~4 h left"
+        );
+        // Charge side, capacity unread.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                Some(45.0),
+                None,
+                None,
+                Some(62),
+                None,
+                None
+            ),
+            "Charging · 45.0 W · estimate unavailable (full-charge capacity not read)"
+        );
+        // Charge side, good inputs: 20 Wh missing / 20 W = 60 min.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                Some(20.0),
+                None,
+                None,
+                Some(60),
+                Some(50_000),
+                None
+            ),
+            "Charging · 20.0 W · ~1 h to full"
+        );
+        // At 100% no estimate is expected, so the gauge stays bare.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                Some(20.0),
+                None,
+                None,
+                Some(100),
+                Some(50_000),
+                None
+            ),
+            "Charging · 20.0 W"
+        );
+        // Placeholder rate still falls back, never "0.0 W" — and now
+        // names why the estimate is missing instead of dropping it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(0.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(0.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "On battery · estimate unavailable (discharge rate not read or implausible)"
+        );
+        assert_eq!(
+            battery_gauge_sub(None, None, None, None, None, None, None, None),
+            "Source unknown"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_shows_health_with_a_known_rate() {
+        // Health used to show only when the rate was missing, so a
+        // worn battery vanished from the gauge in exactly the normal
+        // case. It now rides after the wattage in the rate arms too,
+        // before the estimate, mirroring the no-rate arm order.
+        // Discharge, good estimate: 50 Wh at 80% is 40 Wh / 10 W.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(10.0),
+                None,
+                None,
+                None,
+                Some(80),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 10.0 W · health 90% · ~4 h left"
+        );
+        // Discharge, estimate missing: health still shown, before the
+        // reason.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(42.0),
+                None,
+                None,
+                None,
+                Some(62),
+                None,
+                Some(62)
+            ),
+            "Discharging · 42.0 W · health 62% · estimate unavailable (full-charge capacity not read)"
+        );
+        // Charge, good estimate: 20 Wh missing / 20 W = 60 min.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                Some(20.0),
+                None,
+                None,
+                Some(60),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W · health 90% · ~1 h to full"
+        );
+        // Charge at 100%: no estimate expected, health still shown.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                Some(20.0),
+                None,
+                None,
+                Some(100),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W · health 90%"
+        );
+        // Health unread: rate arms stay exactly as before.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(10.0),
+                None,
+                None,
+                None,
+                Some(80),
+                Some(50_000),
+                None
+            ),
+            "Discharging · 10.0 W · ~4 h left"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_falls_back_to_scan_rates_when_live_poll_misses_them() {
+        // Live poll missed the rate but the scan knew it: the gauge
+        // used to drop to "On battery · health 90%" and lose the
+        // wattage and the estimate, even though percent and power
+        // source already fell back to the scan. 50 Wh at 62% is
+        // 31 Wh / 42 W = ~45 min (rounded up).
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                Some(42.0),
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W · health 90% · ~45 min left"
+        );
+        // Charge side: live missed, scan 20 W, 20 Wh missing = 60 min.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                None,
+                Some(20.0),
+                Some(60),
+                Some(50_000),
+                None
+            ),
+            "Charging · 20.0 W · ~1 h to full"
+        );
+        // Live wins when present: scan 42 W must not override it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(10.0),
+                None,
+                Some(42.0),
+                None,
+                Some(80),
+                Some(50_000),
+                None
+            ),
+            "Discharging · 10.0 W · ~4 h left"
+        );
+        // Both unread: no invented wattage, but the missing estimate
+        // is named instead of dropped silently.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // Implausible scan rate is not trusted either: a settling
+        // 0.0 W from the scan falls back the same as a live 0.0 W.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                Some(0.0),
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_names_why_estimate_is_missing_when_no_rate() {
+        // Discharge, no rate at all: the gauge used to show a bare
+        // "On battery · health 90%" — the same silence run 41 fixed
+        // on the summary line.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // 100% on battery is still draining, so the estimate is
+        // still expected and its absence still named.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(100),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // Percent unknown or 0: no estimate is expected, stays bare.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90%"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(0),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90%"
+        );
+        // No health either: the reason still shows.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "On battery · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // Capacity unread names the capacity, not the rate.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                None,
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (full-charge capacity not read)"
+        );
+        // Charge side, no rate: the time-to-full is named missing.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "Plugged in (AC) · estimate unavailable (charge rate not read or implausible)"
+        );
+        // At 100% on AC, or with percent unknown, no estimate is
+        // expected, so the gauge stays bare.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                Some(100),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90%"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90%"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_shows_discharge_while_plugged_in() {
+        // Run 50's diagnose case on the dashboard: the charger
+        // cannot keep up, so the battery drains on AC. The gauge
+        // used to fall through to "Plugged in · health 90%" and
+        // hide the drain entirely. 50 Wh at 62% / 42 W = ~45 min.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(42.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging while plugged in · 42.0 W · health 90% · ~45 min left"
+        );
+        // Scan fallback: live poll missed the rate, scan knew it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                Some(42.0),
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging while plugged in · 42.0 W · health 90% · ~45 min left"
+        );
+        // Contradictory sensors: the discharge wins, as the
+        // warning does in diagnose.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(42.0),
+                Some(20.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging while plugged in · 42.0 W · health 90% · ~45 min left"
+        );
+        // A small on-AC discharge is driver noise: the charge arm
+        // still wins (same 35 W bar as the warning).
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(8.0),
+                Some(20.0),
+                None,
+                None,
+                Some(60),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W · health 90% · ~1 h to full"
+        );
+        // A small on-AC discharge with no charge rate at all is
+        // named as a slow drain (run 71: run 70's summary-line arm
+        // for the same reading); the old fall-through printed
+        // "Plugged in · estimate unavailable (charge rate not
+        // read)", implying the battery was charging while it
+        // drained. Direction only — no wattage, no estimate.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(8.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly while plugged in · health 90%"
+        );
+        // An implausible on-AC discharge is named as implausible,
+        // never shown as a real drain (run 131, mirrors run 125's
+        // diagnose arm): the old fall-through printed "Plugged in ·
+        // health 90% · estimate unavailable (charge rate not read
+        // or implausible)" and hid the misreport on the dashboard
+        // while diagnose flagged it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(500.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · discharge rate implausible (500.0 W) · health 90%"
+        );
+        // Non-finite stays generic: the gauge must never print
+        // "inf W" (run 137).
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(f32::INFINITY),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
+        // No health to show: the implausible rate is still named.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(500.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "Plugged in · discharge rate implausible (500.0 W)"
+        );
+        // A plausible charge rate still wins — the battery is
+        // gaining charge, and diagnose owns the discharge
+        // misreport there.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(500.0),
+                Some(20.0),
+                None,
+                None,
+                Some(60),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W · health 90% · ~1 h to full"
+        );
+        // A 0.0 discharge on AC is the normal "not discharging"
+        // placeholder, not a misreport: the old fall-through
+        // stays, naming the missing charge rate instead.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
+        // Percent unread names the reason, like the on-battery arm.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(42.0),
+                None,
+                None,
+                None,
+                None,
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging while plugged in · 42.0 W · health 90% · estimate unavailable (battery percent not read)"
+        );
+        // Capacity unread names the capacity, not the rate.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(42.0),
+                None,
+                None,
+                None,
+                Some(62),
+                None,
+                Some(90)
+            ),
+            "Discharging while plugged in · 42.0 W · health 90% · estimate unavailable (full-charge capacity not read)"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_names_implausible_discharge_while_on_battery() {
+        // Run 132, mirrors run 131's plugged-in arm and run 12's
+        // diagnose arm: a 500 W discharge reading on battery is a
+        // misreporting driver, but the gauge fell through to
+        // "On battery · health 90% · estimate unavailable
+        // (discharge rate not read or implausible)" and hid it
+        // while diagnose Infos the same reading.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(500.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · discharge rate implausible (500.0 W) · health 90%"
+        );
+        // No health to show: the implausible rate is still named.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(500.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "On battery · discharge rate implausible (500.0 W)"
+        );
+        // Scan fallback: live poll missed the rate, scan knew it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                None,
+                Some(500.0),
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · discharge rate implausible (500.0 W) · health 90%"
+        );
+        // A 0.0 discharge on battery is the normal
+        // "not discharging" placeholder of a still-settling
+        // driver, not a misreport: the old fall-through stays,
+        // naming the missing estimate instead.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(0.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // NaN is a placeholder too, never a misreport.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(f32::NAN),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // Non-finite is a placeholder too, never a misreport
+        // naming: the gauge must never print "inf W" (run 137;
+        // the summary line already stayed generic since run 136).
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(f32::INFINITY),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · health 90% · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // A real 42 W drain still shows the estimate.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(42.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W · health 90% · ~45 min left"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_names_implausible_charge_rate() {
+        // Run 140, mirrors runs 131/132/134 for discharge: a
+        // 500 W charge reading is a misreporting driver, but the
+        // gauge fell through to "estimate unavailable (charge
+        // rate not read or implausible)" — conflating a misreport
+        // with a missing rate — while diagnose Infos the same
+        // reading. Only over-max counts (> 300.0, the
+        // plausible-charge ceiling).
+        // On battery: no charge rate is expected while unplugged
+        // at all, so a 500 W charge reading is a misreport.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(0.0),
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "On battery · charge rate implausible (500.0 W) · health 90%"
+        );
+        // No health to show: the implausible rate is still named.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                None,
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "On battery · charge rate implausible (500.0 W)"
+        );
+        // Plugged in: the misreport is named, not hidden behind
+        // the missing-rate wording.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · charge rate implausible (500.0 W) · health 90%"
+        );
+        // Unread source: same naming, source still unknown.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                None,
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · charge rate implausible (500.0 W) · health 90%"
+        );
+        // Scan fallback: live poll missed the rate, scan knew it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                None,
+                Some(500.0),
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · charge rate implausible (500.0 W) · health 90%"
+        );
+        // A real drain still wins over a bad charge reading.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(false),
+                Some(42.0),
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W · health 90% · ~45 min left"
+        );
+        // A bad discharge reading still wins over a bad charge
+        // reading, as elsewhere.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(500.0),
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · discharge rate implausible (500.0 W) · health 90%"
+        );
+        // A plausible charge rate still wins — the battery is
+        // gaining charge.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                Some(20.0),
+                None,
+                None,
+                Some(60),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W · health 90% · ~1 h to full"
+        );
+        // 301.0 W is over the 300 W ceiling; 300.0 W is still a
+        // plausible charge.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                Some(301.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · charge rate implausible (301.0 W) · health 90%"
+        );
+        assert!(battery_gauge_sub(
+            Some(true),
+            Some(0.0),
+            Some(300.0),
+            None,
+            None,
+            Some(62),
+            Some(50_000),
+            Some(90)
+        )
+        .starts_with("Charging · 300.0 W"));
+        // 0.0 / NaN stay the normal placeholder, never an
+        // implausible naming.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                Some(0.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                Some(f32::NAN),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
+        // Non-finite is a placeholder too: the gauge must never
+        // print "inf W" (run 137).
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(0.0),
+                Some(f32::INFINITY),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_names_rate_when_power_source_unknown() {
+        // Run 65: diagnose has warned on a 42 W drain with an
+        // unread source since run 64, but the gauge said only
+        // "Source unknown" and hid the drain. 50 Wh at 62% / 42 W
+        // = ~45 min left.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(42.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W (source unknown) · health 90% · ~45 min left"
+        );
+        // Scan fallback: live poll missed the rate, scan knew it.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                None,
+                None,
+                Some(42.0),
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W (source unknown) · health 90% · ~45 min left"
+        );
+        // A known charge rate names the charge the same way:
+        // 50 Wh at 62% / 20 W = ~55 min to full.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                None,
+                Some(20.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W (source unknown) · health 90% · ~55 min to full"
+        );
+        // Contradictory sensors: discharge wins, as elsewhere.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(42.0),
+                Some(20.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W (source unknown) · health 90% · ~45 min left"
+        );
+        // Slow drain with an unread source (run 93, mirrors run
+        // 92's summary-line arm): direction only — no wattage, no
+        // runtime estimate.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(8.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly (source unknown) · health 90%"
+        );
+        // 35.0 W boundary is slow; 36.0 W still names the rate
+        // (31 Wh / 36 W rounds to 50 min).
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(35.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly (source unknown) · health 90%"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(36.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 36.0 W (source unknown) · health 90% · ~50 min left"
+        );
+        // A plausible charge rate still wins over a slow drain.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(8.0),
+                Some(20.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W (source unknown) · health 90% · ~55 min to full"
+        );
+        // An implausible charge reading does not count as
+        // charging: the slow drain is still named, direction-only.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(8.0),
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly (source unknown) · health 90%"
+        );
+        // No rate: health is no longer dropped by the bare arm.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · health 90%"
+        );
+        // No rate, no health: still the bare label.
+        assert_eq!(
+            battery_gauge_sub(None, None, None, None, None, Some(62), Some(50_000), None),
+            "Source unknown"
+        );
+        // An implausible discharge rate is named as implausible,
+        // never shown as a measurement (run 134, mirrors runs
+        // 131/132 on the other two sources): the old pin hid the
+        // 500 W behind "Source unknown · health 90%" while
+        // diagnose Infos the same reading.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(500.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · discharge rate implausible (500.0 W) · health 90%"
+        );
+        // No health: the implausible naming still shows.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(500.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "Source unknown · discharge rate implausible (500.0 W)"
+        );
+        // Scan fallback: live poll missed the rate, scan knew it.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                None,
+                None,
+                Some(500.0),
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · discharge rate implausible (500.0 W) · health 90%"
+        );
+        // A plausible charge rate still wins — it is gaining
+        // charge.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(500.0),
+                Some(20.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W (source unknown) · health 90% · ~55 min to full"
+        );
+        // 0.0 / NaN stay the normal "not discharging"
+        // placeholder, never an implausible naming.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(0.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · health 90%"
+        );
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(f32::NAN),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · health 90%"
+        );
+        // Non-finite is a placeholder too: the gauge must never
+        // print "inf W" (run 137).
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(f32::INFINITY),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Source unknown · health 90%"
+        );
+        // Percent unread names the reason, like the on-battery arm.
+        assert_eq!(
+            battery_gauge_sub(
+                None,
+                Some(42.0),
+                None,
+                None,
+                None,
+                None,
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging · 42.0 W (source unknown) · health 90% · estimate unavailable (battery percent not read)"
+        );
+    }
+
+    #[test]
+    fn battery_gauge_sub_names_slow_discharge_while_plugged_in() {
+        // Run 71: run 70's summary line names a slow on-AC drain,
+        // but the gauge fell through to "Plugged in · health 90%
+        // · estimate unavailable (charge rate not read)" — implying
+        // charging while the battery drained. 6% on a losing
+        // charger (run 69's case): direction only, no wattage, no
+        // estimate.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(8.0),
+                None,
+                None,
+                None,
+                Some(6),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly while plugged in · health 90%"
+        );
+        // 35.0 W is the boundary: still slow, direction only.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(35.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly while plugged in · health 90%"
+        );
+        // 36.0 W takes the full arm, wattage + estimate.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(36.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging while plugged in · 36.0 W · health 90% · ~50 min left"
+        );
+        // A plausible charge rate still wins.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(8.0),
+                Some(20.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Charging · 20.0 W · health 90% · ~55 min to full"
+        );
+        // An implausible charge reading does not count as charging.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(8.0),
+                Some(500.0),
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly while plugged in · health 90%"
+        );
+        // Scan fallback: live poll missed the rate, scan knew it.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                None,
+                None,
+                Some(8.0),
+                None,
+                Some(6),
+                Some(50_000),
+                Some(90)
+            ),
+            "Discharging slowly while plugged in · health 90%"
+        );
+        // No health: bare direction, no estimate suffix.
+        assert_eq!(
+            battery_gauge_sub(
+                Some(true),
+                Some(8.0),
+                None,
+                None,
+                None,
+                Some(62),
+                Some(50_000),
+                None
+            ),
+            "Discharging slowly while plugged in"
+        );
+    }
+
+    #[test]
+    fn battery_scan_estimate_suffix_names_why_estimate_is_missing() {
+        // Discharge with capacity unread: the tile used to drop the
+        // estimate silently (None => String::new()); the gauge names
+        // the reason since run 19.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(false), Some(62), None, Some(42.0), None),
+            " · estimate unavailable (full-charge capacity not read)"
+        );
+        // Percent unread: same silence, other reason.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(false), None, Some(50_000), Some(42.0), None),
+            " · estimate unavailable (battery percent not read)"
+        );
+        // Good inputs still get the full label: 50 Wh at 80% is
+        // 40 Wh / 10 W = 4 h.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(false), Some(80), Some(50_000), Some(10.0), None),
+            " · about 4 h left at current drain"
+        );
+        // Placeholder rate names the reason instead of vanishing.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(false), Some(62), Some(50_000), Some(0.0), None),
+            " · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // Implausible discharge on battery (run 135, mirrors
+        // gauge run 132): named by value instead of the generic
+        // "not read or implausible", which hid whether the rate
+        // was missing or the driver was misreporting.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(false), Some(62), Some(50_000), Some(500.0), None),
+            " · discharge rate implausible (500.0 W)"
+        );
+        // Non-finite stays generic: the tile must never print
+        // "inf W" (run 137).
+        assert_eq!(
+            battery_scan_estimate_suffix(
+                Some(false),
+                Some(62),
+                Some(50_000),
+                Some(f32::INFINITY),
+                None
+            ),
+            " · estimate unavailable (discharge rate not read or implausible)"
+        );
+        // Charge side, capacity unread.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(62), None, None, Some(45.0)),
+            " · estimate unavailable (full-charge capacity not read)"
+        );
+        // Charge side, good inputs: 20 Wh missing / 20 W = 60 min.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(60), Some(50_000), None, Some(20.0)),
+            " · about 1 h to full at current charge rate"
+        );
+        // At 100% no estimate is expected, so the tile stays bare.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(100), Some(50_000), None, Some(20.0)),
+            ""
+        );
+        // Slow on-AC discharge (run 69's 6% case): the tile used
+        // to print "estimate unavailable (charge rate not read)"
+        // while the battery drained — only the direction is named,
+        // no wattage, no estimate.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(6), Some(50_000), Some(8.0), None),
+            " · discharging slowly while plugged in"
+        );
+        // 35.0 W boundary is slow; 36.0 W gets the runtime label.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(62), Some(50_000), Some(35.0), None),
+            " · discharging slowly while plugged in"
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(62), Some(50_000), Some(42.0), None),
+            " · about 45 min left at current drain"
+        );
+        // A plausible charge rate still wins over a slow drain.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(60), Some(50_000), Some(8.0), Some(20.0)),
+            " · about 1 h to full at current charge rate"
+        );
+        // An implausible charge reading does not count as charging.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(62), Some(50_000), Some(8.0), Some(0.0)),
+            " · discharging slowly while plugged in"
+        );
+        // An implausible discharge while plugged in (run 135,
+        // mirrors gauge run 131): the old pin kept the
+        // charge-side wording, misattributing a misreporting
+        // discharge driver to the charge side — now named by
+        // value, never as a real drain. A plausible charge rate
+        // still wins.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(62), Some(50_000), Some(500.0), None),
+            " · discharge rate implausible (500.0 W)"
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(
+                Some(true),
+                Some(60),
+                Some(50_000),
+                Some(500.0),
+                Some(20.0)
+            ),
+            " · about 1 h to full at current charge rate"
+        );
+        // Fast on-AC drain with capacity unread: the reason is named.
+        assert_eq!(
+            battery_scan_estimate_suffix(Some(true), Some(62), None, Some(42.0), None),
+            " · estimate unavailable (full-charge capacity not read)"
+        );
+        // Unknown source, known discharge: the tile already says
+        // the source is unknown, but the estimate is no longer
+        // dropped — 62% of 50 Wh is 31 Wh / 42 W, ~45 min.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(42.0), None),
+            " · about 45 min left at current drain"
+        );
+        // Unknown source, charge side: 20 Wh missing / 20 W = 1 h.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(60), Some(50_000), None, Some(20.0)),
+            " · about 1 h to full at current charge rate"
+        );
+        // Unknown source, contradictory rates: discharge wins.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(42.0), Some(20.0)),
+            " · about 45 min left at current drain"
+        );
+        // Unknown source, slow drain (run 93, mirrors run 92's
+        // summary-line arm and the gauge arm above): direction
+        // only — no wattage, no runtime estimate.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(8.0), None),
+            " · discharging slowly (power source unknown)"
+        );
+        // 35.0 W boundary is slow; 36.0 W still gets the runtime
+        // label (31 Wh / 36 W rounds to 50 min).
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(35.0), None),
+            " · discharging slowly (power source unknown)"
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(36.0), None),
+            " · about 50 min left at current drain"
+        );
+        // A plausible charge rate still wins over a slow drain;
+        // an implausible charge reading does not count as
+        // charging, so the slow drain is still named.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(60), Some(50_000), Some(8.0), Some(20.0)),
+            " · about 1 h to full at current charge rate"
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(8.0), Some(500.0)),
+            " · discharging slowly (power source unknown)"
+        );
+        // Unknown source, capacity unread: the reason is named.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), None, Some(42.0), None),
+            " · estimate unavailable (full-charge capacity not read)"
+        );
+        // Unknown source, implausible rate (run 135, mirrors
+        // gauge run 134): the old pin named it as unread, never
+        // printed as a fake wattage — now named by value as
+        // implausible, never as a real drain. A plausible charge
+        // rate still wins, and 0.0 stays the generic placeholder.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), Some(500.0), None),
+            " · discharge rate implausible (500.0 W)"
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(60), Some(50_000), Some(500.0), Some(20.0)),
+            " · about 1 h to full at current charge rate"
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), None, Some(0.0)),
+            " · estimate unavailable (charge rate not read or implausible)"
+        );
+        // Unknown source, no rate at all: stays bare, nothing read
+        // to name. Charge side at 100% stays bare too.
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(62), Some(50_000), None, None),
+            ""
+        );
+        assert_eq!(
+            battery_scan_estimate_suffix(None, Some(100), Some(50_000), None, Some(20.0)),
+            ""
+        );
+    }
+
+    #[test]
+    fn detected_battery_tile_detail_names_health_and_estimate() {
+        // The Dashboard card used to print only the source word —
+        // a 42 W drain on a losing charger read as plain
+        // "Plugged in" while the gauge and the Scan tile named it.
+        let hw = |on_ac: Option<bool>,
+                  health: Option<u32>,
+                  pct: Option<u32>,
+                  dw: Option<f32>,
+                  cw: Option<f32>| Hardware {
+            on_ac,
+            battery_health: health,
+            battery_percent: pct,
+            battery_full_mwh: Some(50_000),
+            discharge_watts: dw,
+            charge_watts: cw,
+            ..Default::default()
+        };
+        // Fast on-AC drain: health + runtime estimate.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(Some(true), Some(90), Some(62), Some(42.0), None)),
+            "Plugged in · health 90% · about 45 min left at current drain"
+        );
+        // Slow on-AC drain (run 69's 6% case): direction only.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(Some(true), Some(90), Some(6), Some(8.0), None)),
+            "Plugged in · health 90% · discharging slowly while plugged in"
+        );
+        // On battery, health unread: source word + estimate, no
+        // health claim.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(Some(false), None, Some(62), Some(42.0), None)),
+            "On battery · about 45 min left at current drain"
+        );
+        // Unknown source with a known drain: estimate still named.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(None, None, Some(62), Some(42.0), None)),
+            "Power source unknown · about 45 min left at current drain"
+        );
+        // Unknown source, slow drain (run 93): direction only.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(None, Some(90), Some(62), Some(8.0), None)),
+            "Power source unknown · health 90% · discharging slowly (power source unknown)"
+        );
+        // Unknown source with health known: health is no longer
+        // dropped — the gauge names it since run 65, the tiles
+        // did not.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(None, Some(90), Some(62), Some(42.0), None)),
+            "Power source unknown · health 90% · about 45 min left at current drain"
+        );
+        assert_eq!(
+            detected_battery_tile_detail(&hw(None, Some(90), Some(62), None, None)),
+            "Power source unknown · health 90%"
+        );
+        // No rate at all on AC: the missing estimate is named,
+        // not dropped.
+        assert_eq!(
+            detected_battery_tile_detail(&hw(Some(true), Some(90), Some(62), None, None)),
+            "Plugged in · health 90% · estimate unavailable (charge rate not read or implausible)"
+        );
     }
 
     #[test]
@@ -17134,7 +24789,7 @@ mod tests {
             battery_percent: Some(80),
             vendor_software: vec!["Example Center".into()],
             battery_design_mwh: Some(50000),
-            battery_cycles: Some(900),
+            battery_cycles: Some(120),
             ..Default::default()
         };
         let cfg = Config::default();
@@ -17159,11 +24814,103 @@ mod tests {
             assert_eq!(p.len(), 1);
             assert_eq!(p[0].severity, Severity::Warn);
             assert!(p[0].evidence.contains(&format!("{full} mWh of 50000 mWh")));
-            assert!(p[0].evidence.contains("900 cycles"));
+            assert!(p[0].evidence.contains("120 cycles"));
             assert!(p[0].fix.contains("bulges or lifts"));
             assert!(p[0].fix.contains("cannot detect swelling"));
         }
+        // Maximum active: the Warn tiers name the Efficient
+        // switch (run 79's rule) — a worn battery's remaining
+        // runtime is what matters, and Maximum is the app's own
+        // fastest drain. Efficient, a foreign plan and the
+        // 60-80% Info tier stay silent.
+        hw.active_plan = Mode::Maximum.plan_name().to_string();
+        hw.battery_health = Some(39);
+        hw.battery_full_mwh = Some(19500);
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].fix.contains("Maximum mode is applied"));
+        assert!(p[0].fix.contains("switch to Efficient mode"));
+        hw.active_plan = Mode::Efficient.plan_name().to_string();
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert!(!p[0].fix.contains("Maximum mode is applied"));
+        hw.active_plan = "Balanced".to_string();
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        let worn = p.iter().find(|p| p.area == "Battery health").unwrap();
+        assert!(!worn.fix.contains("Maximum mode is applied"));
+        hw.active_plan = Mode::Maximum.plan_name().to_string();
+        hw.battery_health = Some(79);
+        hw.battery_full_mwh = Some(39500);
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].severity, Severity::Info);
+        assert!(!p[0].fix.contains("Maximum mode is applied"));
+        hw.active_plan = String::new();
         // Desktop UPS reading: never flagged.
+        hw.chassis_kind = ChassisKind::Desktop;
+        assert!(diagnose(&hw, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery health"));
+    }
+
+    #[test]
+    fn diagnose_flags_high_cycle_count_when_health_unread() {
+        let mut hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(80),
+            vendor_software: vec!["Example Center".into()],
+            battery_cycles: Some(900),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        // 900 cycles, health unread: one Info, area "Battery health".
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery health");
+        assert_eq!(p[0].severity, Severity::Info);
+        assert!(p[0].finding.contains("900 charge cycles"));
+        assert!(p[0].finding.contains("health could not be read"));
+        // Maximum active: the fix names the Efficient switch —
+        // wear is judged by unplugged runtime, and Efficient
+        // stretches it. Any other plan stays silent.
+        hw.active_plan = Mode::Maximum.plan_name().to_string();
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert!(p[0].fix.contains("Maximum mode is applied"));
+        assert!(p[0].fix.contains("switch to Efficient mode"));
+        hw.active_plan = Mode::Efficient.plan_name().to_string();
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert!(!p[0].fix.contains("Maximum mode is applied"));
+        hw.active_plan = String::new();
+        // Below the 500-cycle bar: silent.
+        hw.battery_cycles = Some(499);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // At the bar exactly: flagged.
+        hw.battery_cycles = Some(500);
+        assert_eq!(diagnose(&hw, &cfg, None, None, &[]).len(), 1);
+        // Health read is the better evidence either way: silent,
+        // even at 900 cycles with a healthy reading.
+        hw.battery_cycles = Some(900);
+        hw.battery_health = Some(85);
+        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // And a worn health reading fires the worn branch, not this
+        // one: still exactly one problem.
+        hw.battery_health = Some(55);
+        hw.battery_full_mwh = Some(27500);
+        hw.battery_design_mwh = Some(50000);
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].finding.contains("worn"));
+        // Desktop UPS reading: never flagged.
+        hw.battery_health = None;
         hw.chassis_kind = ChassisKind::Desktop;
         assert!(diagnose(&hw, &cfg, None, None, &[])
             .iter()
@@ -17250,14 +24997,23 @@ mod tests {
             ..Default::default()
         };
         let cfg = Config::default();
-        // Below the high-charge point, on battery, or unread AC
-        // state: no advice, a snapshot proves none of it.
+        // Below the high-charge point, or on battery: no advice, a
+        // snapshot proves none of it.
         assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
         hw.battery_percent = Some(100);
         hw.on_ac = Some(false);
         assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        // Unread power source at full charge: the advice fires too,
+        // naming the source as unknown — it is already conditional
+        // on living plugged in, so nothing false is claimed.
         hw.on_ac = None;
-        assert!(diagnose(&hw, &cfg, None, None, &[]).is_empty());
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery care");
+        assert!(p[0].finding.contains("(power source unknown)"));
+        assert!(p[0].finding.contains("If this machine lives plugged in"));
+        assert!(p[0].evidence.contains("could not be read"));
+        assert!(p[0].fix.contains("about 80%"));
         // Full on AC: info only, conditional wording, maker control.
         hw.on_ac = Some(true);
         let p = diagnose(&hw, &cfg, None, None, &[]);
@@ -17274,6 +25030,1231 @@ mod tests {
         assert!(diagnose(&hw, &cfg, None, None, &[])
             .iter()
             .all(|p| p.area != "Battery care"));
+    }
+
+    #[test]
+    fn diagnose_charge_care_uses_live_poll_over_stale_scan() {
+        // Scan caught the laptop on battery at 62%; the live poll
+        // now reports 100% on AC: the advice must fire from the
+        // live reading, not wait for a re-scan.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(100),
+            on_ac: Some(true),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = diagnose(&hw, &cfg, None, Some(&live), &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery care");
+        assert!(p[0].finding.contains("100%"));
+        // Live wins the other way too: a stale 100%-on-AC scan must
+        // not keep the advice alive after unplugging.
+        let hw_full = Hardware {
+            battery_percent: Some(100),
+            on_ac: Some(true),
+            ..hw
+        };
+        let live_dc = Sensors {
+            battery_percent: Some(40),
+            on_ac: Some(false),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        assert!(diagnose(&hw_full, &cfg, None, Some(&live_dc), &[])
+            .iter()
+            .all(|p| p.area != "Battery care"));
+        // No live reading at all: the scan still decides, as before.
+        assert_eq!(
+            diagnose(&hw_full, &cfg, None, None, &[])
+                .iter()
+                .filter(|p| p.area == "Battery care")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn diagnose_warns_low_battery_on_battery() {
+        // Scan caught the laptop on battery at 62%; the live poll
+        // now reports 6%: the warning must fire from the live
+        // reading, not wait for a re-scan.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(6),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = diagnose(&hw, &cfg, None, Some(&live), &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery");
+        assert_eq!(p[0].severity, Severity::Warn);
+        assert!(p[0].finding.contains("6%"));
+        assert!(p[0].finding.contains("low-battery warning level of 10%"));
+        assert!(p[0].fix.contains("Plug in now"));
+        assert!(p[0].fix.contains("5%"));
+        // The warning itself names the drain: the 8 W live reading
+        // above is slow, so direction-only with no wattage; a fast
+        // drain names the watts; no readable rate names nothing.
+        assert!(p[0].finding.contains("still discharging slowly"));
+        assert!(!p[0].finding.contains(" W"));
+        let live_fast = Sensors {
+            discharge_watts: Some(42.0),
+            ..live.clone()
+        };
+        let p_fast = diagnose(&hw, &cfg, None, Some(&live_fast), &[]);
+        // A 42 W drain also fires the high-discharge warning, so
+        // pick the low-battery finding by its warning-level text.
+        let low_fast = p_fast
+            .iter()
+            .find(|p| p.finding.contains("low-battery warning level"))
+            .expect("low-battery finding");
+        assert!(low_fast.finding.contains("still discharging at 42.0 W"));
+        let live_no_rate = Sensors {
+            discharge_watts: None,
+            ..live.clone()
+        };
+        let p_silent = diagnose(&hw, &cfg, None, Some(&live_no_rate), &[]);
+        // No readable rate also fires the unread-discharge Info, so
+        // pick the low-battery finding the same way.
+        let low_silent = p_silent
+            .iter()
+            .find(|p| p.finding.contains("low-battery warning level"))
+            .expect("low-battery finding");
+        assert!(!low_silent.finding.contains("still discharging"));
+        // Live wins the other way too: a stale 6%-on-battery scan
+        // must not keep the warning alive after plugging in.
+        let hw_low = Hardware {
+            battery_percent: Some(6),
+            on_ac: Some(false),
+            ..hw.clone()
+        };
+        let live_ac = Sensors {
+            battery_percent: Some(90),
+            on_ac: Some(true),
+            discharge_watts: Some(8.0),
+            charge_watts: Some(20.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        assert!(diagnose(&hw_low, &cfg, None, Some(&live_ac), &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+        // Above the warning level, on battery, or unread percent:
+        // silent. A desktop UPS at 6% is never flagged either.
+        let live_ok = Sensors {
+            battery_percent: Some(40),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_ok), &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+        assert!(diagnose(&hw_low, &cfg, None, None, &[])
+            .iter()
+            .any(|p| p.area == "Battery"));
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw_low
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+    }
+
+    #[test]
+    fn diagnose_warns_low_battery_when_power_source_unknown() {
+        // Scan caught the laptop at 62% with the power source
+        // unread; the live poll now reports 6% and still no
+        // source: the warning must fire anyway — 6% is minutes
+        // from the 5% hibernate whether the machine is plugged
+        // in or not, and the fix says to check the plug instead
+        // of assuming it is unplugged.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: None,
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(6),
+            on_ac: None,
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = diagnose(&hw, &cfg, None, Some(&live), &[]);
+        // The unknown-source Info (run 27) fires alongside it, so
+        // pick out the low-battery warning by its finding, not by
+        // counting every Battery-area problem.
+        let battery: Vec<_> = p
+            .iter()
+            .filter(|p| p.finding.contains("low-battery warning level"))
+            .collect();
+        assert_eq!(battery.len(), 1);
+        assert_eq!(battery[0].severity, Severity::Warn);
+        assert!(battery[0].finding.contains("6%"));
+        assert!(battery[0].finding.contains("(power source unknown)"));
+        assert!(battery[0]
+            .finding
+            .contains("low-battery warning level of 10%"));
+        assert!(battery[0].fix.contains("Plug in now"));
+        assert!(battery[0].fix.contains("already plugged in"));
+        // The live poll reads an 8 W drain: a slow drain with an
+        // unread source is direction-only (runs 92/93) — the
+        // warning names the drain but never prints the wattage.
+        assert!(battery[0].finding.contains("still discharging slowly"));
+        assert!(!battery[0].finding.contains("8.0 W"));
+        // A fast drain names the wattage, same 35 W bar.
+        let live_fast = Sensors {
+            discharge_watts: Some(42.0),
+            ..live.clone()
+        };
+        let fast: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_fast), &[])
+            .into_iter()
+            .filter(|p| p.finding.contains("low-battery warning level"))
+            .collect();
+        assert_eq!(fast.len(), 1);
+        assert!(fast[0].finding.contains("still discharging at 42.0 W"));
+        // A plausible charge rate wins over a slow drain: it may be
+        // charging, so the warning names no direction.
+        let live_charging = Sensors {
+            charge_watts: Some(20.0),
+            ..live.clone()
+        };
+        let charging: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_charging), &[])
+            .into_iter()
+            .filter(|p| p.finding.contains("low-battery warning level"))
+            .collect();
+        assert_eq!(charging.len(), 1);
+        assert!(!charging[0].finding.contains("discharging"));
+        // The fix must not lead with "Plug in now" here: a
+        // plausible charge rate was read, so it may already be
+        // charging — name the charge reading, say to check the
+        // percent is rising, and only then say plug in. The
+        // re-scan tail goes too: the charge rate already answers
+        // the plugged-in question.
+        assert!(charging[0].fix.contains("may already be charging"));
+        assert!(charging[0].fix.contains("check the percent is rising"));
+        assert!(charging[0].fix.contains("if it is not rising, plug in now"));
+        assert!(!charging[0].fix.starts_with("Plug in now"));
+        assert!(!charging[0].fix.contains("already plugged in"));
+        // A fast drain wins over a contradictory charge reading.
+        let live_fast_charge = Sensors {
+            charge_watts: Some(20.0),
+            ..live_fast.clone()
+        };
+        let fast_charge: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_fast_charge), &[])
+            .into_iter()
+            .filter(|p| p.finding.contains("low-battery warning level"))
+            .collect();
+        assert_eq!(fast_charge.len(), 1);
+        assert!(fast_charge[0]
+            .finding
+            .contains("still discharging at 42.0 W"));
+        // The charge reading is contradictory here, so the fix
+        // still leads with "Plug in now" and keeps the re-scan
+        // tail.
+        assert!(fast_charge[0].fix.starts_with("Plug in now"));
+        assert!(fast_charge[0].fix.contains("already plugged in"));
+        // No readable rate at all: no direction is named.
+        let live_no_rate = Sensors {
+            discharge_watts: None,
+            ..live.clone()
+        };
+        let no_rate: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_no_rate), &[])
+            .into_iter()
+            .filter(|p| p.finding.contains("low-battery warning level"))
+            .collect();
+        assert_eq!(no_rate.len(), 1);
+        assert!(!no_rate[0].finding.contains("discharging"));
+        // No charge reading either, so the fix still leads with
+        // "Plug in now".
+        assert!(no_rate[0].fix.starts_with("Plug in now"));
+        // Above the warning level with an unread source: the
+        // low-battery warning stays silent (the unknown-source Info
+        // still fires, so filter on the finding, not the area).
+        let live_ok = Sensors {
+            battery_percent: Some(40),
+            on_ac: None,
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_ok), &[])
+            .iter()
+            .all(|p| !p.finding.contains("low-battery warning level")));
+        // No live poll at all: the scan alone still warns.
+        let hw_low = Hardware {
+            battery_percent: Some(6),
+            on_ac: None,
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_low, &cfg, None, None, &[])
+            .iter()
+            .any(|p| p.area == "Battery"));
+        // A desktop UPS at 6% with an unread source is never flagged.
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw_low
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+    }
+
+    #[test]
+    fn diagnose_low_battery_fix_names_missing_hibernate_safety_net() {
+        // The low-battery fix promises a 5% hibernate rescue — but
+        // with hibernate disabled that rescue cannot run, and the
+        // machine powers off instead. The fix must say so; with
+        // hibernate on (or unread) the old promise still stands.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            vendor_software: vec!["Example Center".into()],
+            hibernate_enabled: Some(false),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(6),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let low = |hw: &Hardware, live: &Sensors| {
+            diagnose(hw, &cfg, None, Some(live), &[])
+                .into_iter()
+                .find(|p| p.finding.contains("low-battery warning level"))
+                .expect("low-battery warning")
+        };
+        let p = low(&hw, &live);
+        assert!(p.fix.contains("hibernate is disabled"), "{}", p.fix);
+        assert!(p.fix.contains("powers off"), "{}", p.fix);
+        assert!(p.fix.contains("unsaved work is lost"), "{}", p.fix);
+        assert!(
+            !p.fix.contains("Windows hibernates to save it"),
+            "{}",
+            p.fix
+        );
+        // Hibernate on: the old promise is true again.
+        let hw_on = Hardware {
+            hibernate_enabled: Some(true),
+            ..hw.clone()
+        };
+        let p_on = low(&hw_on, &live);
+        assert!(
+            p_on.fix.contains("Windows hibernates to save it"),
+            "{}",
+            p_on.fix
+        );
+        assert!(!p_on.fix.contains("powers off"), "{}", p_on.fix);
+        // Hibernate unread: same as on — never accuse without proof.
+        let hw_unread = Hardware {
+            hibernate_enabled: None,
+            ..hw.clone()
+        };
+        let p_unread = low(&hw_unread, &live);
+        assert!(
+            p_unread.fix.contains("Windows hibernates to save it"),
+            "{}",
+            p_unread.fix
+        );
+        // Unknown power source, hibernate off: both truths named.
+        let live_unknown = Sensors {
+            on_ac: None,
+            ..live.clone()
+        };
+        let hw_unknown = Hardware {
+            on_ac: None,
+            ..hw.clone()
+        };
+        let p_unknown = low(&hw_unknown, &live_unknown);
+        assert!(
+            p_unknown.fix.contains("hibernate is disabled"),
+            "{}",
+            p_unknown.fix
+        );
+        assert!(
+            p_unknown.fix.contains("already plugged in"),
+            "{}",
+            p_unknown.fix
+        );
+    }
+
+    #[test]
+    fn diagnose_warns_low_battery_draining_while_plugged_in() {
+        // Scan caught the laptop plugged in at 62%; the live poll
+        // now reports 6% with an 8 W discharge and no charge rate:
+        // the charger is losing, so the battery is still minutes
+        // from the 5% critical hibernate — the old `Some(true)`
+        // arm stayed silent. The missing-charge-rate Info fires
+        // alongside it, so filter on the finding.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(6),
+            on_ac: Some(true),
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let low = |hw: &Hardware, live: &Sensors| {
+            diagnose(hw, &cfg, None, Some(live), &[])
+                .into_iter()
+                .find(|p| p.finding.contains("low-battery warning level"))
+                .expect("low-battery warning")
+        };
+        let p = low(&hw, &live);
+        assert_eq!(p.severity, Severity::Warn);
+        assert!(p.finding.contains("6%"));
+        assert!(p.finding.contains("while plugged in"));
+        assert!(p.finding.contains("8.0 W"));
+        assert!(p.fix.contains("higher-wattage charger"));
+        assert!(p.fix.contains("5%"));
+        // Actually charging (a plausible charge rate) stays
+        // silent: it will recover on its own.
+        let live_charging = Sensors {
+            charge_watts: Some(20.0),
+            ..live.clone()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[])
+            .iter()
+            .all(|p| !p.finding.contains("low-battery warning level")));
+        // Scan-only still warns, and a desktop UPS never flags.
+        let hw_scan = Hardware {
+            battery_percent: Some(6),
+            discharge_watts: Some(8.0),
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_scan, &cfg, None, None, &[])
+            .iter()
+            .any(|p| p.finding.contains("low-battery warning level")));
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw_scan
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|p| !p.finding.contains("low-battery warning level")));
+    }
+
+    #[test]
+    fn diagnose_warns_low_battery_fast_drain_beats_contradictory_charge_while_plugged_in() {
+        // Plugged in at 6% with a 42 W discharge AND a 20 W charge
+        // reading: the battery cannot charge and drain at once, so
+        // the pair is contradictory and the old `Some(true)` arm
+        // stayed silent on the exact fast drain the 42 W hunt is
+        // about — while the unknown-source arm already lets a fast
+        // drain win over a charge reading. A slow drain still
+        // yields to the charge rate and stays silent.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(6),
+            on_ac: Some(true),
+            discharge_watts: Some(42.0),
+            charge_watts: Some(20.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let low = diagnose(&hw, &cfg, None, Some(&live), &[])
+            .into_iter()
+            .find(|p| p.finding.contains("low-battery warning level"))
+            .expect("low-battery warning");
+        assert_eq!(low.severity, Severity::Warn);
+        assert!(low.finding.contains("6%"));
+        assert!(low.finding.contains("while plugged in"));
+        assert!(low.finding.contains("42.0 W"));
+        assert!(low.fix.contains("higher-wattage charger"));
+        // Slow drain still yields to a plausible charge rate.
+        let live_slow = Sensors {
+            discharge_watts: Some(8.0),
+            ..live
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_slow), &[])
+            .iter()
+            .all(|p| !p.finding.contains("low-battery warning level")));
+    }
+
+    #[test]
+    fn diagnose_warns_low_battery_plugged_in_when_charge_direction_unread() {
+        // Plugged in at 6% with no readable rate at all: the
+        // charger may be winning or losing and the app cannot
+        // tell, so the old silence left a low battery unwarned
+        // while the machine may be minutes from the 5% critical
+        // hibernate. The missing-charge-rate Info fires
+        // alongside it, so filter on the finding.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(6),
+            on_ac: Some(true),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let low = |live: &Sensors| {
+            diagnose(&hw, &cfg, None, Some(live), &[])
+                .into_iter()
+                .find(|p| p.finding.contains("low-battery warning level"))
+                .expect("low-battery warning")
+        };
+        let p = low(&live);
+        assert_eq!(p.severity, Severity::Warn);
+        assert!(p.finding.contains("6%"));
+        assert!(p.finding.contains("while plugged in"));
+        assert!(p.finding.contains("not known whether it is charging"));
+        assert!(p.fix.contains("re-scan"));
+        // An implausible discharge reading is no reading either.
+        let live_implausible = Sensors {
+            discharge_watts: Some(500.0),
+            ..live.clone()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_implausible), &[])
+            .iter()
+            .any(|p| p.finding.contains("low-battery warning level")));
+        // A plausible charge rate still stays silent: it will
+        // recover on its own.
+        let live_charging = Sensors {
+            charge_watts: Some(20.0),
+            ..live.clone()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[])
+            .iter()
+            .all(|p| !p.finding.contains("low-battery warning level")));
+        // A plausible discharge rate keeps the wattage warning.
+        let live_draining = Sensors {
+            discharge_watts: Some(8.0),
+            ..live.clone()
+        };
+        let p = low(&live_draining);
+        assert!(p.finding.contains("8.0 W"));
+    }
+
+    #[test]
+    fn diagnose_low_battery_past_critical_names_missed_hibernate() {
+        // The app applies Critical battery level 5% with a
+        // hibernate action in both modes, so a battery already
+        // at 4% that is still running was NOT caught by the
+        // critical hibernate: the fix must not promise "at 5%
+        // Windows hibernates" for a level already passed, and
+        // the finding must say so. At 6% the old promise still
+        // stands. Hibernate-off keeps its own no-safety-net text.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let low = |hw: &Hardware, live: &Sensors| {
+            diagnose(hw, &cfg, None, Some(live), &[])
+                .into_iter()
+                .find(|p| p.finding.contains("low-battery warning level"))
+                .expect("low-battery warning")
+        };
+        let live_4 = Sensors {
+            battery_percent: Some(4),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = low(&hw, &live_4);
+        assert!(
+            p.finding.contains("already past the 5% critical level"),
+            "{}",
+            p.finding
+        );
+        assert!(
+            p.fix.contains("should already have hibernated"),
+            "{}",
+            p.fix
+        );
+        assert!(p.fix.contains("can power off at any moment"), "{}", p.fix);
+        assert!(
+            !p.fix.contains("Windows hibernates to save it"),
+            "{}",
+            p.fix
+        );
+        // 6% on battery: the old promise still stands.
+        let live_6 = Sensors {
+            battery_percent: Some(6),
+            ..live_4.clone()
+        };
+        let p6 = low(&hw, &live_6);
+        assert!(
+            !p6.finding.contains("already past the 5% critical level"),
+            "{}",
+            p6.finding
+        );
+        assert!(
+            p6.fix.contains("Windows hibernates to save it"),
+            "{}",
+            p6.fix
+        );
+        // Unknown source at 4%: past-critical named, plug check kept.
+        let live_unknown = Sensors {
+            on_ac: None,
+            ..live_4.clone()
+        };
+        let hw_unknown = Hardware {
+            on_ac: None,
+            ..hw.clone()
+        };
+        let p_unknown = low(&hw_unknown, &live_unknown);
+        assert!(
+            p_unknown
+                .finding
+                .contains("already past the 5% critical level"),
+            "{}",
+            p_unknown.finding
+        );
+        assert!(
+            p_unknown.fix.contains("already plugged in"),
+            "{}",
+            p_unknown.fix
+        );
+        // Draining on AC at 4%: past-critical named, charger fix kept.
+        let live_ac = Sensors {
+            on_ac: Some(true),
+            ..live_4.clone()
+        };
+        let hw_ac = Hardware {
+            on_ac: Some(true),
+            ..hw.clone()
+        };
+        let p_ac = low(&hw_ac, &live_ac);
+        assert!(
+            p_ac.finding.contains("already past the 5% critical level"),
+            "{}",
+            p_ac.finding
+        );
+        assert!(p_ac.fix.contains("higher-wattage charger"), "{}", p_ac.fix);
+        assert!(
+            p_ac.fix.contains("should already have hibernated"),
+            "{}",
+            p_ac.fix
+        );
+        // Hibernate off at 4%: finding still names past-critical,
+        // fix keeps the no-safety-net text, never the promise.
+        let hw_off = Hardware {
+            hibernate_enabled: Some(false),
+            ..hw.clone()
+        };
+        let p_off = low(&hw_off, &live_4);
+        assert!(
+            p_off.finding.contains("already past the 5% critical level"),
+            "{}",
+            p_off.finding
+        );
+        assert!(p_off.fix.contains("hibernate is disabled"), "{}", p_off.fix);
+        assert!(
+            !p_off.fix.contains("should already have hibernated"),
+            "{}",
+            p_off.fix
+        );
+    }
+
+    #[test]
+    fn diagnose_low_battery_fix_names_efficient_switch_when_maximum_active() {
+        // At 6% on battery the fix says plug in and save work, but
+        // never named the app's own fastest lever: Maximum mode
+        // burns the minutes left before the 5% critical hibernate,
+        // and switching to Efficient stretches them. Name the
+        // switch only when Maximum is the active plan — Efficient,
+        // Balanced or an unread plan must not be told to switch to
+        // a mode it is already in, or to one that is not running.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(false),
+            vendor_software: vec!["Example Center".into()],
+            active_plan: Mode::Maximum.plan_name(),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let low = |hw: &Hardware, live: &Sensors| {
+            diagnose(hw, &cfg, None, Some(live), &[])
+                .into_iter()
+                .find(|p| p.finding.contains("low-battery warning level"))
+                .expect("low-battery warning")
+        };
+        let live_6 = Sensors {
+            battery_percent: Some(6),
+            on_ac: Some(false),
+            discharge_watts: Some(8.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = low(&hw, &live_6);
+        assert!(p.fix.contains("Plug in now"), "{}", p.fix);
+        assert!(p.fix.contains("switch to Efficient mode"), "{}", p.fix);
+        assert!(p.fix.contains("Maximum mode is applied"), "{}", p.fix);
+        // Efficient active: no switch tip, plug-in advice kept.
+        let hw_eff = Hardware {
+            active_plan: Mode::Efficient.plan_name(),
+            ..hw.clone()
+        };
+        let p_eff = low(&hw_eff, &live_6);
+        assert!(
+            !p_eff.fix.contains("switch to Efficient mode"),
+            "{}",
+            p_eff.fix
+        );
+        assert!(p_eff.fix.contains("Plug in now"), "{}", p_eff.fix);
+        // Balanced active, and no plan read at all: same silence.
+        for plan in ["Balanced", ""] {
+            let hw_other = Hardware {
+                active_plan: plan.into(),
+                ..hw.clone()
+            };
+            let p_other = low(&hw_other, &live_6);
+            assert!(
+                !p_other.fix.contains("switch to Efficient mode"),
+                "{}",
+                p_other.fix
+            );
+        }
+        // Unknown source at 6% with Maximum active: tip present,
+        // plug check kept. Draining on AC with Maximum active:
+        // tip present, charger fix kept.
+        let live_unknown = Sensors {
+            on_ac: None,
+            ..live_6.clone()
+        };
+        let hw_unknown = Hardware {
+            on_ac: None,
+            ..hw.clone()
+        };
+        let p_unknown = low(&hw_unknown, &live_unknown);
+        assert!(
+            p_unknown.fix.contains("switch to Efficient mode"),
+            "{}",
+            p_unknown.fix
+        );
+        assert!(
+            p_unknown.fix.contains("already plugged in"),
+            "{}",
+            p_unknown.fix
+        );
+        let live_ac = Sensors {
+            on_ac: Some(true),
+            ..live_6.clone()
+        };
+        let hw_ac = Hardware {
+            on_ac: Some(true),
+            ..hw.clone()
+        };
+        let p_ac = low(&hw_ac, &live_ac);
+        assert!(
+            p_ac.fix.contains("switch to Efficient mode"),
+            "{}",
+            p_ac.fix
+        );
+        assert!(p_ac.fix.contains("higher-wattage charger"), "{}", p_ac.fix);
+    }
+
+    #[test]
+    fn diagnose_warns_discharging_while_plugged_in() {
+        // Scan caught the laptop plugged in at 62%; the live poll
+        // now reports a 42 W discharge on AC: the charger cannot
+        // keep up, so the battery drains even while plugged in —
+        // the on-battery high-discharge branch never fires here.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            discharge_watts: Some(42.0),
+            charge_watts: Some(20.0),
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = diagnose(&hw, &cfg, None, Some(&live), &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery");
+        assert_eq!(p[0].severity, Severity::Warn);
+        assert!(p[0].finding.contains("42.0 W"));
+        assert!(p[0].finding.contains("while plugged in"));
+        assert!(p[0].fix.contains("higher-wattage charger"));
+        // Maximum active names the app's own lever first: the
+        // drain may be the plan itself, so switching to Efficient
+        // cuts the load before buying a bigger charger — same rule
+        // as the on-battery and unknown-source arms. Other plans
+        // keep the plain charger fix.
+        let hw_max = Hardware {
+            active_plan: Mode::Maximum.plan_name().into(),
+            ..hw.clone()
+        };
+        let p_max = diagnose(&hw_max, &cfg, None, Some(&live), &[]);
+        assert_eq!(p_max.len(), 1);
+        assert!(p_max[0].finding.contains("AetherMode Maximum"));
+        assert!(p_max[0].fix.contains("switch to Efficient"));
+        assert!(p_max[0].fix.contains("higher-wattage charger"));
+        assert!(!p[0].finding.contains("AetherMode Maximum"));
+        assert!(!p[0].fix.contains("switch to Efficient"));
+        // A small discharge on AC is driver noise, not a failing
+        // charger: the same 35 W bar as the on-battery warning.
+        let live_small = Sensors {
+            discharge_watts: Some(8.0),
+            ..live.clone()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_small), &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+        // Scan-only still warns (run 48's no-poll rule), and a
+        // desktop UPS never flags.
+        let hw_scan = Hardware {
+            discharge_watts: Some(42.0),
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_scan, &cfg, None, None, &[])
+            .iter()
+            .any(|p| p.area == "Battery" && p.finding.contains("while plugged in")));
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw_scan
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+    }
+
+    #[test]
+    fn diagnose_infos_slow_discharge_while_plugged_in() {
+        // 62% on AC, draining 8 W with no charge rate: below the
+        // 35 W warning bar, so no warning fires — but the summary
+        // line (run 70), gauge (run 71), scan tile (run 72) and
+        // Detected card (run 73) all name the slow drain, and
+        // diagnose stayed silent. Info, no wattage, no estimate.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(62),
+            on_ac: Some(true),
+            discharge_watts: Some(8.0),
+            charge_watts: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = diagnose(&hw, &cfg, None, Some(&live), &[]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].area, "Battery");
+        assert_eq!(p[0].severity, Severity::Info);
+        assert!(p[0].finding.contains("discharging slowly while plugged in"));
+        assert!(!p[0].finding.contains("8.0"));
+        assert!(p[0].fix.contains("higher-wattage charger"));
+        // The unread-charge-rate Info must not fire alongside it:
+        // with no charge rate while draining, the battery is not
+        // charging, so there is no time-to-full to miss.
+        assert!(p
+            .iter()
+            .all(|p| !p.finding.contains("charge rate was not read")));
+        // A plausible charge rate still wins: gaining charge.
+        let live_charging = Sensors {
+            charge_watts: Some(20.0),
+            ..live.clone()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[]).is_empty());
+        // At or below the low-battery warning level the Warn
+        // already names the drain with wattage — no slow Info.
+        let live_low = Sensors {
+            battery_percent: Some(6),
+            ..live.clone()
+        };
+        let hw_low = Hardware {
+            battery_percent: Some(6),
+            ..hw.clone()
+        };
+        let p_low = diagnose(&hw_low, &cfg, None, Some(&live_low), &[]);
+        assert!(p_low
+            .iter()
+            .any(|p| p.severity == Severity::Warn && p.finding.contains("while plugged in")));
+        assert!(p_low.iter().all(|p| !p.finding.contains("slowly")));
+        // Maximum active names the app's own lever first.
+        let hw_max = Hardware {
+            active_plan: Mode::Maximum.plan_name().into(),
+            ..hw.clone()
+        };
+        let p_max = diagnose(&hw_max, &cfg, None, Some(&live), &[]);
+        assert!(p_max.iter().any(|p| p.fix.contains("switch to Efficient")));
+        // Scan-only still infos (run 48's no-poll rule), and a
+        // desktop UPS never flags.
+        let hw_scan = Hardware {
+            discharge_watts: Some(8.0),
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_scan, &cfg, None, None, &[])
+            .iter()
+            .any(|p| p.severity == Severity::Info
+                && p.finding.contains("discharging slowly while plugged in")));
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw_scan
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+    }
+
+    #[test]
+    fn diagnose_infos_slow_discharge_when_power_source_unknown() {
+        // 62% with an unread source, draining 8 W with no charge
+        // rate: below the 35 W warning bar, so no warning fires —
+        // but the summary line (run 92), gauge and scan tile (run
+        // 93) all name the slow drain, and diagnose stayed silent.
+        // Info, no wattage, no estimate. The machine may be
+        // plugged in with a charger losing slowly, or on battery
+        // where a slow drain is normal — so the fix says re-scan.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            battery_percent: Some(62),
+            on_ac: None,
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let live = Sensors {
+            battery_percent: Some(62),
+            on_ac: None,
+            discharge_watts: Some(8.0),
+            charge_watts: None,
+            cpu_load_percent: Some(10.0),
+            ram_used_percent: Some(50.0),
+            ..Default::default()
+        };
+        let p = diagnose(&hw, &cfg, None, Some(&live), &[]);
+        // The pre-existing "Power source could not be read" Info
+        // fires alongside it, so filter on the finding, not the
+        // count — same as the run-94 test does.
+        let slow: Vec<_> = p
+            .iter()
+            .filter(|f| {
+                f.finding
+                    .contains("discharging slowly (power source unknown)")
+            })
+            .collect();
+        assert_eq!(slow.len(), 1);
+        assert_eq!(slow[0].area, "Battery");
+        assert_eq!(slow[0].severity, Severity::Info);
+        assert!(!slow[0].finding.contains("8.0"));
+        assert!(slow[0].fix.contains("Re-scan"));
+        // A plausible charge rate still wins: gaining charge.
+        let live_charging = Sensors {
+            charge_watts: Some(20.0),
+            ..live.clone()
+        };
+        assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[])
+            .iter()
+            .all(|f| !f.finding.contains("discharging slowly")));
+        // At or below the low-battery warning level the Warn
+        // already names the drain — no slow Info alongside it.
+        let live_low = Sensors {
+            battery_percent: Some(6),
+            ..live.clone()
+        };
+        let hw_low = Hardware {
+            battery_percent: Some(6),
+            ..hw.clone()
+        };
+        let p_low = diagnose(&hw_low, &cfg, None, Some(&live_low), &[]);
+        assert!(p_low
+            .iter()
+            .any(|p| p.severity == Severity::Warn && p.finding.contains("6%")));
+        assert!(p_low
+            .iter()
+            .all(|p| !(p.severity == Severity::Info && p.finding.contains("discharging slowly"))));
+        // A fast drain with an unread source still warns, with
+        // wattage — the slow Info never replaces the Warn.
+        let live_fast = Sensors {
+            discharge_watts: Some(42.0),
+            ..live.clone()
+        };
+        let p_fast = diagnose(&hw, &cfg, None, Some(&live_fast), &[]);
+        assert!(p_fast.iter().any(|p| p.severity == Severity::Warn
+            && p.finding.contains("High battery discharge: 42.0 W")));
+        assert!(p_fast.iter().all(|p| !p.finding.contains("slowly")));
+        // Maximum active names the app's own lever first.
+        let hw_max = Hardware {
+            active_plan: Mode::Maximum.plan_name().into(),
+            ..hw.clone()
+        };
+        let p_max = diagnose(&hw_max, &cfg, None, Some(&live), &[]);
+        assert!(p_max.iter().any(|p| p.fix.contains("switch to Efficient")));
+        // Scan-only still infos (run 48's no-poll rule), and a
+        // desktop UPS never flags.
+        let hw_scan = Hardware {
+            discharge_watts: Some(8.0),
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_scan, &cfg, None, None, &[])
+            .iter()
+            .any(|p| p.severity == Severity::Info
+                && p.finding
+                    .contains("discharging slowly (power source unknown)")));
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw_scan
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|p| p.area != "Battery"));
+    }
+
+    #[test]
+    fn diagnose_infos_no_battery_on_laptop() {
+        // A laptop with no battery device: the dashboard tile
+        // already says "No battery", but diagnose stayed silent
+        // — every battery arm is gated on has_battery, so a
+        // removed, failed, or driver-invisible battery read as
+        // "no problems". Info, not Warn: a battery removed on
+        // purpose for docked use is a legitimate choice.
+        let hw = Hardware {
+            manufacturer: "Example".into(),
+            model: "Laptop 1".into(),
+            cpu: "Example CPU".into(),
+            logical_processors: 8,
+            gpus: vec!["Intel(R) Iris(R) Xe Graphics".into()],
+            ram_total_gb: 16,
+            ram_sticks: 2,
+            display_rates_hz: vec![60],
+            elevated: true,
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: false,
+            vendor_software: vec!["Example Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let p = diagnose(&hw, &cfg, None, None, &[]);
+        let no_battery: Vec<_> = p
+            .iter()
+            .filter(|f| f.finding.contains("No battery was detected"))
+            .collect();
+        assert_eq!(no_battery.len(), 1);
+        assert_eq!(no_battery[0].area, "Battery");
+        assert_eq!(no_battery[0].severity, Severity::Info);
+        assert!(no_battery[0].fix.contains("removed on purpose"));
+        assert!(no_battery[0].fix.contains("re-scan"));
+        // A laptop with a battery stays silent here.
+        let hw_with = Hardware {
+            has_battery: true,
+            battery_percent: Some(80),
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_with, &cfg, None, None, &[])
+            .iter()
+            .all(|f| !f.finding.contains("No battery was detected")));
+        // A desktop with no battery has no battery to miss.
+        let hw_desktop = Hardware {
+            chassis_kind: ChassisKind::Desktop,
+            ..hw.clone()
+        };
+        assert!(diagnose(&hw_desktop, &cfg, None, None, &[])
+            .iter()
+            .all(|f| f.area != "Battery"));
+        // A handheld is portable too, so the same silence
+        // would be wrong there.
+        let hw_handheld = Hardware {
+            chassis_kind: ChassisKind::Handheld,
+            ..hw.clone()
+        };
+        assert_eq!(
+            diagnose(&hw_handheld, &cfg, None, None, &[])
+                .iter()
+                .filter(|f| f.finding.contains("No battery was detected"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -18323,6 +27304,45 @@ mod tests {
         assert_eq!(session.len(), 1, "{problems:?}");
         assert_eq!(session[0].evidence, "Elevation failed: denied");
         assert!(problems.iter().any(|p| p.area == "Display refresh"));
+    }
+
+    #[test]
+    fn diagnose_counts_repeated_session_log_errors() {
+        // A sensor poll failing every few seconds used to look exactly
+        // like a one-off error: identical lines were silently
+        // collapsed to one entry with no repeat count.
+        let hw = Hardware {
+            manufacturer: "Example Board Co.".into(),
+            model: "Example Desktop Board".into(),
+            cpu: "13th Gen Intel(R) Core(TM) i7-13700".into(),
+            logical_processors: 16,
+            gpus: vec!["NVIDIA GeForce RTX 4070".into()],
+            ram_total_gb: 32,
+            ram_sticks: 2,
+            display_rates_hz: vec![165],
+            elevated: true,
+            chassis_kind: ChassisKind::Desktop,
+            vendor_software: vec!["Example Control Center".into()],
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let log = vec![
+            LogLine::new("Sensor poll timed out.".into(), LogLevel::Error),
+            LogLine::new("Sensor poll timed out.".into(), LogLevel::Error),
+            LogLine::new("Sensor poll timed out.".into(), LogLevel::Error),
+            LogLine::new("Elevation failed: denied".into(), LogLevel::Error),
+        ];
+        let problems = diagnose(&hw, &cfg, None, None, &log);
+        let session: Vec<&Problem> = problems
+            .iter()
+            .filter(|p| p.area == "Session log")
+            .collect();
+        assert_eq!(session.len(), 2, "{problems:?}");
+        assert_eq!(
+            session[0].evidence,
+            "Sensor poll timed out. (recorded 3 times in this session)"
+        );
+        assert_eq!(session[1].evidence, "Elevation failed: denied");
     }
 
     #[test]
