@@ -17638,8 +17638,10 @@ mod tests {
             Some("Discrete")
         );
         // Preferences off: nothing is written, so nothing is named.
-        let mut off_cfg = Config::default();
-        off_cfg.apply_gpu_preferences = false;
+        let off_cfg = Config {
+            apply_gpu_preferences: false,
+            ..Default::default()
+        };
         assert_eq!(
             discovered_app_gpu_assignment(&steam, Mode::Efficient, &off_cfg, &hw),
             None
@@ -21062,8 +21064,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut cfg = Config::default();
-        cfg.apply_gpu_preferences = false;
+        let cfg = Config {
+            apply_gpu_preferences: false,
+            ..Default::default()
+        };
         let problems = diagnose(&hw, &cfg, None, None, &[]);
         let gpu = problems.iter().find(|p| p.area == "GPU").expect("GPU info");
         assert!(gpu.finding.contains("Per-app GPU preferences are off"));
@@ -25139,7 +25143,7 @@ mod tests {
         assert!(!p[0].finding.contains(" W"));
         let live_fast = Sensors {
             discharge_watts: Some(42.0),
-            ..live.clone()
+            ..live
         };
         let p_fast = diagnose(&hw, &cfg, None, Some(&live_fast), &[]);
         // A 42 W drain also fires the high-discharge warning, so
@@ -25151,7 +25155,7 @@ mod tests {
         assert!(low_fast.finding.contains("still discharging at 42.0 W"));
         let live_no_rate = Sensors {
             discharge_watts: None,
-            ..live.clone()
+            ..live
         };
         let p_silent = diagnose(&hw, &cfg, None, Some(&live_no_rate), &[]);
         // No readable rate also fires the unread-discharge Info, so
@@ -25264,7 +25268,7 @@ mod tests {
         // A fast drain names the wattage, same 35 W bar.
         let live_fast = Sensors {
             discharge_watts: Some(42.0),
-            ..live.clone()
+            ..live
         };
         let fast: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_fast), &[])
             .into_iter()
@@ -25276,7 +25280,7 @@ mod tests {
         // charging, so the warning names no direction.
         let live_charging = Sensors {
             charge_watts: Some(20.0),
-            ..live.clone()
+            ..live
         };
         let charging: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_charging), &[])
             .into_iter()
@@ -25298,7 +25302,7 @@ mod tests {
         // A fast drain wins over a contradictory charge reading.
         let live_fast_charge = Sensors {
             charge_watts: Some(20.0),
-            ..live_fast.clone()
+            ..live_fast
         };
         let fast_charge: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_fast_charge), &[])
             .into_iter()
@@ -25316,7 +25320,7 @@ mod tests {
         // No readable rate at all: no direction is named.
         let live_no_rate = Sensors {
             discharge_watts: None,
-            ..live.clone()
+            ..live
         };
         let no_rate: Vec<_> = diagnose(&hw, &cfg, None, Some(&live_no_rate), &[])
             .into_iter()
@@ -25434,7 +25438,7 @@ mod tests {
         // Unknown power source, hibernate off: both truths named.
         let live_unknown = Sensors {
             on_ac: None,
-            ..live.clone()
+            ..live
         };
         let hw_unknown = Hardware {
             on_ac: None,
@@ -25504,7 +25508,7 @@ mod tests {
         // silent: it will recover on its own.
         let live_charging = Sensors {
             charge_watts: Some(20.0),
-            ..live.clone()
+            ..live
         };
         assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[])
             .iter()
@@ -25630,7 +25634,7 @@ mod tests {
         // An implausible discharge reading is no reading either.
         let live_implausible = Sensors {
             discharge_watts: Some(500.0),
-            ..live.clone()
+            ..live
         };
         assert!(diagnose(&hw, &cfg, None, Some(&live_implausible), &[])
             .iter()
@@ -25639,7 +25643,7 @@ mod tests {
         // recover on its own.
         let live_charging = Sensors {
             charge_watts: Some(20.0),
-            ..live.clone()
+            ..live
         };
         assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[])
             .iter()
@@ -25647,7 +25651,7 @@ mod tests {
         // A plausible discharge rate keeps the wattage warning.
         let live_draining = Sensors {
             discharge_watts: Some(8.0),
-            ..live.clone()
+            ..live
         };
         let p = low(&live_draining);
         assert!(p.finding.contains("8.0 W"));
@@ -25714,7 +25718,7 @@ mod tests {
         // 6% on battery: the old promise still stands.
         let live_6 = Sensors {
             battery_percent: Some(6),
-            ..live_4.clone()
+            ..live_4
         };
         let p6 = low(&hw, &live_6);
         assert!(
@@ -25730,7 +25734,7 @@ mod tests {
         // Unknown source at 4%: past-critical named, plug check kept.
         let live_unknown = Sensors {
             on_ac: None,
-            ..live_4.clone()
+            ..live_4
         };
         let hw_unknown = Hardware {
             on_ac: None,
@@ -25752,7 +25756,7 @@ mod tests {
         // Draining on AC at 4%: past-critical named, charger fix kept.
         let live_ac = Sensors {
             on_ac: Some(true),
-            ..live_4.clone()
+            ..live_4
         };
         let hw_ac = Hardware {
             on_ac: Some(true),
@@ -25866,7 +25870,7 @@ mod tests {
         // tip present, charger fix kept.
         let live_unknown = Sensors {
             on_ac: None,
-            ..live_6.clone()
+            ..live_6
         };
         let hw_unknown = Hardware {
             on_ac: None,
@@ -25885,7 +25889,7 @@ mod tests {
         );
         let live_ac = Sensors {
             on_ac: Some(true),
-            ..live_6.clone()
+            ..live_6
         };
         let hw_ac = Hardware {
             on_ac: Some(true),
@@ -25946,7 +25950,7 @@ mod tests {
         // as the on-battery and unknown-source arms. Other plans
         // keep the plain charger fix.
         let hw_max = Hardware {
-            active_plan: Mode::Maximum.plan_name().into(),
+            active_plan: Mode::Maximum.plan_name(),
             ..hw.clone()
         };
         let p_max = diagnose(&hw_max, &cfg, None, Some(&live), &[]);
@@ -25960,7 +25964,7 @@ mod tests {
         // charger: the same 35 W bar as the on-battery warning.
         let live_small = Sensors {
             discharge_watts: Some(8.0),
-            ..live.clone()
+            ..live
         };
         assert!(diagnose(&hw, &cfg, None, Some(&live_small), &[])
             .iter()
@@ -26033,14 +26037,14 @@ mod tests {
         // A plausible charge rate still wins: gaining charge.
         let live_charging = Sensors {
             charge_watts: Some(20.0),
-            ..live.clone()
+            ..live
         };
         assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[]).is_empty());
         // At or below the low-battery warning level the Warn
         // already names the drain with wattage — no slow Info.
         let live_low = Sensors {
             battery_percent: Some(6),
-            ..live.clone()
+            ..live
         };
         let hw_low = Hardware {
             battery_percent: Some(6),
@@ -26053,7 +26057,7 @@ mod tests {
         assert!(p_low.iter().all(|p| !p.finding.contains("slowly")));
         // Maximum active names the app's own lever first.
         let hw_max = Hardware {
-            active_plan: Mode::Maximum.plan_name().into(),
+            active_plan: Mode::Maximum.plan_name(),
             ..hw.clone()
         };
         let p_max = diagnose(&hw_max, &cfg, None, Some(&live), &[]);
@@ -26132,7 +26136,7 @@ mod tests {
         // A plausible charge rate still wins: gaining charge.
         let live_charging = Sensors {
             charge_watts: Some(20.0),
-            ..live.clone()
+            ..live
         };
         assert!(diagnose(&hw, &cfg, None, Some(&live_charging), &[])
             .iter()
@@ -26141,7 +26145,7 @@ mod tests {
         // already names the drain — no slow Info alongside it.
         let live_low = Sensors {
             battery_percent: Some(6),
-            ..live.clone()
+            ..live
         };
         let hw_low = Hardware {
             battery_percent: Some(6),
@@ -26158,7 +26162,7 @@ mod tests {
         // wattage — the slow Info never replaces the Warn.
         let live_fast = Sensors {
             discharge_watts: Some(42.0),
-            ..live.clone()
+            ..live
         };
         let p_fast = diagnose(&hw, &cfg, None, Some(&live_fast), &[]);
         assert!(p_fast.iter().any(|p| p.severity == Severity::Warn
@@ -26166,7 +26170,7 @@ mod tests {
         assert!(p_fast.iter().all(|p| !p.finding.contains("slowly")));
         // Maximum active names the app's own lever first.
         let hw_max = Hardware {
-            active_plan: Mode::Maximum.plan_name().into(),
+            active_plan: Mode::Maximum.plan_name(),
             ..hw.clone()
         };
         let p_max = diagnose(&hw_max, &cfg, None, Some(&live), &[]);
