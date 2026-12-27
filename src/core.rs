@@ -915,9 +915,13 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
     // uses the level chosen in Settings, 40% by default and bounded to
     // 20-60%, so it is never near-black and never so high the dim saves
     // nothing. Every dim value is also capped 5 points below the normal
-    // brightness for that source (floor 10%), so a dim can never sit
-    // above the level the user chose and brighten an idle screen, which
-    // the old fixed 40% did when Efficient brightness was set lower.
+    // brightness for that source, with a 10% floor, so a dim can never
+    // sit above the level the user chose and brighten an idle screen,
+    // which the old fixed 40% did when Efficient brightness was set
+    // lower. At the 10% brightness floor itself the cap equals the
+    // normal level and the dim changes nothing: the floor is kept
+    // rather than dimming below the readable minimum, and the plan
+    // and warning texts say so instead of claiming a dim.
     let dim_after = (
         if monitor.0 == 0 { 0 } else { monitor.0 / 2 },
         if monitor.1 == 0 { 0 } else { monitor.1 / 2 },
@@ -2108,7 +2112,7 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
         p("Energy Saver brightness %", SUB_ENERGYSAVER, "13d09884-f74e-474a-a852-b6bde8ad03a8", (100, 100), false, "Why: no double-dim on top of the plan brightness already chosen"),
         p("Plan brightness %", SUB_VIDEO, "aded5e82-b909-4619-9949-f5d71dac0bcb", bright, false, "Why: bright plugged in, bounded on battery where the panel drains most"),
         p("Dim display after s", SUB_VIDEO, "17aaa29b-8b43-4b94-aafe-35f64daaf1ee", dim_after, false, "Why: dims halfway to screen-off so an idle panel stops draining at full brightness, and warns before it turns off; never dims where the screen never turns off"),
-        p("Dimmed brightness %", SUB_VIDEO, "f1fbfde2-a960-4165-9f88-50667911ce96", dim_level, false, "Why: Efficient on battery dims to the level chosen in Settings, 40% by default and bounded to 20-60% so it is never near-black and never so high the dim saves nothing, and every dim value is capped below the normal brightness for that source so an idle screen can never brighten instead of dimming"),
+        p("Dimmed brightness %", SUB_VIDEO, "f1fbfde2-a960-4165-9f88-50667911ce96", dim_level, false, "Why: Efficient on battery dims to the level chosen in Settings, 40% by default and bounded to 20-60% so it is never near-black and never so high the dim saves nothing, and every dim value is capped at or below the normal brightness for that source (5 points below it, floored at 10%, so at a 10% normal level the dim equals it and changes nothing) so an idle screen can never brighten instead of dimming"),
         p("Adaptive brightness", SUB_VIDEO, "fbd9aa66-9553-4097-ba44-ed6e9d65eab8", adaptive_brightness, false, "Why: Maximum keeps brightness exact with no sensor fighting the plan; Efficient follows room light on battery only, so a dark room dims the panel and saves charge"),
         s("Advanced Color quality bias", SUB_VIDEO, "684c3e69-a4f7-4014-8754-d45179a56167", advanced_color_bias, false, "Why: Maximum biases an Advanced Color display to visual quality on both sources, so HDR and wide-gamut work never sit in a leftover battery-life bias; Efficient keeps visual quality plugged in and biases to battery life only on battery, where the panel pipeline is a steady drain"),
         s("Presence dim after s", SUB_PRESENCE, "cf8c6097-12b8-4279-bbdd-44601ee5209d", presence_dim, false, "Why: where a presence sensor dims the screen when you look away, Maximum waits 30 seconds plugged in and 15 on battery so a brief look at notes or a second screen never dims work, while Efficient waits 15 seconds plugged in and keeps the Windows 5 seconds on battery where the panel drains charge; zero is never used, so adaptive dimming the user turned on is never defeated"),
@@ -3252,14 +3256,21 @@ pub fn app_gpu_pref(
 /// quotes and forward slashes from a paste or picker, duplicate
 /// separators and a trailing separator never create a second,
 /// non-matching preference entry. Case is preserved (the registry
-/// value name keeps it); comparisons fold case separately.
+/// value name keeps it); comparisons fold case separately. A UNC
+/// path keeps exactly its leading `\\` (three or more leading
+/// separators are the same UNC root, never a distinct spelling),
+/// and a single leading separator stays single.
 pub fn normalize_windows_path(path: &str) -> String {
     let p = path.trim().trim_matches('"').trim().replace('/', "\\");
     let mut out = String::with_capacity(p.len());
     let mut prev_sep = false;
     for ch in p.chars() {
         if ch == '\\' {
-            if prev_sep && out.len() > 2 {
+            // Collapse a separator run: to one separator inside the
+            // path, and to exactly two at the very start (UNC).
+            // `out` holding only separators means the run is leading.
+            let leading = out.bytes().all(|b| b == b'\\');
+            if prev_sep && (!leading || out.len() >= 2) {
                 continue;
             }
             prev_sep = true;
@@ -3272,6 +3283,19 @@ pub fn normalize_windows_path(path: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Rebuild a folder path from its parts, restoring the UNC `\\`
+/// prefix `path_parts` drops: `\\server\share\Discord` must never
+/// come back as the relative `server\share\Discord`, which names a
+/// different (or no) folder.
+fn join_path_parts(parts: &[String], unc: bool) -> String {
+    let joined = parts.join("\\");
+    if unc {
+        format!("\\\\{joined}")
+    } else {
+        joined
+    }
 }
 
 fn path_parts(path: &str) -> Vec<String> {
@@ -3328,7 +3352,7 @@ pub fn squirrel_resolve(
         } else {
             return None;
         };
-    let root = root_parts.join("\\");
+    let root = join_path_parts(&root_parts, norm.starts_with("\\\\"));
     let root = if root.len() == 2 && root.ends_with(':') {
         format!("{root}\\")
     } else {
@@ -3378,20 +3402,32 @@ pub fn squirrel_resolve(
 /// user's explicit choice for the real exe.
 pub fn gpu_app_claim_keys(path: &str) -> Vec<String> {
     let norm = normalize_windows_path(path).to_ascii_lowercase();
+    let unc = norm.starts_with("\\\\");
     let mut keys = vec![norm.clone()];
     let parts = path_parts(path);
     if parts.len() >= 2 {
         let file = parts.last().unwrap().to_ascii_lowercase();
         if file == "update.exe" || file == "squirrel.exe" {
-            let root = parts[..parts.len() - 1].join("\\").to_ascii_lowercase();
+            let root = join_path_parts(&parts[..parts.len() - 1], unc).to_ascii_lowercase();
             keys.push(format!("squirrel:{root}"));
         } else if parts.len() >= 3 && version_key(&parts[parts.len() - 2]).is_some() {
-            let root = parts[..parts.len() - 2].join("\\").to_ascii_lowercase();
+            let root = join_path_parts(&parts[..parts.len() - 2], unc).to_ascii_lowercase();
             keys.push(format!("squirrel:{root}"));
             keys.push(format!("squirrel:{root}|{file}"));
         }
     }
     keys
+}
+
+/// Whether the running-app check may prefilter processes on the
+/// exe file name alone. Exact only for a plain path, whose single
+/// claim key is the full path, so a match needs the same file
+/// name. Any Squirrel identity (launcher or version folder) also
+/// carries the bare root key, which matches differently named
+/// exes under the same root — Squirrel.exe, or a renamed exe in
+/// another version folder — so those keep the full scan.
+pub fn gpu_app_prefilter_exact(path: &str) -> bool {
+    gpu_app_claim_keys(path).len() == 1
 }
 
 /// Parse a stored GpuPreference value ("GpuPreference=2;"), possibly
@@ -3483,7 +3519,7 @@ pub fn strip_gpu_pref_value(current: Option<&str>) -> Option<String> {
 /// Expand per-app GPU preference writes to every target hive, so
 /// snapshot, write, readback, drift and rollback all cover the
 /// signed-in user's HKU hive exactly like HKCU. The global DirectX
-/// string stays HKCU-only (it is the process user's own setting).
+/// string is expanded separately by the platform layer.
 pub fn expand_gpu_pref_writes(writes: Vec<RegWrite>, hives: &[String]) -> Vec<RegWrite> {
     let mut out = Vec::with_capacity(writes.len());
     for w in writes {
@@ -3514,8 +3550,34 @@ pub fn gpu_original_to_snapshot(
     current: Option<&str>,
 ) -> Option<String> {
     match last_written {
-        Some(written) if current != Some(written) => current.map(str::to_string),
+        // Compare only the GpuPreference token: a sibling-only change
+        // (Auto HDR toggled in Windows Settings after apply) is not
+        // a manual preference change, and the newer siblings must
+        // survive rollback instead of the stale captured string.
+        Some(written) if gpu_pref_token_matches(written, current) => {
+            gpu_pref_restore_value(original, current)
+        }
+        Some(_) => current.map(str::to_string),
         _ => original.map(str::to_string),
+    }
+}
+
+/// True when the stored GpuPreference token is still the one this
+/// app last wrote, whatever sibling tokens changed around it.
+pub fn gpu_pref_token_matches(last_written: &str, current: Option<&str>) -> bool {
+    match (parse_gpu_pref_value(last_written), current) {
+        (Some(written), Some(now)) => parse_gpu_pref_value(now) == Some(written),
+        _ => false,
+    }
+}
+
+/// The string restoring the captured original preference while
+/// keeping the sibling tokens stored now. An original with no
+/// preference strips only the token; siblings stay.
+pub fn gpu_pref_restore_value(original: Option<&str>, current: Option<&str>) -> Option<String> {
+    match original.and_then(parse_gpu_pref_value) {
+        Some(pref) => Some(merge_gpu_pref_value(current, pref)),
+        None => strip_gpu_pref_value(current),
     }
 }
 
@@ -3593,7 +3655,10 @@ pub fn parse_gpu_engine_instance(name: &str) -> Option<(u32, (i32, u32))> {
     Some((
         pid,
         (
-            i32::from_str_radix(hi, 16).ok()?,
+            // HighPart is a signed i32 whose bit pattern PDH prints
+            // as unsigned hex: 0xFFFFFFFF is -1, and parsing it as
+            // i32 directly overflows and drops the instance.
+            u32::from_str_radix(hi, 16).ok()? as i32,
             u32::from_str_radix(lo, 16).ok()?,
         ),
     ))
@@ -3743,8 +3808,10 @@ pub struct Config {
     /// percentage as Windows stores it. Default 40, the old fixed
     /// level. Clamped to 20-60%: never near-black, where alerts hide
     /// and little more is saved, and never so high the dim saves
-    /// nothing. The table also caps it below the chosen Efficient
-    /// battery brightness, so it can never brighten an idle screen.
+    /// nothing. The table also caps it at or below the chosen
+    /// Efficient battery brightness (5 points below, floored at
+    /// 10%, so it equals a 10% battery level and dims nothing
+    /// there), so it can never brighten an idle screen.
     pub efficient_dimmed_brightness_percent: u32,
     /// Browser GPU choice: 0 Smart (discrete in Maximum plugged in,
     /// integrated on battery, system default in Efficient plugged
@@ -4180,27 +4247,28 @@ impl Config {
             ),
         ] {
             let before = list.len();
-            let mut seen: Vec<String> = Vec::new();
+            // Hash set, not Vec::contains: a 1 MB config can hold
+            // ~100k short entries and quadratic dedup hung startup.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut cleaned: Vec<String> = Vec::new();
+            let mut cleaned_count = 0usize;
             for entry in list.iter() {
                 let trimmed = entry.trim().to_string();
                 if trimmed.is_empty() || trimmed.len() > 128 {
                     continue;
                 }
-                let key = trimmed.to_ascii_lowercase();
-                if seen.contains(&key) {
+                if !seen.insert(trimmed.to_ascii_lowercase()) {
                     continue;
                 }
-                seen.push(key);
-                cleaned.push(trimmed);
+                cleaned_count += 1;
+                if cleaned.len() < 64 {
+                    cleaned.push(trimmed);
+                }
             }
-            let cleaned_count = cleaned.len();
-            if cleaned.len() > 64 {
+            if cleaned_count > 64 {
                 fixed.push(format!(
-                    "{name} had {} entries, kept the first 64",
-                    cleaned.len()
+                    "{name} had {cleaned_count} entries, kept the first 64"
                 ));
-                cleaned.truncate(64);
             }
             if cleaned_count != before {
                 fixed.push(format!(
@@ -4221,40 +4289,56 @@ impl Config {
         // silently dropped: the user may plug the drive back in.
         {
             let before = self.gpu_apps.len();
-            let mut seen: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut cleaned: Vec<GpuApp> = Vec::new();
+            let mut cleaned_count = 0usize;
             for app in self.gpu_apps.iter() {
                 let path = app.path.trim().trim_matches('"').to_string();
                 if path.is_empty() || path.len() > 512 {
                     continue;
                 }
-                let key = path.to_ascii_lowercase();
-                if seen.contains(&key) {
+                if !seen.insert(path.to_ascii_lowercase()) {
                     continue;
                 }
-                seen.push(key);
-                cleaned.push(GpuApp {
-                    path,
-                    preference: app.preference.min(3),
-                });
+                cleaned_count += 1;
+                if cleaned.len() < 64 {
+                    cleaned.push(GpuApp {
+                        path,
+                        preference: app.preference,
+                    });
+                }
             }
-            if cleaned.len() > 64 {
+            // Count removals before the 64 cap, like the name lists
+            // above: comparing after truncation reported the capped
+            // entries a second time as blank/duplicate removals.
+            if cleaned_count > 64 {
                 fixed.push(format!(
-                    "gpu_apps had {} entries, kept the first 64",
-                    cleaned.len()
+                    "gpu_apps had {cleaned_count} entries, kept the first 64"
                 ));
-                cleaned.truncate(64);
             }
-            if cleaned.len() != before {
+            if cleaned_count != before {
                 fixed.push(format!(
                     "gpu_apps: removed {} blank, duplicate or over-long entr{}",
-                    before - cleaned.len(),
-                    if before - cleaned.len() == 1 {
+                    before - cleaned_count,
+                    if before - cleaned_count == 1 {
                         "y"
                     } else {
                         "ies"
                     }
                 ));
+            }
+            // A choice outside the four offered clamps to Default
+            // (3), named per kept app like every other correction:
+            // silently rewriting 99 to Default hid a config mistake
+            // behind a choice the user never made.
+            for app in cleaned.iter_mut() {
+                if app.preference > 3 {
+                    fixed.push(format!(
+                        "gpu_apps: '{}' preference {} outside safe range 0-3, set to 3",
+                        app.path, app.preference
+                    ));
+                    app.preference = 3;
+                }
             }
             self.gpu_apps = cleaned;
         }
@@ -4401,10 +4485,24 @@ impl Config {
             w.push("Maximum screen-off timer plugged in is longer than the Maximum sleep timer plugged in, so sleep will happen first.".into());
         }
         if self.efficient_dimmed_brightness_percent >= self.efficient_brightness {
-            w.push(format!(
-                "Efficient idle dim ({}%) is not below Efficient brightness on battery ({}%), so the dim is capped below it and saves little.",
-                self.efficient_dimmed_brightness_percent, self.efficient_brightness
-            ));
+            // The cap is 5 points below the battery level, floored
+            // at 10%: at the 10% floor the capped dim equals the
+            // normal level and saves nothing, which the warning
+            // must say instead of claiming a capped-below dim.
+            let capped = self
+                .efficient_dimmed_brightness_percent
+                .min(self.efficient_brightness.saturating_sub(5).max(10));
+            if capped >= self.efficient_brightness {
+                w.push(format!(
+                    "Efficient idle dim ({}%) is not below Efficient brightness on battery ({}%), and at that level the 10% dim floor equals it, so the idle dim changes nothing.",
+                    self.efficient_dimmed_brightness_percent, self.efficient_brightness
+                ));
+            } else {
+                w.push(format!(
+                    "Efficient idle dim ({}%) is not below Efficient brightness on battery ({}%), so the dim is capped below it and saves little.",
+                    self.efficient_dimmed_brightness_percent, self.efficient_brightness
+                ));
+            }
         }
         if self.maximum_standby_battery_minutes > 0
             && self.maximum_monitor_battery_minutes > self.maximum_standby_battery_minutes
@@ -4518,6 +4616,33 @@ impl Config {
                 }
             };
         }
+        // Paired fields (a newer per-source value derived from its
+        // older partner when absent): a paired field that is present
+        // but unusable is absent for derivation purposes. Leaving
+        // the generic default instead could invert the pair the
+        // user chose (Maximum 50 plugged in, battery defaulting to
+        // 80; Efficient 90 on battery, plugged in defaulting to
+        // 60), where deriving from the partner keeps the old
+        // table's relationship. The salvage note is reworded to
+        // name the derivation, not a default that is not in use.
+        let usable_u32 = |name: &str| {
+            table
+                .get(name)
+                .is_some_and(|v| v.clone().try_into::<u32>().is_ok())
+        };
+        let derive_note = |notes: &mut Vec<String>, paired: &str, source: &str| {
+            if table.get(paired).is_some() {
+                let old =
+                    format!("Setting '{paired}' had an unusable value; its default is in use.");
+                for note in notes.iter_mut() {
+                    if *note == old {
+                        *note = format!(
+                            "Setting '{paired}' had an unusable value; derived from '{source}' instead."
+                        );
+                    }
+                }
+            }
+        };
         field!("maximum_brightness", cfg.maximum_brightness);
         field!("maximum_brightness_battery", cfg.maximum_brightness_battery);
         field!(
@@ -4528,11 +4653,21 @@ impl Config {
         // Configs from before per-source brightness: derive the new
         // values exactly as the old table computed them, so an old
         // file changes nothing until the user moves a slider.
-        if table.get("maximum_brightness_battery").is_none() {
+        if !usable_u32("maximum_brightness_battery") {
             cfg.maximum_brightness_battery = cfg.maximum_brightness.clamp(10, 100).min(80);
+            derive_note(
+                &mut notes,
+                "maximum_brightness_battery",
+                "maximum_brightness",
+            );
         }
-        if table.get("efficient_brightness_plugged").is_none() {
+        if !usable_u32("efficient_brightness_plugged") {
             cfg.efficient_brightness_plugged = cfg.efficient_brightness.clamp(10, 100).max(60);
+            derive_note(
+                &mut notes,
+                "efficient_brightness_plugged",
+                "efficient_brightness",
+            );
         }
         field!("maximum_refresh_hz", cfg.maximum_refresh_hz);
         field!("efficient_refresh_hz", cfg.efficient_refresh_hz);
@@ -4552,13 +4687,23 @@ impl Config {
         // (battery timer, floored at 30 sleep / 10 screen), with the
         // battery value clamped first so no extra correction notes
         // appear, so an old file changes nothing until a slider moves.
-        if table.get("efficient_standby_plugged_minutes").is_none() {
+        if !usable_u32("efficient_standby_plugged_minutes") {
             cfg.efficient_standby_plugged_minutes =
                 cfg.efficient_standby_minutes.clamp(1, 240).max(30);
+            derive_note(
+                &mut notes,
+                "efficient_standby_plugged_minutes",
+                "efficient_standby_minutes",
+            );
         }
-        if table.get("efficient_monitor_plugged_minutes").is_none() {
+        if !usable_u32("efficient_monitor_plugged_minutes") {
             cfg.efficient_monitor_plugged_minutes =
                 cfg.efficient_monitor_minutes.clamp(1, 120).max(10);
+            derive_note(
+                &mut notes,
+                "efficient_monitor_plugged_minutes",
+                "efficient_monitor_minutes",
+            );
         }
         field!("maximum_standby_minutes", cfg.maximum_standby_minutes);
         field!("maximum_monitor_minutes", cfg.maximum_monitor_minutes);
@@ -4730,7 +4875,13 @@ pub type SnapshotEntry = (String, String, String, Option<RegVal>);
 /// is data on disk, not a trusted instruction: rollback must never
 /// write a value name this app never wrote, in a hive it never wrote
 /// it in. Kind is the value type class the app writes ("dword",
-/// "string", "binary"); the captured old value must match that class.
+/// "string", "binary"), kept as documentation of the write plan: the
+/// captured old value need not match it. A value another tool (or the
+/// user) left in the wrong type is captured exactly as found, and
+/// rollback must restore that exact type, so rejecting it here made
+/// the app refuse its own snapshot and lose rollback. Safety comes
+/// from the target allowlist plus the per-type size caps in
+/// `validate_snapshot`, which bound every captured type alike.
 const SNAPSHOT_VALUE_ALLOWLIST: &[(&str, &str, &str, &str)] = &[
     // Legacy values (older versions wrote these; kept restorable).
     (
@@ -5010,24 +5161,20 @@ pub fn validate_snapshot(
             return Err("snapshot holds a duplicate registry target".into());
         }
         seen.push(target);
-        let kind_ok = |kind: &str| {
-            matches!(
-                (kind, old),
-                (_, None)
-                    | ("dword", Some(RegVal::Dword(_)) | Some(RegVal::Qword(_)))
-                    | ("string", Some(RegVal::Str(_)) | Some(RegVal::ExpandStr(_)))
-                    | ("binary", Some(RegVal::Binary(_)))
-            )
-        };
-        let exact = SNAPSHOT_VALUE_ALLOWLIST.iter().any(|(h, k, v, kind)| {
+        // Any captured type is accepted for an allowlisted target:
+        // the pre-existing value may have been left in a type this
+        // app never writes (a string where a DWORD belongs, a DWORD
+        // GPU pin, a multi-string), and the snapshot captured it
+        // exactly so rollback can restore it exactly. The size caps
+        // below still bound each type.
+        let exact = SNAPSHOT_VALUE_ALLOWLIST.iter().any(|(h, k, v, _kind)| {
             hive.eq_ignore_ascii_case(h)
                 && key.eq_ignore_ascii_case(k)
                 && value.eq_ignore_ascii_case(v)
-                && kind_ok(kind)
         });
         // GPU pins: HKCU or the signed-in user's HKU\\<SID> hive,
         // value is an exe path or the shared
-        // DirectX global settings string, string values only.
+        // DirectX global settings string.
         let gpu_hive_ok = hive.eq_ignore_ascii_case("HKCU")
             || (hive
                 .get(..4)
@@ -5036,10 +5183,9 @@ pub fn validate_snapshot(
         let gpu_pin = gpu_hive_ok
             && key.eq_ignore_ascii_case(GPU_PREF_KEY)
             && (value.to_ascii_lowercase().ends_with(".exe")
-                || value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE))
-            && kind_ok("string");
+                || value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE));
         // Startup approval: either hive, Run/Run32 approval keys,
-        // app-name values, binary approval blobs only.
+        // app-name values.
         let startup = (hive.eq_ignore_ascii_case("HKCU") || hive.eq_ignore_ascii_case("HKLM"))
             && (key.eq_ignore_ascii_case(
                 r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
@@ -5047,8 +5193,7 @@ pub fn validate_snapshot(
                 r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
             ))
             && value.len() <= 128
-            && !value.contains('\\')
-            && kind_ok("binary");
+            && !value.contains('\\');
         if !exact && !gpu_pin && !startup {
             return Err(format!(
                 "snapshot registry target '{hive} {key}\\{value}' is not one this app writes"
@@ -7303,6 +7448,11 @@ pub struct Report {
     /// Overlay values that could not be mirrored or read back as written.
     #[serde(default)]
     pub overlay_mismatches: usize,
+    /// Apply stopped before activation: the previously working mode
+    /// was left untouched, so the headline must never tell the user
+    /// to roll back (that would destroy the working mode).
+    #[serde(default)]
+    pub aborted_pre_activation: bool,
 }
 
 impl Report {
@@ -7417,6 +7567,7 @@ impl Report {
             && self.registry_mismatches == 0
             && self.overlay_mismatches == 0
             && !self.rolled_back
+            && !self.aborted_pre_activation
             && self.rollback_error.is_none()
     }
     pub fn headline(&self) -> String {
@@ -7425,6 +7576,12 @@ impl Report {
         } else if self.rolled_back {
             format!(
                 "{} FAILED and rolled back. Failed: {}.",
+                self.mode,
+                self.failed_step_names().join(", ")
+            )
+        } else if self.aborted_pre_activation {
+            format!(
+                "{} stopped before activation; the current mode was kept. Failed: {}. Do not roll back.",
                 self.mode,
                 self.failed_step_names().join(", ")
             )
@@ -10152,7 +10309,9 @@ pub fn gpu_loads_from_instances(
             let hi = parts.next()?.strip_prefix("0x")?;
             let lo = parts.next()?.strip_prefix("0x")?;
             Some((
-                i32::from_str_radix(hi, 16).ok()?,
+                // Same signed-HighPart bit pattern as
+                // parse_gpu_engine_instance: 0xFFFFFFFF is -1.
+                u32::from_str_radix(hi, 16).ok()? as i32,
                 u32::from_str_radix(lo, 16).ok()?,
             ))
         });
@@ -11939,13 +12098,18 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
             true,
         ));
         if !max {
+            // At the 10% brightness floor the capped dim equals the
+            // normal level: name that, never claim a dim.
+            let dimmed = cfg
+                .efficient_dimmed_brightness_percent
+                .min(cfg.efficient_brightness.saturating_sub(5).max(10));
             rows.push(plan_row(
                 "Idle dim",
-                format!(
-                    "Dims to {}% on battery",
-                    cfg.efficient_dimmed_brightness_percent
-                        .min(cfg.efficient_brightness.saturating_sub(5).max(10))
-                ),
+                if dimmed >= cfg.efficient_brightness {
+                    format!("At {}% floor, no dimming", cfg.efficient_brightness)
+                } else {
+                    format!("Dims to {dimmed}% on battery")
+                },
                 true,
             ));
         }
@@ -11999,7 +12163,16 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
             if max {
                 "Games on discrete GPU".into()
             } else if hw.has_hybrid_graphics() {
-                "Browsers integrated, games discrete".into()
+                // Smart (the default) is the system default plugged
+                // in and integrated on battery (browser_gpu_pref);
+                // only an explicit Discrete-in-Maximum or Integrated
+                // choice pins browsers integrated in Efficient on
+                // both sources. The note names the Smart split.
+                if matches!(cfg.browser_gpu_preference, 1 | 2) {
+                    "Browsers integrated, games discrete".into()
+                } else {
+                    "Browsers default AC, integrated DC, games discrete".into()
+                }
             } else {
                 "Games discrete, browsers default".into()
             },
@@ -12009,12 +12182,17 @@ pub fn mode_plan(hw: &Hardware, cfg: &Config, mode: Mode) -> Vec<PlanRow> {
         rows.push(plan_row("GPU per app", "Only one GPU here".into(), false));
     }
     if cfg.apply_browser_policies {
+        // Edge sleeping tabs stay enabled in both modes in the
+        // registry plan (2 h timeout in Maximum, 5 min in
+        // Efficient); only the other saver policies turn off in
+        // Maximum. "May" because no Edge policy is written when
+        // Edge is absent, which this row cannot see.
         rows.push(plan_row(
             "Browser savers",
             if max {
-                "Saver policies off".into()
+                "Savers off; Edge tabs may sleep 2h".into()
             } else {
-                "Tab sleeping saver on".into()
+                "Savers on; Edge tabs may sleep 5m".into()
             },
             true,
         ));
@@ -14045,6 +14223,90 @@ mod tests {
     }
 
     #[test]
+    fn squirrel_unc_paths_keep_their_server_share_root() {
+        // The UNC prefix is part of the root: resolving
+        // \\server\share\Discord\Update.exe must list and return
+        // paths under \\server\share, never the relative
+        // server\share. Three or more leading separators are the
+        // same UNC root and normalize to exactly two.
+        assert_eq!(
+            normalize_windows_path(r"\\server\share\Discord\Update.exe"),
+            r"\\server\share\Discord\Update.exe"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\\server\share\Discord\Update.exe"),
+            r"\\server\share\Discord\Update.exe"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\\\server\\share\Discord\Update.exe"),
+            r"\\server\share\Discord\Update.exe"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\Apps\Editor.exe"),
+            r"\Apps\Editor.exe"
+        );
+        let dirs = |dir: &str| -> Vec<String> {
+            match dir {
+                r"\\server\share\Discord" => vec!["app-1.0.9".into(), "app-1.0.10".into()],
+                r"\\server\share\Discord\app-1.0.10" => vec!["Discord.exe".into()],
+                _ => Vec::new(),
+            }
+        };
+        let exists = |p: &str| p == r"\\server\share\Discord\app-1.0.10\Discord.exe";
+        for picked in [
+            r"\\server\share\Discord\Update.exe",
+            r"\\\server\share\Discord\Update.exe",
+            r"\\server\share\Discord\app-1.0.9\Discord.exe",
+        ] {
+            assert_eq!(
+                squirrel_resolve(picked, &exists, &dirs).as_deref(),
+                Some(r"\\server\share\Discord\app-1.0.10\Discord.exe"),
+                "{picked}"
+            );
+        }
+        // Claim keys keep the UNC root too, and collide across the
+        // launcher / versioned spellings without colliding with a
+        // local relative path of the same tail.
+        let user = gpu_app_claim_keys(r"\\server\share\Discord\Update.exe");
+        let found = gpu_app_claim_keys(r"\\SERVER\share\discord\app-1.0.10\Discord.exe");
+        assert!(found.iter().any(|k| user.contains(k)), "{user:?} {found:?}");
+        let local = gpu_app_claim_keys(r"server\share\Discord\Update.exe");
+        assert!(
+            !local.iter().any(|k| user.contains(k)),
+            "{user:?} {local:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_app_prefilter_exact_only_for_plain_paths() {
+        // Plain path: one full-path claim key, so a match needs
+        // the same file name and the name prefilter is exact.
+        assert!(gpu_app_prefilter_exact(r"C:\Apps\Editor.exe"));
+        // Launcher and version-folder identities carry the bare
+        // root key, which matches differently named exes under
+        // the same root: the prefilter would miss them, so they
+        // must keep the full scan.
+        assert!(!gpu_app_prefilter_exact(
+            r"C:\Users\x\AppData\Local\Discord\Update.exe"
+        ));
+        assert!(!gpu_app_prefilter_exact(
+            r"C:\Users\x\AppData\Local\Discord\Squirrel.exe"
+        ));
+        let versioned = r"C:\Users\x\AppData\Local\Discord\app-1.0.10\Discord.exe";
+        assert!(!gpu_app_prefilter_exact(versioned));
+        let mine = gpu_app_claim_keys(versioned);
+        for other in [
+            r"C:\Users\x\AppData\Local\Discord\Squirrel.exe",
+            r"C:\Users\x\AppData\Local\Discord\app-1.0.11\Renamed.exe",
+        ] {
+            assert!(
+                gpu_app_claim_keys(other).iter().any(|k| mine.contains(k)),
+                "{other} must claim-match {versioned} despite the different name"
+            );
+        }
+    }
+
+    #[test]
     fn gpu_pref_merge_hives_verdict_and_switch() {
         // Sibling tokens survive a preference write, in order.
         assert_eq!(
@@ -14148,6 +14410,52 @@ mod tests {
         );
         assert_eq!(chromium_gpu_switch("Editor.exe", false, 2), None);
         assert_eq!(chromium_gpu_switch("Discord.exe", true, 0), None);
+    }
+
+    #[test]
+    fn luid_high_part_with_high_bit_parses_as_signed() {
+        // PDH prints the signed HighPart as unsigned hex:
+        // 0xFFFFFFFF is the display LUID (-1, lo), not a parse
+        // failure that drops the instance from both readers.
+        assert_eq!(
+            parse_gpu_engine_instance("pid_42_luid_0xFFFFFFFF_0x00002222_phys_0_eng_0_engtype_3D"),
+            Some((42, (-1, 0x2222)))
+        );
+        assert_eq!(
+            parse_gpu_engine_instance("pid_42_luid_0x80000000_0x00002222_phys_0_eng_0_engtype_3D"),
+            Some((42, (i32::MIN, 0x2222)))
+        );
+        let display = [(-1, 0x1111)];
+        assert_eq!(
+            app_gpu_verdict(
+                &[42],
+                &[(
+                    "pid_42_luid_0xFFFFFFFF_0x00001111_phys_0_eng_0_engtype_3D".into(),
+                    30.0,
+                )],
+                Some(&display),
+                Some(false),
+            ),
+            AppGpuVerdict::Integrated
+        );
+        // The load split reader agrees: the high-bit instance lands
+        // in the display slot, not in busiest-only unassigned.
+        let (display_load, other_load, busiest) = gpu_loads_from_instances(
+            &[
+                (
+                    "pid_1_luid_0xFFFFFFFF_0x00001111_phys_0_eng_0_engtype_3D".into(),
+                    30.0,
+                ),
+                (
+                    "pid_2_luid_0x00000000_0x00002222_phys_0_eng_0_engtype_3D".into(),
+                    10.0,
+                ),
+            ],
+            Some(&display),
+        );
+        assert_eq!(display_load, Some(30.0));
+        assert_eq!(other_load, Some(10.0));
+        assert_eq!(busiest, Some(30.0));
     }
 
     #[test]
@@ -19371,6 +19679,117 @@ mod tests {
     }
 
     #[test]
+    fn mode_plan_browser_and_dim_notes_match_the_code() {
+        let hw = Hardware {
+            manufacturer: "Micro-Star International Co., Ltd.".into(),
+            model: "Laptop 15".into(),
+            gpus: vec![
+                "Intel(R) Iris(R) Xe Graphics".into(),
+                "NVIDIA GeForce RTX 4070 Ti Laptop GPU".into(),
+            ],
+            display_rates_hz: vec![60, 240],
+            chassis_kind: ChassisKind::Laptop,
+            has_battery: true,
+            ..Default::default()
+        };
+        let note = |cfg: &Config, mode: Mode, setting: &str| {
+            mode_plan(&hw, cfg, mode)
+                .into_iter()
+                .find(|r| r.setting == setting)
+                .unwrap()
+                .note
+        };
+        // Smart (default) in Efficient: system default plugged in,
+        // integrated on battery. The plan must not claim browsers
+        // are simply integrated.
+        let cfg = Config::default();
+        assert_eq!(cfg.browser_gpu_preference, 0);
+        assert_eq!(
+            note(&cfg, Mode::Efficient, "GPU per app"),
+            "Browsers default AC, integrated DC, games discrete"
+        );
+        // An explicit choice does pin browsers integrated in
+        // Efficient on both sources, and the note says so.
+        for pref in [1, 2] {
+            let cfg = Config {
+                browser_gpu_preference: pref,
+                ..Default::default()
+            };
+            assert_eq!(
+                note(&cfg, Mode::Efficient, "GPU per app"),
+                "Browsers integrated, games discrete",
+                "pref {pref}"
+            );
+        }
+        // Edge sleeping tabs stay on in both modes (2 h / 5 min
+        // timeout in the registry plan), so Maximum never claims
+        // every saver policy is off.
+        assert_eq!(
+            note(&cfg, Mode::Maximum, "Browser savers"),
+            "Savers off; Edge tabs may sleep 2h"
+        );
+        assert_eq!(
+            note(&cfg, Mode::Efficient, "Browser savers"),
+            "Savers on; Edge tabs may sleep 5m"
+        );
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            for row in mode_plan(&hw, &cfg, mode) {
+                assert!(
+                    row.note.split_whitespace().count() <= 8,
+                    "{}: {}",
+                    row.setting,
+                    row.note
+                );
+            }
+        }
+        // Dim floor: at a 10% Efficient battery level the capped
+        // dim equals it. The table, the plan note and the warning
+        // all say that instead of claiming a dim below it.
+        let cfg = Config {
+            efficient_brightness: 10,
+            ..Default::default()
+        };
+        let dim = power_settings(Mode::Efficient, &cfg)
+            .into_iter()
+            .find(|x| x.name == "Dimmed brightness %")
+            .unwrap();
+        assert_eq!(dim.dc, 10);
+        assert!(
+            dim.why.contains("at or below") && dim.why.contains("equals it"),
+            "{}",
+            dim.why
+        );
+        assert_eq!(
+            note(&cfg, Mode::Efficient, "Idle dim"),
+            "At 10% floor, no dimming"
+        );
+        assert!(
+            cfg.warnings()
+                .iter()
+                .any(|w| w.contains("idle dim") && w.contains("changes nothing")),
+            "{:?}",
+            cfg.warnings()
+        );
+        // Above the floor the dim really is below, and says so.
+        let cfg = Config {
+            efficient_brightness: 30,
+            efficient_dimmed_brightness_percent: 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&cfg, Mode::Efficient, "Idle dim"),
+            "Dims to 25% on battery"
+        );
+        assert!(
+            cfg.warnings()
+                .iter()
+                .any(|w| w.contains("idle dim") && w.contains("capped below it")),
+            "{:?}",
+            cfg.warnings()
+        );
+    }
+
+    #[test]
     fn plan_chips_collapse_duplicates_and_mark_active() {
         let plans: Vec<String> = [
             "Balanced",
@@ -19573,6 +19992,133 @@ mod tests {
     }
 
     #[test]
+    fn config_paired_fields_derive_when_present_but_unusable() {
+        // A paired field present with an unusable value derives
+        // from its partner, exactly as when absent, instead of
+        // keeping a generic default that inverts the chosen pair.
+        let (cfg, notes) = Config::from_toml(
+            "maximum_brightness = 50\nmaximum_brightness_battery = \"bright\"\n\
+             efficient_brightness = 90\nefficient_brightness_plugged = -5\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.maximum_brightness_battery, 50);
+        assert_eq!(cfg.efficient_brightness_plugged, 90);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("maximum_brightness_battery")
+                    && n.contains("derived from 'maximum_brightness'")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("efficient_brightness_plugged")
+                    && n.contains("derived from 'efficient_brightness'")),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("its default is in use")),
+            "{notes:?}"
+        );
+        // The Efficient timer pairs derive the same way.
+        let (cfg, notes) = Config::from_toml(
+            "efficient_standby_minutes = 60\nefficient_standby_plugged_minutes = \"soon\"\n\
+             efficient_monitor_minutes = 20\nefficient_monitor_plugged_minutes = 1.5\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.efficient_standby_plugged_minutes, 60);
+        assert_eq!(cfg.efficient_monitor_plugged_minutes, 20);
+        assert!(
+            notes.iter().filter(|n| n.contains("derived from")).count() == 2,
+            "{notes:?}"
+        );
+        // A usable paired value is still the user's word, and an
+        // absent one still derives silently.
+        let (cfg, notes) =
+            Config::from_toml("maximum_brightness = 50\nmaximum_brightness_battery = 70\n")
+                .unwrap();
+        assert_eq!(cfg.maximum_brightness_battery, 70);
+        assert!(notes.is_empty(), "{notes:?}");
+        let (cfg, notes) = Config::from_toml("maximum_brightness = 50\n").unwrap();
+        assert_eq!(cfg.maximum_brightness_battery, 50);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn gpu_apps_preference_clamp_is_named_and_cap_reports_once() {
+        // Preference 99 clamps to Default (3) with a note naming
+        // the app, never silently.
+        let mut cfg = Config {
+            gpu_apps: vec![GpuApp {
+                path: r"C:\Apps\Editor.exe".into(),
+                preference: 99,
+            }],
+            ..Default::default()
+        };
+        let notes = cfg.validate();
+        assert_eq!(cfg.gpu_apps[0].preference, 3);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(r"C:\Apps\Editor.exe") && n.contains("99")),
+            "{notes:?}"
+        );
+        // Over the 64 cap with no blank/duplicate entries: the cap
+        // is reported once, not again as phantom removals.
+        let mut cfg = Config {
+            gpu_apps: (0..70)
+                .map(|i| GpuApp {
+                    path: format!(r"C:\Apps\App{i}.exe"),
+                    preference: 0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let notes = cfg.validate();
+        assert_eq!(cfg.gpu_apps.len(), 64);
+        assert_eq!(
+            notes.iter().filter(|n| n.contains("gpu_apps")).count(),
+            1,
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("had 70 entries, kept the first 64")),
+            "{notes:?}"
+        );
+        // Real removals beside the cap still count only themselves.
+        let mut cfg = Config {
+            gpu_apps: (0..70)
+                .map(|i| GpuApp {
+                    path: format!(r"C:\Apps\App{i}.exe"),
+                    preference: 0,
+                })
+                .chain([
+                    GpuApp {
+                        path: r"c:\apps\app0.exe".into(),
+                        preference: 0,
+                    },
+                    GpuApp {
+                        path: "  ".into(),
+                        preference: 0,
+                    },
+                ])
+                .collect(),
+            ..Default::default()
+        };
+        let notes = cfg.validate();
+        assert_eq!(cfg.gpu_apps.len(), 64);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("removed 2 blank, duplicate or over-long entries")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
     fn snapshot_validation_accepts_own_and_rejects_foreign() {
         let entry = (
             "HKCU".to_string(),
@@ -19640,6 +20186,89 @@ mod tests {
             assert!(
                 validate_snapshot(label, prev, created, &[], &entries, hz).is_err(),
                 "{label} {prev} {created} {hz}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_validation_accepts_wrong_type_captures_on_own_targets() {
+        // A pre-existing value left in a type this app never writes
+        // is captured exactly and must validate, or the app rejects
+        // its own snapshot and rollback is lost. Every allowlist
+        // class: exact, GPU pin and startup approval.
+        let entries: Vec<SnapshotEntry> = vec![
+            (
+                "HKCU".into(),
+                r"Software\Microsoft\GameBar".into(),
+                "AutoGameModeEnabled".into(),
+                Some(RegVal::Str("1".into())),
+            ),
+            (
+                "HKCU".into(),
+                r"Control Panel\Desktop".into(),
+                "MenuShowDelay".into(),
+                Some(RegVal::Dword(400)),
+            ),
+            (
+                "HKCU".into(),
+                GPU_PREF_KEY.into(),
+                r"C:\Apps\Editor.exe".into(),
+                Some(RegVal::Dword(2)),
+            ),
+            (
+                "HKCU".into(),
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run".into(),
+                "ExampleApp".into(),
+                Some(RegVal::Str("on".into())),
+            ),
+            (
+                "HKLM".into(),
+                r"SOFTWARE\Policies\Google\Chrome".into(),
+                "HighEfficiencyModeEnabled".into(),
+                Some(RegVal::MultiStr(vec!["1".into()])),
+            ),
+            (
+                "HKLM".into(),
+                r"SOFTWARE\Policies\Microsoft\Edge".into(),
+                "SleepingTabsEnabled".into(),
+                Some(RegVal::Binary(vec![1, 0])),
+            ),
+        ];
+        validate_snapshot("Maximum", BALANCED_GUID, "", &[], &entries, 60)
+            .unwrap_or_else(|e| panic!("wrong-type own capture rejected: {e}"));
+        // The per-type size caps still bound a wrong-type capture,
+        // and a foreign target stays foreign whatever its type.
+        for bad in [
+            (
+                "HKCU".to_string(),
+                r"Software\Microsoft\GameBar".to_string(),
+                "AutoGameModeEnabled".to_string(),
+                Some(RegVal::Binary(vec![0; 65])),
+            ),
+            (
+                "HKCU".to_string(),
+                r"Software\Microsoft\GameBar".to_string(),
+                "AutoGameModeEnabled".to_string(),
+                Some(RegVal::Str("x".repeat(1025))),
+            ),
+            (
+                "HKLM".to_string(),
+                r"SYSTEM\CurrentControlSet\Services\Example".to_string(),
+                "Start".to_string(),
+                Some(RegVal::Str("2".into())),
+            ),
+        ] {
+            assert!(
+                validate_snapshot(
+                    "Maximum",
+                    BALANCED_GUID,
+                    "",
+                    &[],
+                    std::slice::from_ref(&bad),
+                    60,
+                )
+                .is_err(),
+                "{bad:?}"
             );
         }
     }
@@ -20137,6 +20766,69 @@ mod tests {
         r.verify_checked = 26;
         r.verify_ok = 26;
         assert!(r.fully_verified());
+    }
+
+    #[test]
+    fn pre_activation_abort_headline_never_says_roll_back() {
+        let r = Report {
+            mode: "Efficient".into(),
+            plan_guid: "11111111-1111-1111-1111-111111111111".into(),
+            aborted_pre_activation: true,
+            steps: vec![Step {
+                name: "Activate plan".into(),
+                ok: false,
+                detail: "error 5".into(),
+                summary: false,
+            }],
+            ..Default::default()
+        };
+        let headline = r.headline();
+        assert!(headline.contains("current mode was kept"), "{headline}");
+        assert!(headline.contains("Do not roll back"), "{headline}");
+        assert!(!headline.contains("Roll back to restore"), "{headline}");
+        assert!(!r.fully_verified());
+    }
+
+    #[test]
+    fn gpu_sibling_only_change_is_not_a_manual_preference_change() {
+        // Auto HDR toggled after apply: preference token still ours,
+        // snapshot restores original preference, keeps new sibling.
+        let snap = gpu_original_to_snapshot(
+            Some("GpuPreference=1;"),
+            Some("GpuPreference=2;"),
+            Some("GpuPreference=2;AutoHDREnable=1;"),
+        );
+        assert_eq!(snap.as_deref(), Some("GpuPreference=1;AutoHDREnable=1;"));
+        // Original absent: strip only the token, sibling stays.
+        let snap = gpu_original_to_snapshot(
+            None,
+            Some("GpuPreference=2;"),
+            Some("AutoHDREnable=1;GpuPreference=2;"),
+        );
+        assert_eq!(snap.as_deref(), Some("AutoHDREnable=1;"));
+        // Real manual preference change still wins whole.
+        let snap = gpu_original_to_snapshot(
+            Some("GpuPreference=1;"),
+            Some("GpuPreference=2;"),
+            Some("GpuPreference=0;AutoHDREnable=1;"),
+        );
+        assert_eq!(snap.as_deref(), Some("GpuPreference=0;AutoHDREnable=1;"));
+    }
+
+    #[test]
+    fn huge_config_lists_dedup_without_quadratic_blowup() {
+        let mut cfg = Config {
+            useful_startup_apps: (0..50_000).map(|i| format!("app{i}")).collect(),
+            ..Default::default()
+        };
+        cfg.useful_startup_apps
+            .extend((0..50_000).map(|i| format!("APP{i}")));
+        let fixed = cfg.validate();
+        assert_eq!(cfg.useful_startup_apps.len(), 64);
+        assert!(
+            fixed.iter().any(|f| f.contains("had 50000 entries")),
+            "{fixed:?}"
+        );
     }
 
     #[test]

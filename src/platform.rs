@@ -248,6 +248,37 @@ pub fn cleanup_stale_atomic_temps(dir: &std::path::Path) -> usize {
     removed
 }
 
+/// Consume a rolled-back backup: snapshot first, pointer second.
+/// The old order deleted the pointer first, so a locked snapshot
+/// was stranded unreachable while the error claimed the backup
+/// was kept for a retry that could never find it. Now a snapshot
+/// that cannot be removed leaves the pointer untouched, so the
+/// backup stays reachable and the retry the message promises is
+/// real (Err). Once the snapshot is gone the backup is consumed
+/// whatever happens to the pointer: a pointer that cannot be
+/// removed is a stray file the next apply overwrites, reported
+/// as a warning (Ok(Some(..))), never as a kept backup.
+#[cfg(any(windows, test))]
+fn consume_backup_snapshot(
+    snap_path: &std::path::Path,
+    pointer: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    if snap_path.exists() {
+        std::fs::remove_file(snap_path)
+            .map_err(|e| format!("backup snapshot could not be removed ({e})"))?;
+    }
+    if let Some(pointer) = pointer {
+        if pointer.exists() {
+            if let Err(e) = std::fs::remove_file(pointer) {
+                return Ok(Some(format!(
+                    "the backup is consumed, but its pointer file could not be removed ({e}); the next apply overwrites it"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Transient Windows publish failures worth a short bounded retry: an
 /// antivirus or indexer briefly holding the file open reports sharing
 /// violation (32) or access denied (5), and one instant failure used
@@ -306,6 +337,19 @@ fn publish_file(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), Str
     Ok(())
 }
 
+/// Preservation copy that survives a power cut: plain `fs::copy`
+/// can sit in cache while the synced replacement of the original
+/// is already durable, losing the only backup exactly when it is
+/// needed. Copy, then flush the destination to disk.
+fn copy_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<u64> {
+    let copied = std::fs::copy(from, to)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(to)?
+        .sync_all()?;
+    Ok(copied)
+}
+
 /// Load config with self-healing. A missing file gets defaults written.
 /// A broken file is backed up to .bad first; if that backup fails the
 /// original is left untouched. Other read errors never overwrite the file.
@@ -335,7 +379,7 @@ pub fn load_config() -> (Config, Vec<String>) {
             }
             Err(e) => {
                 let bad = unique_bad_path(&path);
-                match std::fs::copy(&path, &bad) {
+                match copy_synced(&path, &bad) {
                     Ok(_) => {
                         let cfg = Config::default();
                         match write_atomic(&path, &cfg.to_toml()) {
@@ -364,6 +408,34 @@ pub fn load_config() -> (Config, Vec<String>) {
                 }
             }
         },
+        // Invalid UTF-8 is corruption, not a transient read error:
+        // heal it like a parse failure, or every later save aborts
+        // forever on the unreadable file.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let bad = unique_bad_path(&path);
+            match copy_synced(&path, &bad) {
+                Ok(_) => {
+                    let cfg = Config::default();
+                    match write_atomic(&path, &cfg.to_toml()) {
+                        Ok(()) => notes.push(format!(
+                            "Config was not valid text ({e}). Backed up to {} and defaults restored.",
+                            bad.display()
+                        )),
+                        Err(w) => notes.push(format!(
+                            "Config was not valid text ({e}). Backed up to {}, but writing defaults failed: {w}",
+                            bad.display()
+                        )),
+                    }
+                    (cfg, notes)
+                }
+                Err(copy_err) => {
+                    notes.push(format!(
+                        "Config was not valid text ({e}) and backing it up failed ({copy_err}). Original file left untouched; defaults are in use for this session."
+                    ));
+                    (Config::default(), notes)
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = Config::default();
             match write_atomic(&path, &cfg.to_toml()) {
@@ -403,7 +475,7 @@ fn unique_bad_path(path: &std::path::Path) -> PathBuf {
         }
     }
     // All 999 numbered slots are taken: returning `first` here would
-    // let the caller's `fs::copy` silently overwrite the oldest
+    // let the caller's copy silently overwrite the oldest
     // broken-config backup — the one thing this function promises
     // never to do. Fall back to a pid + timestamp + counter name
     // that cannot collide with any numbered slot.
@@ -434,7 +506,7 @@ fn unique_bak_path(path: &std::path::Path) -> PathBuf {
         }
     }
     // All 999 numbered slots are taken: returning `first` here would
-    // let the caller's `fs::copy` silently overwrite the oldest
+    // let the caller's copy silently overwrite the oldest
     // reset backup — the one thing this function promises never to
     // do. Fall back to a pid + timestamp + counter name that cannot
     // collide with any numbered slot.
@@ -465,7 +537,7 @@ pub fn backup_config_file(path: &std::path::Path) -> Result<Option<PathBuf>, Str
     match std::fs::metadata(path) {
         Ok(_) => {
             let bak = unique_bak_path(path);
-            std::fs::copy(path, &bak).map_err(|e| {
+            copy_synced(path, &bak).map_err(|e| {
                 format!(
                     "Could not back up {} to {} ({e}); reset aborted, original untouched.",
                     path.display(),
@@ -491,7 +563,7 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
     // unread instead of read fully into memory.
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
         let bad = unique_bad_path(&path);
-        std::fs::copy(&path, &bad).map_err(|e| {
+        copy_synced(&path, &bad).map_err(|e| {
             format!(
                 "Existing config is implausibly large and backing it up to {} failed ({e}); save aborted, original untouched.",
                 bad.display()
@@ -503,7 +575,7 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         Ok(text) => {
             if Config::from_toml(&text).is_err() {
                 let bad = unique_bad_path(&path);
-                std::fs::copy(&path, &bad).map_err(|e| {
+                copy_synced(&path, &bad).map_err(|e| {
                     format!(
                         "Existing config is broken and backing it up to {} failed ({e}); save aborted, original untouched.",
                         bad.display()
@@ -512,6 +584,15 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let bad = unique_bad_path(&path);
+            copy_synced(&path, &bad).map_err(|copy_err| {
+                format!(
+                    "Existing config is not valid text and backing it up to {} failed ({copy_err}); save aborted, original untouched.",
+                    bad.display()
+                )
+            })?;
+        }
         Err(e) => {
             return Err(format!(
                 "Existing config could not be read ({e}); save aborted, original untouched."
@@ -667,7 +748,7 @@ fn unique_sibling_bad(path: &std::path::Path) -> PathBuf {
         }
     }
     // All 999 numbered slots are taken: returning `first` here would
-    // let the caller's `fs::copy` silently overwrite the oldest
+    // let the caller's copy silently overwrite the oldest
     // broken-state backup — the same promise run 11 fixed for the
     // config path. Fall back to a pid + timestamp + counter name
     // that cannot collide with any numbered slot.
@@ -714,6 +795,29 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Invalid UTF-8 is corruption: back it up and heal,
+            // never dead-end every later save.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let bad_path = unique_sibling_bad(&path);
+                match copy_synced(&path, &bad_path) {
+                    Ok(_) => {
+                        if heal_target.is_none() {
+                            heal_target = Some(path.clone());
+                        }
+                        notes.push(format!(
+                            "Saved state at {} was not valid text; backed up to {} and left in place while any older copy is tried.",
+                            path.display(),
+                            bad_path.display()
+                        ));
+                    }
+                    Err(copy_err) => notes.push(format!(
+                        "Saved state at {} was not valid text and backing it up to {} failed ({copy_err}); original left untouched.",
+                        path.display(),
+                        bad_path.display()
+                    )),
+                }
+                continue;
+            }
             Err(e) => {
                 notes.push(format!(
                     "Saved state at {} could not be read ({e}); file left untouched.",
@@ -741,7 +845,7 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
             }
             Some((state, bad)) => {
                 let bad_path = unique_sibling_bad(&path);
-                match std::fs::copy(&path, &bad_path) {
+                match copy_synced(&path, &bad_path) {
                     Ok(_) => {
                         let healed = serde_json::to_string_pretty(&state)
                             .map_err(|e| e.to_string())
@@ -783,7 +887,7 @@ fn load_state_from(dirs: &[PathBuf]) -> (AppState, Vec<String>) {
             }
             None => {
                 let bad_path = unique_sibling_bad(&path);
-                match std::fs::copy(&path, &bad_path) {
+                match copy_synced(&path, &bad_path) {
                     Ok(_) => {
                         // Heal after any older copy is tried, or a
                         // new .bad copy piles up every launch.
@@ -836,7 +940,7 @@ pub fn save_state(state: &AppState) -> Result<(), String> {
 fn save_state_to(path: &std::path::Path, state: &AppState) -> Result<(), String> {
     if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
         let bad = unique_sibling_bad(path);
-        std::fs::copy(path, &bad).map_err(|e| {
+        copy_synced(path, &bad).map_err(|e| {
             format!(
                 "Existing saved state is implausibly large and backing it up to {} failed ({e}); save aborted, original untouched.",
                 bad.display()
@@ -847,7 +951,7 @@ fn save_state_to(path: &std::path::Path, state: &AppState) -> Result<(), String>
             Some(text) => {
                 if parse_state(&text).is_none_or(|(_, bad)| !bad.is_empty()) {
                     let bad = unique_sibling_bad(path);
-                    std::fs::copy(path, &bad).map_err(|e| {
+                    copy_synced(path, &bad).map_err(|e| {
                         format!(
                             "Existing saved state is broken and backing it up to {} failed ({e}); save aborted, original untouched.",
                             bad.display()
@@ -857,10 +961,25 @@ fn save_state_to(path: &std::path::Path, state: &AppState) -> Result<(), String>
             }
             None if !path.exists() => {}
             None => {
-                return Err(
-                    "Existing saved state could not be read; save aborted, original untouched."
-                        .into(),
-                );
+                // Invalid UTF-8 is corruption that heals (backed up
+                // first); a genuine read failure still aborts.
+                let invalid_utf8 = std::fs::read(path)
+                    .map(|bytes| String::from_utf8(bytes).is_err())
+                    .unwrap_or(false);
+                if invalid_utf8 {
+                    let bad = unique_sibling_bad(path);
+                    copy_synced(path, &bad).map_err(|e| {
+                        format!(
+                            "Existing saved state is not valid text and backing it up to {} failed ({e}); save aborted, original untouched.",
+                            bad.display()
+                        )
+                    })?;
+                } else {
+                    return Err(
+                        "Existing saved state could not be read; save aborted, original untouched."
+                            .into(),
+                    );
+                }
             }
         }
     }
@@ -1047,7 +1166,7 @@ fn load_gpu_pref_originals() -> serde_json::Map<String, serde_json::Value> {
         None => {
             let first_bad = path.with_file_name("gpu-pref-originals.json.bad");
             if !first_bad.exists() {
-                let _ = std::fs::copy(&path, &first_bad);
+                let _ = copy_synced(&path, &first_bad);
             }
             Default::default()
         }
@@ -1069,6 +1188,160 @@ pub fn gpu_pref_target_hives() -> Vec<String> {
     {
         vec!["HKCU".to_string()]
     }
+}
+
+/// Why HKCU alone cannot be proven to be the signed-in user's hive,
+/// or None when it can (same SID both sides, or the signed-in
+/// user's HKU hive is also targeted). Unknown is not success: when
+/// this process runs as a different admin and the interactive user
+/// cannot be identified, a GPU preference written to HKCU may land
+/// in the admin's hive and never reach the signed-in user's apps.
+/// Callers must surface this instead of reporting plain success.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gpu_pref_hive_warning_for(
+    current_sid: Option<&str>,
+    interactive_sid: Option<&str>,
+) -> Option<String> {
+    match (current_sid, interactive_sid) {
+        (Some(cur), Some(inter)) if cur.eq_ignore_ascii_case(inter) => None,
+        (Some(_), Some(inter)) if is_plausible_sid(inter) => None,
+        _ => Some(
+            "the signed-in user could not be identified, so this may have landed in a different admin's hive and not reach the signed-in user's apps"
+                .to_string(),
+        ),
+    }
+}
+
+pub fn gpu_pref_hive_warning() -> Option<String> {
+    #[cfg(windows)]
+    {
+        gpu_pref_hive_warning_for(
+            win::current_user_sid().as_deref(),
+            win::interactive_user_sid().as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// The only hive names this app will ever address. Anything else
+/// fails closed: an unknown name must never fall back to HKCU,
+/// which would silently read/write/delete the wrong user's values.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum HiveKind {
+    CurrentUser,
+    LocalMachine,
+    /// HKEY_USERS\<SID>, SID validated so no path can be spliced in.
+    UsersSid(String),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_hive(name: &str) -> Option<HiveKind> {
+    if name.eq_ignore_ascii_case("HKCU") {
+        Some(HiveKind::CurrentUser)
+    } else if name.eq_ignore_ascii_case("HKLM") {
+        Some(HiveKind::LocalMachine)
+    } else if name
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HKU\\"))
+        && name.get(4..).is_some_and(is_plausible_sid)
+    {
+        Some(HiveKind::UsersSid(name[4..].to_string()))
+    } else {
+        None
+    }
+}
+
+/// Expand the global DirectX string to every target hive, exactly
+/// like per-app GPU preferences: it is a per-user setting, so when
+/// this process runs as a different admin the HKCU copy alone never
+/// reaches the signed-in user's games. The caller merges each copy
+/// against that hive's current string (resolve_directx_write)
+/// before snapshot/write, so sibling flags survive per hive.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_directx_global_writes(writes: Vec<RegWrite>, hives: &[String]) -> Vec<RegWrite> {
+    let mut out = Vec::with_capacity(writes.len());
+    for w in writes {
+        if w.key.eq_ignore_ascii_case(GPU_PREF_KEY)
+            && w.value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+            && hives.len() > 1
+        {
+            for hive in hives {
+                let mut copy = w.clone();
+                copy.hive = hive.clone().into();
+                out.push(copy);
+            }
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Split the machine's plans into what duplicate cleanup may touch
+/// and same-named plans it must not. Identity is the recorded
+/// created GUID, never the display name: a plan named like a mode
+/// plan that this app never recorded creating may be the user's
+/// own, so it is excluded from keeper/deletion decisions entirely
+/// (never adopted, overwritten, deleted, or recorded as created,
+/// which would make rollback delete it) and reported back so the
+/// apply can warn honestly that it remains. Recorded plans, the
+/// fresh plan, protected built-ins (reported, never deleted) and
+/// every non-mode-named plan (rollback retarget candidates) stay
+/// in the cleanup input, so exactly-two still holds for the plans
+/// this app actually created.
+#[cfg_attr(not(windows), allow(dead_code))]
+type PlanSchemes = Vec<(String, String)>;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dedup_input_schemes(
+    schemes: &[(String, String)],
+    recorded_guids: &[String],
+    new_plan_guid: &str,
+) -> (PlanSchemes, PlanSchemes) {
+    let mode_named =
+        |name: &str| name == Mode::Maximum.plan_name() || name == Mode::Efficient.plan_name();
+    let mut input = Vec::new();
+    let mut unrecorded = Vec::new();
+    for scheme in schemes {
+        let recorded = recorded_guids
+            .iter()
+            .any(|guid| guid.eq_ignore_ascii_case(&scheme.0));
+        if mode_named(&scheme.1)
+            && !recorded
+            && !scheme.0.eq_ignore_ascii_case(new_plan_guid)
+            && !is_protected_plan_guid(&scheme.0)
+        {
+            unrecorded.push(scheme.clone());
+        } else {
+            input.push(scheme.clone());
+        }
+    }
+    (input, unrecorded)
+}
+
+/// Fold duplicate plans whose deletion failed back into the
+/// snapshot's created list, so rollback (or a later apply) retries
+/// them instead of orphaning them as unrecorded same-named plans.
+/// Returns (created GUIDs, how many failed deletions could not be
+/// recorded under the snapshot's 16-GUID cap and must be named).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn merge_failed_plan_deletes(
+    created_guids: &[String],
+    failed_deletes: &[String],
+) -> (Vec<String>, usize) {
+    let mut out: Vec<String> = Vec::new();
+    for guid in created_guids.iter().chain(failed_deletes.iter()) {
+        if !out.iter().any(|seen| seen.eq_ignore_ascii_case(guid)) {
+            out.push(guid.clone());
+        }
+    }
+    let overflow = out.len().saturating_sub(16);
+    out.truncate(16);
+    (out, overflow)
 }
 
 /// One captured original: (original value, last value this app
@@ -1278,7 +1551,17 @@ pub fn write_gpu_app_now(
         .ok_or_else(|| "This machine has one GPU, so there is nothing to choose.".to_string())?;
     #[cfg(windows)]
     {
-        write_gpu_pref_all_hives(&resolved, pref)?;
+        let hives = write_gpu_pref_all_hives(&resolved, pref)?;
+        // Written, but not proven to be in the signed-in user's
+        // hive: that is a warning, never silent success. The
+        // write itself is idempotent, so retrying is harmless.
+        if let Some(warning) = gpu_pref_hive_warning() {
+            return Err(format!(
+                "{} preference {pref} was written to {} for {resolved}, but {warning}.",
+                app.display_name(),
+                hives.join(", ")
+            ));
+        }
         Ok((resolved, pref))
     }
     #[cfg(not(windows))]
@@ -1323,17 +1606,25 @@ pub fn gpu_app_readback(path: &str) -> Option<u32> {
 /// restore the captured original when there is one, else strip
 /// only the GpuPreference token so sibling tokens (Auto HDR, flip
 /// model) survive. The original capture is dropped only after
-/// every hive succeeded.
+/// every hive is proven clear: a value left behind (non-text
+/// value, a newer manual preference, a write that does not read
+/// back, or an unidentifiable signed-in user whose hive may
+/// still hold it) is an error naming the hive, and the capture
+/// stays so a later clear/rollback still knows the original.
 pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
     let resolved = resolve_gpu_app_path(path);
     #[cfg(windows)]
     {
         let map = load_gpu_pref_originals();
+        let mut left: Vec<String> = Vec::new();
         for hive in gpu_pref_target_hives() {
             let current_now = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
                 Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
                 Ok(None) => None,
-                Ok(Some(_)) => continue,
+                Ok(Some(_)) => {
+                    left.push(format!("{hive} holds a non-text value another tool wrote"));
+                    continue;
+                }
                 Err(e) => {
                     return Err(format!(
                         "GPU preference in {hive} could not be read (error {e}); it was left as is."
@@ -1342,23 +1633,29 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
             };
             let restore = match original_entry(&map, &hive, &resolved) {
                 // A newer manual change wins over the captured
-                // original, same rule as snapshot rollback.
-                Some((_, Some(last))) if current_now.as_deref() != Some(last.as_str()) => continue,
-                Some((original, _)) => original,
-                None => {
-                    let current = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
-                        Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => {
-                            Some(text)
-                        }
-                        Ok(_) => None,
-                        Err(e) => {
-                            return Err(format!(
-                                "GPU preference in {hive} could not be read (error {e}); it was left as is."
-                            ))
-                        }
-                    };
-                    strip_gpu_pref_value(current.as_deref())
+                // original, same rule as snapshot rollback. When
+                // that change still carries a preference it is
+                // left in place and reported, never silently
+                // claimed cleared; absent, or siblings only, means
+                // no preference remains there.
+                Some((_, Some(last))) if !gpu_pref_token_matches(&last, current_now.as_deref()) => {
+                    if current_now
+                        .as_deref()
+                        .and_then(parse_gpu_pref_value)
+                        .is_some()
+                    {
+                        left.push(format!(
+                            "{hive} was changed since AetherMode wrote it, so the newer preference was left in place"
+                        ));
+                    }
+                    continue;
                 }
+                // Restore only the preference token; sibling tokens
+                // changed since apply (Auto HDR etc.) stay.
+                Some((original, _)) => {
+                    gpu_pref_restore_value(original.as_deref(), current_now.as_deref())
+                }
+                None => strip_gpu_pref_value(current_now.as_deref()),
             };
             let rc = match &restore {
                 Some(text) => {
@@ -1369,6 +1666,38 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
             rc.map_err(|e| {
                 format!("Windows refused to clear the GPU preference in {hive} (error {e}).")
             })?;
+            // Read back: a write Windows accepted but something
+            // overrode is a value left behind, not a clear.
+            let back = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
+                Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
+                Ok(None) => None,
+                Ok(Some(_)) => {
+                    left.push(format!("{hive} holds a non-text value after clearing"));
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "GPU preference in {hive} could not be read back after clearing (error {e}); it may still be set."
+                    ))
+                }
+            };
+            if back != restore {
+                left.push(format!(
+                    "{hive} still holds {} after clearing",
+                    back.as_deref().unwrap_or("(absent)")
+                ));
+            }
+        }
+        if !left.is_empty() {
+            return Err(format!(
+                "GPU preference was not fully cleared: {}. The captured original was kept.",
+                left.join("; ")
+            ));
+        }
+        if let Some(warning) = gpu_pref_hive_warning() {
+            return Err(format!(
+                "GPU preference was cleared from the known hive(s), but {warning}, so it may still be set there. The captured original was kept."
+            ));
         }
     }
     let mut map = load_gpu_pref_originals();
@@ -1792,54 +2121,41 @@ mod win {
     const SUB_PROCESSOR_GUID: &str = "54533251-82be-4824-96c1-47b60b740d00";
 
     // ---------- registry helpers ----------
-    pub fn hive(name: &str) -> HKEY {
-        // Case-insensitive like the snapshot validator: a validated
-        // "hklm" entry must restore into HKLM, never HKCU.
-        if name.eq_ignore_ascii_case("HKLM") {
-            HKEY_LOCAL_MACHINE
-        } else if name.to_ascii_uppercase().starts_with("HKU\\") {
-            HKEY_USERS
-        } else {
-            HKEY_CURRENT_USER
-        }
-    }
-
-    /// (root, subkey) for a hive name. "HKU\<SID>" addresses the
-    /// signed-in user's hive when this process runs as a different
-    /// admin: HKCU would be that admin's hive and a per-app GPU
+    /// (root, subkey) for a hive name, or None for a name this app
+    /// does not address. "HKU\<SID>" addresses the signed-in
+    /// user's hive when this process runs as a different admin:
+    /// HKCU would be that admin's hive and a per-app GPU
     /// preference written there never reaches the signed-in user's
-    /// apps. The SID was validated by core::gpu_pref_hives.
-    fn reg_root_key<'a>(hive_name: &'a str, key: &'a str) -> (HKEY, std::borrow::Cow<'a, str>) {
-        if hive_name
-            .get(..4)
-            .is_some_and(|p| p.eq_ignore_ascii_case("HKU\\"))
-        {
-            (
-                HKEY_USERS,
-                std::borrow::Cow::Owned(format!("{}\\{key}", &hive_name[4..])),
-            )
-        } else {
-            (hive(hive_name), std::borrow::Cow::Borrowed(key))
+    /// apps. Unknown names fail closed (see classify_hive): they
+    /// must never fall back to HKCU and touch the wrong user.
+    fn reg_root_key<'a>(
+        hive_name: &'a str,
+        key: &'a str,
+    ) -> Option<(HKEY, std::borrow::Cow<'a, str>)> {
+        match classify_hive(hive_name)? {
+            HiveKind::CurrentUser => Some((HKEY_CURRENT_USER, std::borrow::Cow::Borrowed(key))),
+            HiveKind::LocalMachine => Some((HKEY_LOCAL_MACHINE, std::borrow::Cow::Borrowed(key))),
+            HiveKind::UsersSid(sid) => {
+                Some((HKEY_USERS, std::borrow::Cow::Owned(format!("{sid}\\{key}"))))
+            }
         }
     }
 
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_PATH_NOT_FOUND: u32 = 3;
     const ERROR_MORE_DATA: u32 = 234;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
 
     /// Read a value distinguishing "absent" (Ok(None)) from a real error
     /// (Err(code)). The snapshot path must never confuse the two: treating
     /// an unreadable value as absent would make rollback delete it.
     pub fn reg_read_ex(hive_name: &str, key: &str, value: &str) -> Result<Option<RegVal>, u32> {
+        let Some((root, subkey)) = reg_root_key(hive_name, key) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            let rc = RegOpenKeyExW(
-                reg_root_key(hive_name, key).0,
-                wide(&reg_root_key(hive_name, key).1).as_ptr(),
-                0,
-                KEY_READ,
-                &mut h,
-            );
+            let rc = RegOpenKeyExW(root, wide(&subkey).as_ptr(), 0, KEY_READ, &mut h);
             if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
                 return Ok(None);
             }
@@ -1963,15 +2279,10 @@ mod win {
     /// Some(false) absent, None unreadable. Some Windows states
     /// are signalled by a key existing, with no value to read.
     pub fn reg_key_state(hive_name: &str, key: &str) -> Option<bool> {
+        let (root, subkey) = reg_root_key(hive_name, key)?;
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            let rc = RegOpenKeyExW(
-                reg_root_key(hive_name, key).0,
-                wide(&reg_root_key(hive_name, key).1).as_ptr(),
-                0,
-                KEY_READ,
-                &mut h,
-            );
+            let rc = RegOpenKeyExW(root, wide(&subkey).as_ptr(), 0, KEY_READ, &mut h);
             match rc {
                 0 => {
                     RegCloseKey(h);
@@ -2037,12 +2348,15 @@ mod win {
     }
 
     pub fn reg_write(hive_name: &str, key: &str, value: &str, val: &RegVal) -> Result<(), u32> {
+        let Some((root, subkey)) = reg_root_key(hive_name, key) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
             let mut disp: u32 = 0;
             let rc = RegCreateKeyExW(
-                reg_root_key(hive_name, key).0,
-                wide(&reg_root_key(hive_name, key).1).as_ptr(),
+                root,
+                wide(&subkey).as_ptr(),
                 0,
                 std::ptr::null(),
                 0,
@@ -2087,15 +2401,12 @@ mod win {
     }
 
     pub fn reg_delete_value(hive_name: &str, key: &str, value: &str) -> Result<(), u32> {
+        let Some((root, subkey)) = reg_root_key(hive_name, key) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            let rc = RegOpenKeyExW(
-                reg_root_key(hive_name, key).0,
-                wide(&reg_root_key(hive_name, key).1).as_ptr(),
-                0,
-                KEY_WRITE,
-                &mut h,
-            );
+            let rc = RegOpenKeyExW(root, wide(&subkey).as_ptr(), 0, KEY_WRITE, &mut h);
             if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
                 return Ok(()); // key absent = value absent
             }
@@ -2114,16 +2425,12 @@ mod win {
 
     pub fn reg_subkeys(hive_name: &str, key: &str) -> Vec<String> {
         let mut out = Vec::new();
+        let Some((root, subkey)) = reg_root_key(hive_name, key) else {
+            return out;
+        };
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(
-                reg_root_key(hive_name, key).0,
-                wide(&reg_root_key(hive_name, key).1).as_ptr(),
-                0,
-                KEY_READ,
-                &mut h,
-            ) != 0
-            {
+            if RegOpenKeyExW(root, wide(&subkey).as_ptr(), 0, KEY_READ, &mut h) != 0 {
                 return out;
             }
             for i in 0..512u32 {
@@ -2152,16 +2459,12 @@ mod win {
     /// Value names under a key (Run entries are values, not subkeys).
     pub fn reg_value_names(hive_name: &str, key: &str) -> Vec<String> {
         let mut out = Vec::new();
+        let Some((root, subkey)) = reg_root_key(hive_name, key) else {
+            return out;
+        };
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(
-                reg_root_key(hive_name, key).0,
-                wide(&reg_root_key(hive_name, key).1).as_ptr(),
-                0,
-                KEY_READ,
-                &mut h,
-            ) != 0
-            {
+            if RegOpenKeyExW(root, wide(&subkey).as_ptr(), 0, KEY_READ, &mut h) != 0 {
                 return out;
             }
             for i in 0..512u32 {
@@ -4315,9 +4618,41 @@ mod win {
         let mut notes = Vec::new();
         let mut restored = 0usize;
         for (hive_name, key, value, old) in &snap.registry {
-            let rc = match old {
-                Some(v) => reg_write(hive_name, key, value, v),
-                None => reg_delete_value(hive_name, key, value),
+            // Per-app GPU strings carry sibling tokens (Auto HDR,
+            // flip model) the user may have changed after apply:
+            // restore only the preference token, never the whole
+            // captured string over their newer siblings.
+            let rc = if key.eq_ignore_ascii_case(GPU_PREF_KEY)
+                && !value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+            {
+                match reg_read_ex(hive_name, key, value) {
+                    Ok(current) => {
+                        let current_text = match &current {
+                            Some(RegVal::Str(t)) | Some(RegVal::ExpandStr(t)) => Some(t.as_str()),
+                            _ => None,
+                        };
+                        if current.is_some() && current_text.is_none() {
+                            Err(13)
+                        } else {
+                            let old_text = match old {
+                                Some(RegVal::Str(t)) | Some(RegVal::ExpandStr(t)) => {
+                                    Some(t.as_str())
+                                }
+                                _ => None,
+                            };
+                            match gpu_pref_restore_value(old_text, current_text) {
+                                Some(text) => reg_write(hive_name, key, value, &RegVal::Str(text)),
+                                None => reg_delete_value(hive_name, key, value),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match old {
+                    Some(v) => reg_write(hive_name, key, value, v),
+                    None => reg_delete_value(hive_name, key, value),
+                }
             };
             match rc {
                 Ok(()) => restored += 1,
@@ -4415,10 +4750,39 @@ mod win {
                 }
             }
         }
+        // Consumption before clearing GPU originals, and cleanup
+        // failures after consumption are warnings, not a partial
+        // rollback: once the snapshot is gone there is no backup
+        // left to keep or retry, so the message must not claim
+        // one. While the backup is kept (aborted apply, or a
+        // snapshot that could not be removed) every failure stays
+        // an error and the originals stay captured for the retry.
+        let mut warnings: Vec<String> = Vec::new();
+        if notes.is_empty() && !keep_backup {
+            // Backup consumed: the Roll back button disables until the
+            // next apply writes a fresh snapshot.
+            // Only the consumed snapshot's pointer: another folder's
+            // backup stays reachable.
+            // Consumption must be proven, not assumed: a locked
+            // snapshot left behind would keep Roll back enabled and
+            // a second rollback would overwrite newer changes while
+            // this one reported success.
+            let pointer = snap_path
+                .parent()
+                .map(|parent| parent.join("last-backup.txt"));
+            match consume_backup_snapshot(&snap_path, pointer.as_deref()) {
+                Ok(Some(warning)) => warnings.push(warning),
+                Ok(None) => {}
+                Err(e) => notes.push(e),
+            }
+        }
         if notes.is_empty() {
             // Rollback restored the originals; drop their captures
             // so a later manual change is never undone by a stale
-            // pre-first-apply value.
+            // pre-first-apply value. Only after consumption is
+            // proven (or the backup deliberately kept): clearing
+            // first left a failed consumption claiming a kept
+            // backup whose captures were already gone.
             let mut map = load_gpu_pref_originals();
             let mut changed = false;
             for (hive_name, key, value, _) in &snap.registry {
@@ -4437,18 +4801,17 @@ mod win {
                 }
             }
             if changed {
-                let _ = save_gpu_pref_originals(&map);
+                if let Err(e) = save_gpu_pref_originals(&map) {
+                    let msg = format!(
+                        "GPU preference originals could not be cleared ({e}); a stale capture could undo a later manual change"
+                    );
+                    if keep_backup {
+                        notes.push(msg);
+                    } else {
+                        warnings.push(msg);
+                    }
+                }
             }
-        }
-        if notes.is_empty() && !keep_backup {
-            // Backup consumed: the Roll back button disables until the
-            // next apply writes a fresh snapshot.
-            // Only the consumed snapshot's pointer: another folder's
-            // backup stays reachable.
-            if let Some(parent) = snap_path.parent() {
-                let _ = std::fs::remove_file(parent.join("last-backup.txt"));
-            }
-            let _ = std::fs::remove_file(&snap_path);
         }
         if notes.is_empty() {
             // Only the consumed backup is removed; an unrelated legacy
@@ -4471,7 +4834,11 @@ mod win {
                 } else {
                     format!(" {}", snap.recovery_note)
                 }
-            ))
+            ) + &if warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" Warning: {}.", warnings.join("; "))
+            })
         } else {
             Err(format!(
                 "Rollback partial: {} of {} registry values restored, then: {}. The backup was kept so you can try again.",
@@ -4828,8 +5195,14 @@ mod win {
         report.prev_plan_name = prev_name.clone();
         report.prev_plan_guid = prev.to_string();
         let (edge_major, edge_detail) = edge_info();
-        let mut reg_plan =
-            registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        let gpu_hives = gpu_pref_target_hives();
+        // The global DirectX string is per-user like the per-app
+        // preferences: expand it to the signed-in user's hive too,
+        // then merge each copy against that hive's current string.
+        let mut reg_plan = expand_directx_global_writes(
+            registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps)),
+            &gpu_hives,
+        );
         resolve_directx_write(&mut reg_plan);
         let startup = startup_writes(mode, cfg, &|hive_name, run, app| {
             reg_read(hive_name, run, app).is_some()
@@ -4838,7 +5211,7 @@ mod win {
         // Expand to every target hive BEFORE snapshot/write/readback
         // so the signed-in user's HKU copy is snapshotted, drift-
         // checked and rolled back exactly like HKCU.
-        let gpu = expand_gpu_pref_writes(gpu, &gpu_pref_target_hives());
+        let gpu = expand_gpu_pref_writes(gpu, &gpu_hives);
         // Re-applying while one of this app's mode plans is active must
         // preserve the original snapshot: rollback still lands on the state
         // before the first apply, not on the mode being replaced. If that
@@ -5093,6 +5466,7 @@ mod win {
                         delete_scheme_quiet(&created);
                     }
                 }
+                report.aborted_pre_activation = true;
                 report.rollback_detail =
                     "Apply aborted before activation; the current mode was left untouched.".into();
                 report.finished_at = now_string();
@@ -5106,10 +5480,11 @@ mod win {
         //    High Performance-derived plans often do not.
         let balanced = Guid::parse(BALANCED_GUID);
         // Old mode plans stay until the fresh plan is active: the
-        // duplicate cleanup after activation removes every other plan
-        // carrying a mode name, whichever copy created it, so the
-        // machine ends with exactly one Maximum and one Efficient
-        // instead of one more plan per apply or per copy.
+        // duplicate cleanup after activation removes recorded
+        // duplicates, so the machine ends with exactly one recorded
+        // Maximum and one recorded Efficient instead of one more
+        // plan per apply. Same-named plans never recorded as
+        // created here are left alone (see 4b).
         let plan: Guid = unsafe {
             let mut dst: *mut Guid = std::ptr::null_mut();
             let rc = PowerDuplicateScheme(std::ptr::null_mut(), &balanced, &mut dst);
@@ -5329,15 +5704,17 @@ mod win {
         );
         progress("Plan active".into(), 0.46);
 
-        // 4b. Exactly two mode plans. The fresh plan is active, so
-        //     every other plan carrying a mode name can go safely:
-        //     duplicates of this mode and of the other mode, whichever
-        //     copy or version created them. One other-mode plan is
-        //     kept and updated in place, or created when none exists.
-        //     The snapshot is rewritten and validated before any
-        //     deletion, retargeted first when the rollback target is
-        //     itself a duplicate being removed, so rollback always
-        //     lands on a plan that still exists.
+        // 4b. Exactly two recorded mode plans. Identity is the
+        //     recorded created GUID, never the name: recorded
+        //     duplicates of either mode go, one recorded other-mode
+        //     plan is kept and updated in place (or created when
+        //     none is recorded), and a same-named plan this app
+        //     never recorded creating is left untouched and warned
+        //     about, never adopted/overwritten/deleted. The
+        //     snapshot is rewritten and validated before any
+        //     deletion, retargeted first when the rollback target
+        //     is itself a recorded duplicate being removed, so
+        //     rollback always lands on a plan that still exists.
         {
             let other = mode.other();
             let schemes_now: Vec<(String, String)> = list_schemes()
@@ -5353,8 +5730,10 @@ mod win {
                 recorded.push(snap.created_plan_guid.clone());
             }
             let active_text = active_scheme().map(|g| g.to_string());
+            let (dedup_schemes, unrecorded_mode_named) =
+                dedup_input_schemes(&schemes_now, &recorded, &plan.to_string());
             let dedup = plan_dedup(
-                &schemes_now,
+                &dedup_schemes,
                 mode,
                 &plan.to_string(),
                 active_text.as_deref(),
@@ -5434,6 +5813,7 @@ mod win {
                 })
                 .and_then(|t| write_atomic(&backup_file, &t));
             let mut deleted = 0usize;
+            let mut failed_deletes: Vec<String> = Vec::new();
             match snapshot_result {
                 Ok(()) => {
                     for guid_text in &dedup.delete {
@@ -5443,6 +5823,7 @@ mod win {
                         // switched plans mid-apply.
                         if active_scheme() == Some(duplicate) {
                             cleanup_failed = true;
+                            failed_deletes.push(guid_text.clone());
                             notes.push(format!(
                                 "duplicate plan {guid_text} is active and was left in place"
                             ));
@@ -5453,6 +5834,7 @@ mod win {
                             deleted += 1;
                         } else {
                             cleanup_failed = true;
+                            failed_deletes.push(guid_text.clone());
                             notes.push(format!(
                                 "duplicate plan {guid_text} could not be deleted (error {rc})"
                             ));
@@ -5460,6 +5842,43 @@ mod win {
                     }
                     if deleted > 0 {
                         notes.push(format!("{deleted} duplicate plan(s) removed"));
+                    }
+                    // A duplicate that could not be deleted stays
+                    // recorded as created, so rollback (or a later
+                    // apply) retries it instead of orphaning it as
+                    // an unrecorded same-named plan nothing touches.
+                    if !failed_deletes.is_empty() {
+                        let (created, overflow) = merge_failed_plan_deletes(
+                            &snap_final.created_plan_guids,
+                            &failed_deletes,
+                        );
+                        snap_final.created_plan_guids = created;
+                        let rewritten = serde_json::to_string_pretty(&snap_final)
+                            .map_err(|e| e.to_string())
+                            .and_then(|t| {
+                                if t.len() > 1_000_000 {
+                                    return Err(
+                                        "Backup snapshot is implausibly large and was rejected."
+                                            .to_string(),
+                                    );
+                                }
+                                parse_snapshot(&t).map(|_| t)
+                            })
+                            .and_then(|t| write_atomic(&backup_file, &t));
+                        match rewritten {
+                            Ok(()) => notes.push(
+                                "undeleted duplicate(s) stay recorded in the backup for rollback to retry"
+                                    .into(),
+                            ),
+                            Err(e) => notes.push(format!(
+                                "undeleted duplicate(s) could not be re-recorded in the backup ({e}); delete them in Windows power settings"
+                            )),
+                        }
+                        if overflow > 0 {
+                            notes.push(format!(
+                                "{overflow} undeleted duplicate(s) exceed the backup's recorded-plan limit and are not tracked; delete them in Windows power settings"
+                            ));
+                        }
                     }
                     // Keep the surviving other-mode plan current. A
                     // keeper that is the rollback target keeps its
@@ -5509,6 +5928,17 @@ mod win {
                 cleanup_failed = true;
                 notes.push("a built-in Windows plan carries a mode name and was left alone".into());
             }
+            if !unrecorded_mode_named.is_empty() {
+                cleanup_failed = true;
+                let names: Vec<String> = unrecorded_mode_named
+                    .iter()
+                    .map(|(guid, name)| format!("'{name}' ({guid})"))
+                    .collect();
+                notes.push(format!(
+                    "{} not recorded as created by AetherMode, so left untouched",
+                    names.join(", ")
+                ));
+            }
             let after = list_schemes();
             let count_named = |name: String| after.iter().filter(|(_, n)| *n == name).count();
             let maximum_count = count_named(Mode::Maximum.plan_name());
@@ -5537,7 +5967,11 @@ mod win {
                 !cleanup_failed,
                 format!("{}.", notes.join("; ")),
             );
-            if maximum_count > 1 || efficient_count > 1 {
+            if !unrecorded_mode_named.is_empty() {
+                report.manual.push(
+                    "A plan carrying a mode name is not recorded as created by AetherMode, so it was left untouched. If it is yours, rename it in Windows power settings; if an older copy left it, delete it there. Exactly two recorded mode plans are kept either way.".into(),
+                );
+            } else if maximum_count > 1 || efficient_count > 1 {
                 report.manual.push(
                     "Extra AetherMode plans remain: delete the duplicates in Windows power settings, or apply a mode again.".into(),
                 );
@@ -5656,6 +6090,24 @@ mod win {
         step(&mut report, "Microsoft Edge", true, edge_detail);
         for w in &gpu_warnings {
             step(&mut report, "GPU pin", true, w.clone());
+        }
+        // Per-user writes (GPU preferences, DirectX global) cannot
+        // be proven to reach the signed-in user when that user is
+        // unidentifiable: warn in the report, never silent success.
+        if let Some(warning) = gpu_pref_hive_warning() {
+            step(
+                &mut report,
+                "GPU preference hive",
+                false,
+                format!(
+                    "GPU preferences and the DirectX global setting were written to {}, but {warning}.",
+                    gpu_hives.join(", ")
+                ),
+            );
+            report.manual.push(
+                "Run AetherMode as the signed-in user (or check the signed-in session) so GPU preferences land in that user's hive."
+                    .into(),
+            );
         }
         let all_writes: Vec<&RegWrite> = reg_plan
             .iter()
@@ -5896,6 +6348,12 @@ mod win {
                 report.verify.push(format!(
                     "Re-activation after self-correct failed (error {rc})"
                 ));
+                step(
+                    &mut report,
+                    "Re-activate plan",
+                    false,
+                    format!("PowerSetActiveScheme error {rc} after self-correct."),
+                );
             }
             for s in &to_correct {
                 match read_power(&plan, s) {
@@ -5949,6 +6407,25 @@ mod win {
                 "Verify",
                 false,
                 format!("Mismatch after self-correct: {}", mismatches.join(", ")),
+            );
+        }
+        // Stored values matching is not proof the mode is live: a
+        // vendor tool or the user can switch plans mid-apply. The
+        // final active-plan check is a leaf step, so a mismatch can
+        // never headline as applied and verified.
+        if active_scheme() == Some(plan) {
+            step(
+                &mut report,
+                "Plan still active",
+                true,
+                format!("{} is the active plan", mode.plan_name()),
+            );
+        } else {
+            step(
+                &mut report,
+                "Plan still active",
+                false,
+                "another plan became active during apply; this mode is not live".into(),
             );
         }
         progress("Verified".into(), 1.0);
@@ -6352,24 +6829,34 @@ mod win {
         // Game DVR value changed by another tool is drift just like a plan
         // value. Only values that exist and can be read are compared.
         let (edge_major, _) = edge_info();
-        let mut writes =
-            registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps));
+        let gpu_hives = gpu_pref_target_hives();
+        let mut writes = expand_directx_global_writes(
+            registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps)),
+            &gpu_hives,
+        );
         resolve_directx_write(&mut writes);
         writes.extend(startup_writes(mode, cfg, &|hive_name, run, app| {
             reg_read(hive_name, run, app).is_some()
         }));
         let (gpu, _) = gpu_pref_writes(mode, cfg, &hw);
-        writes.extend(expand_gpu_pref_writes(gpu, &gpu_pref_target_hives()));
+        writes.extend(expand_gpu_pref_writes(gpu, &gpu_hives));
+        let hive_warning = gpu_pref_hive_warning();
+        if let Some(warning) = &hive_warning {
+            out.push(format!(
+                "Drift: GPU preferences were checked in {} only, but {warning}.",
+                gpu_hives.join(", ")
+            ));
+        }
         let reg = registry_drift(&writes, &|hive, key, value| reg_read_ex(hive, key, value));
         let reg_bad = reg.iter().filter(|l| l.starts_with("Drift:")).count();
         out.extend(reg);
-        if power_bad == 0 && reg_bad == 0 {
+        if power_bad == 0 && reg_bad == 0 && hive_warning.is_none() {
             out.push(format!(
                 "No drift: all readable {} power values and {} registry values match.",
                 mode.label(),
                 writes.len()
             ));
-        } else {
+        } else if power_bad > 0 || reg_bad > 0 {
             out.push(format!(
                 "Drift found: {power_bad} power value(s), {reg_bad} registry value(s). Press Apply {} to self-correct.",
                 mode.label()
@@ -6599,10 +7086,30 @@ mod win {
         Some((w as u32, h as u32, bits))
     }
 
-    /// PIDs whose image path is exactly this exe (case-insensitive).
-    fn app_pids(path: &Path) -> Vec<u32> {
+    /// (pid, image path) for every process of this program, any
+    /// version folder. Measured (300-process simulation):
+    /// recomputing the target claim keys and opening every process
+    /// cost ~519 us of pure matching per check; hoisting the keys
+    /// and, for plain paths, prefiltering on the snapshot's exe
+    /// name brings the matching to ~12 us and opens only
+    /// same-named processes.
+    /// The prefilter is exact only for a plain path: its single
+    /// claim key is the full path, so a match needs the same file
+    /// name. A Squirrel identity — launcher (Update.exe /
+    /// Squirrel.exe) or a version-folder exe — also carries the
+    /// bare root key, which matches differently named exes under
+    /// the same root (Squirrel.exe itself, a renamed exe in
+    /// another version folder), so those keep the full scan.
+    fn app_pids_with_images(path: &Path) -> Vec<(u32, String)> {
         use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
         let mut out = Vec::new();
+        let path_text = path.display().to_string();
+        let mine = gpu_app_claim_keys(&path_text);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let prefilter = gpu_app_prefilter_exact(&path_text);
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap.is_null() || snap == INVALID_HANDLE_VALUE {
@@ -6616,16 +7123,28 @@ mod win {
             while ok != 0 {
                 let pid = entry.th32ProcessID;
                 if pid != 0 && pid != std::process::id() {
-                    if let Some(image) = process_image_path(pid) {
-                        // Same program under any version folder:
-                        // Discord running from app-<old> is still
-                        // Discord when the entry points at app-<new>.
-                        let mine = gpu_app_claim_keys(&path.display().to_string());
-                        let theirs = gpu_app_claim_keys(&image);
-                        if theirs.iter().any(|k| mine.contains(k))
-                            && !image.to_ascii_lowercase().ends_with("\\update.exe")
-                        {
-                            out.push(pid);
+                    let name_matches = if prefilter {
+                        let end = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        String::from_utf16_lossy(&entry.szExeFile[..end])
+                            .eq_ignore_ascii_case(&file_name)
+                    } else {
+                        true
+                    };
+                    if name_matches {
+                        if let Some(image) = process_image_path(pid) {
+                            // Same program under any version folder:
+                            // Discord running from app-<old> is still
+                            // Discord when the entry points at app-<new>.
+                            let theirs = gpu_app_claim_keys(&image);
+                            if theirs.iter().any(|k| mine.contains(k))
+                                && !image.to_ascii_lowercase().ends_with("\\update.exe")
+                            {
+                                out.push((pid, image));
+                            }
                         }
                     }
                 }
@@ -6634,6 +7153,14 @@ mod win {
             CloseHandle(snap);
         }
         out
+    }
+
+    /// PIDs whose image path is exactly this exe (case-insensitive).
+    fn app_pids(path: &Path) -> Vec<u32> {
+        app_pids_with_images(path)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
     }
 
     fn process_image_path(pid: u32) -> Option<String> {
@@ -6661,10 +7188,10 @@ mod win {
     /// (pid, image path) for every process of this program, any
     /// version folder. Diagnostic proof of which exe really runs.
     pub fn app_processes(path: &Path) -> Vec<(u32, String)> {
-        app_pids(path)
-            .into_iter()
-            .filter_map(|pid| process_image_path(pid).map(|image| (pid, image)))
-            .collect()
+        // The enumeration already read each matched image path;
+        // reopening every matched process to read it again was
+        // pure waste.
+        app_pids_with_images(path)
     }
 
     /// Electron proof: resources\app.asar beside the exe (Discord
@@ -7224,6 +7751,93 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_state_heals_on_save_with_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-state-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        save_state_to(&path, &AppState::default()).unwrap();
+        let healed = std::fs::read_to_string(&path).unwrap();
+        assert!(parse_state(&healed).is_some(), "{healed}");
+        assert!(
+            dir.join("state.json.bad").exists(),
+            "invalid original must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_synced_round_trips_contents() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-copy-synced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("a.bin");
+        let to = dir.join("b.bin");
+        std::fs::write(&from, b"preserved").unwrap();
+        assert_eq!(copy_synced(&from, &to).unwrap(), 9);
+        assert_eq!(std::fs::read(&to).unwrap(), b"preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consume_backup_snapshot_first_pointer_second() {
+        // Locked snapshot (a directory remove_file cannot take):
+        // error, and the pointer must survive so the backup stays
+        // reachable for the retry the message promises.
+        let dir = scratch("consume-locked-snapshot");
+        let snap = dir.join("backup-maximum.json");
+        std::fs::create_dir_all(&snap).unwrap();
+        let pointer = dir.join("last-backup.txt");
+        std::fs::write(&pointer, "Maximum").unwrap();
+        let err = consume_backup_snapshot(&snap, Some(&pointer)).unwrap_err();
+        assert!(err.contains("snapshot could not be removed"), "{err}");
+        assert!(pointer.exists(), "pointer must survive a kept backup");
+        assert!(snap.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Both removable: fully consumed, no warning.
+        let dir = scratch("consume-both");
+        let snap = dir.join("backup-maximum.json");
+        std::fs::write(&snap, "{}").unwrap();
+        let pointer = dir.join("last-backup.txt");
+        std::fs::write(&pointer, "Maximum").unwrap();
+        assert_eq!(consume_backup_snapshot(&snap, Some(&pointer)), Ok(None));
+        assert!(!snap.exists() && !pointer.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Snapshot gone but pointer stuck: consumed with a warning,
+        // never reported as a kept backup.
+        let dir = scratch("consume-stuck-pointer");
+        let snap = dir.join("backup-maximum.json");
+        std::fs::write(&snap, "{}").unwrap();
+        let pointer = dir.join("last-backup.txt");
+        std::fs::create_dir_all(&pointer).unwrap();
+        let warning = consume_backup_snapshot(&snap, Some(&pointer))
+            .unwrap()
+            .expect("stuck pointer warns");
+        assert!(warning.contains("backup is consumed"), "{warning}");
+        assert!(!snap.exists(), "snapshot is consumed first");
+        assert!(pointer.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Legacy snapshot with no pointer, and a snapshot already
+        // gone with only its pointer left: both consume cleanly.
+        let dir = scratch("consume-legacy");
+        let snap = dir.join("last-backup.json");
+        std::fs::write(&snap, "{}").unwrap();
+        assert_eq!(consume_backup_snapshot(&snap, None), Ok(None));
+        assert!(!snap.exists());
+        let pointer = dir.join("last-backup.txt");
+        std::fs::write(&pointer, "Maximum").unwrap();
+        assert_eq!(consume_backup_snapshot(&snap, Some(&pointer)), Ok(None));
+        assert!(!pointer.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn write_atomic_replaces_and_leaves_no_temp() {
         let dir = scratch("replace");
         let path = dir.join("state.json");
@@ -7386,6 +8000,153 @@ mod tests {
         // The oldest backup survived untouched.
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "oldest");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_input_never_adopts_or_deletes_unrecorded_same_named_plans() {
+        let scheme = |guid: &str, name: &str| (guid.to_string(), name.to_string());
+        let fresh = "11111111-1111-1111-1111-111111111111";
+        let recorded_eff = "22222222-2222-2222-2222-222222222222";
+        let recorded_dup = "33333333-3333-3333-3333-333333333333";
+        let user_max = "44444444-4444-4444-4444-444444444444";
+        let user_eff = "55555555-5555-5555-5555-555555555555";
+        let schemes = vec![
+            scheme(BALANCED_GUID, "Balanced"),
+            scheme(fresh, "AetherMode Maximum"),
+            scheme(user_max, "AetherMode Maximum"),
+            scheme(recorded_dup, "AetherMode Efficient"),
+            scheme(recorded_eff, "AetherMode Efficient"),
+            scheme(user_eff, "AetherMode Efficient"),
+        ];
+        let recorded = vec![recorded_dup.to_string(), recorded_eff.to_string()];
+        let (input, unrecorded) = dedup_input_schemes(&schemes, &recorded, fresh);
+        assert_eq!(
+            unrecorded,
+            vec![
+                scheme(user_max, "AetherMode Maximum"),
+                scheme(user_eff, "AetherMode Efficient"),
+            ]
+        );
+        // Recorded keeper preferred, recorded duplicate deleted,
+        // unrecorded plans in neither list: exactly-two holds for
+        // recorded plans and the user's plans are untouched.
+        let dedup = plan_dedup(
+            &input,
+            Mode::Maximum,
+            fresh,
+            Some(fresh),
+            &recorded,
+            BALANCED_GUID,
+        );
+        assert_eq!(dedup.keep_maximum.as_deref(), Some(fresh));
+        assert_eq!(dedup.keep_efficient.as_deref(), Some(recorded_eff));
+        assert_eq!(dedup.delete, vec![recorded_dup.to_string()]);
+        // No recorded other-mode plan: keeper is None (caller
+        // creates a companion) instead of adopting the user's
+        // same-named plan and recording it for rollback deletion.
+        let (input, unrecorded) = dedup_input_schemes(&schemes, &[], fresh);
+        assert_eq!(unrecorded.len(), 4);
+        let dedup = plan_dedup(&input, Mode::Maximum, fresh, Some(fresh), &[], user_max);
+        assert_eq!(dedup.keep_efficient, None);
+        assert!(dedup.delete.is_empty(), "{:?}", dedup.delete);
+        // An unrecorded same-named rollback target is neither
+        // deleted nor retargeted away from.
+        assert_eq!(dedup.rollback_target, None);
+        // Protected built-ins stay in the input for reporting.
+        let schemes = vec![scheme(BALANCED_GUID, "AetherMode Maximum")];
+        let (input, unrecorded) = dedup_input_schemes(&schemes, &[], fresh);
+        assert_eq!(input.len(), 1);
+        assert!(unrecorded.is_empty());
+    }
+
+    #[test]
+    fn failed_duplicate_deletes_stay_recorded_for_rollback() {
+        let created = vec!["aaaa".to_string(), "bbbb".to_string()];
+        let failed = vec!["CCCC".to_string(), "bbbb".to_string()];
+        let (merged, overflow) = merge_failed_plan_deletes(&created, &failed);
+        assert_eq!(merged, vec!["aaaa", "bbbb", "CCCC"]);
+        assert_eq!(overflow, 0);
+        // Snapshot cap: overflow is counted, never silently dropped.
+        let many: Vec<String> = (0..20).map(|n| format!("guid-{n}")).collect();
+        let (merged, overflow) = merge_failed_plan_deletes(&created, &many);
+        assert_eq!(merged.len(), 16);
+        assert_eq!(overflow, 6);
+    }
+
+    #[test]
+    fn hive_classification_fails_closed() {
+        assert_eq!(classify_hive("HKCU"), Some(HiveKind::CurrentUser));
+        assert_eq!(classify_hive("hklm"), Some(HiveKind::LocalMachine));
+        assert_eq!(
+            classify_hive(r"HKU\S-1-5-21-1-2-3-1001"),
+            Some(HiveKind::UsersSid("S-1-5-21-1-2-3-1001".into()))
+        );
+        // Unknown names never fall back to HKCU, and no path can
+        // be spliced under HKEY_USERS.
+        for bad in [
+            "",
+            "HKCR",
+            "HKU",
+            r"HKU\evil",
+            r"HKU\S-1-5-21-1-2-3-1001\..\SAM",
+            "HKCU ",
+            "HKEY_CURRENT_USER",
+        ] {
+            assert_eq!(classify_hive(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn directx_global_expands_to_interactive_hive_like_per_app() {
+        let global = RegWrite {
+            hive: "HKCU".into(),
+            key: GPU_PREF_KEY.into(),
+            value: DIRECTX_GLOBAL_VALUE.into(),
+            val: Some(RegVal::Str("SwapEffectUpgradeEnable=1;".into())),
+            label: "Windowed games flip model on".into(),
+        };
+        let other = RegWrite {
+            hive: "HKCU".into(),
+            key: r"Software\Microsoft\GameBar".into(),
+            value: "AutoGameModeEnabled".into(),
+            val: Some(RegVal::Dword(1)),
+            label: "Game Mode on".into(),
+        };
+        let hives = vec!["HKCU".to_string(), r"HKU\S-1-5-21-1-2-3-1001".to_string()];
+        let expanded = expand_directx_global_writes(vec![global, other], &hives);
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(&*expanded[0].hive, "HKCU");
+        assert_eq!(&*expanded[1].hive, r"HKU\S-1-5-21-1-2-3-1001");
+        assert_eq!(expanded[1].value, DIRECTX_GLOBAL_VALUE);
+        assert_eq!(&*expanded[2].hive, "HKCU");
+        // Single hive: unchanged.
+        let expanded = expand_directx_global_writes(
+            vec![RegWrite {
+                hive: "HKCU".into(),
+                key: GPU_PREF_KEY.into(),
+                value: DIRECTX_GLOBAL_VALUE.into(),
+                val: None,
+                label: "x".into(),
+            }],
+            &["HKCU".to_string()],
+        );
+        assert_eq!(expanded.len(), 1);
+    }
+
+    #[test]
+    fn unknown_interactive_user_warns_instead_of_silent_success() {
+        let me = Some("S-1-5-21-1-2-3-1001");
+        let admin = Some("S-1-5-21-1-2-3-500");
+        // Same user, or different admin with the signed-in hive
+        // also targeted: proven, no warning.
+        assert!(gpu_pref_hive_warning_for(me, me).is_none());
+        assert!(gpu_pref_hive_warning_for(admin, me).is_none());
+        // Either side unknown, or an unusable interactive SID:
+        // HKCU cannot be proven to be the signed-in user's hive.
+        assert!(gpu_pref_hive_warning_for(admin, None).is_some());
+        assert!(gpu_pref_hive_warning_for(None, me).is_some());
+        assert!(gpu_pref_hive_warning_for(None, None).is_some());
+        assert!(gpu_pref_hive_warning_for(admin, Some(r"evil\..\SAM")).is_some());
     }
 
     #[test]

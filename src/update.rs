@@ -23,9 +23,9 @@ pub struct ReleaseAsset {
 pub struct Release {
     pub version: String,
     pub notes: String,
-    /// Release page on GitHub, for the View release button. Only a
-    /// github.com URL from the API is kept; anything else is empty
-    /// and the button falls back to the releases index.
+    /// Release page on GitHub, for the View release button. Only
+    /// this repo's release page for this tag is kept; anything
+    /// else falls back to the releases index.
     pub html_url: String,
     /// Installable exe asset, when the release carries one. A
     /// release without it can still be reported (up to date, or
@@ -106,6 +106,91 @@ pub fn update_url_allowed(url: &str) -> bool {
     )
 }
 
+/// Path segments of an https URL on an exact host, or None when the
+/// URL carries anything that could smuggle a different target:
+/// query, fragment, percent-encoding, backslash, whitespace, or a
+/// userinfo/port disguise in the host part.
+fn url_segments<'a>(url: &'a str, host: &str) -> Option<Vec<&'a str>> {
+    if url.contains(['?', '#', '%', '\\', ' ', '\t', '\r', '\n']) {
+        return None;
+    }
+    let rest = url.strip_prefix(&format!("https://{host}/"))?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    Some(segments)
+}
+
+/// The only installable asset URL: this repo's release download for
+/// exactly this tag and exactly AetherMode.exe. A crafted release
+/// payload naming another repo, another tag, or another file is
+/// dropped before it can be downloaded, however plausible the host.
+pub fn release_asset_url_allowed(url: &str, tag: &str) -> bool {
+    let Some(segments) = url_segments(url, "github.com") else {
+        return false;
+    };
+    segments.len() == 6
+        && segments[0].eq_ignore_ascii_case("iK4w4")
+        && segments[1].eq_ignore_ascii_case("AetherMode")
+        && segments[2] == "releases"
+        && segments[3] == "download"
+        && segments[4] == tag
+        && segments[5].eq_ignore_ascii_case("AetherMode.exe")
+}
+
+/// Same binding from the stored version (tag with or without the
+/// leading v), checked again at install time so a Release built
+/// anywhere else cannot point the installer at another repo.
+fn asset_url_for_version(url: &str, version: &str) -> bool {
+    release_asset_url_allowed(url, version)
+        || release_asset_url_allowed(url, &format!("v{version}"))
+        || release_asset_url_allowed(url, &format!("V{version}"))
+}
+
+/// View-release page: this repo's release page for exactly this
+/// tag, or the releases index. Anything else falls back.
+fn release_page_url_allowed(url: &str, tag: &str) -> bool {
+    let Some(segments) = url_segments(url, "github.com") else {
+        return false;
+    };
+    let repo = segments.len() >= 3
+        && segments[0].eq_ignore_ascii_case("iK4w4")
+        && segments[1].eq_ignore_ascii_case("AetherMode")
+        && segments[2] == "releases";
+    repo && (segments.len() == 3
+        || (segments.len() == 5 && segments[3] == "tag" && segments[4] == tag))
+}
+
+/// A redirect hop may go to GitHub's asset CDN (signed, opaque
+/// path), stay on the exact API URL, or stay on a bound asset URL
+/// of this repo. A hop to any other github.com path — another
+/// repo's release included — is refused.
+fn redirect_allowed(current: &str, next: &str) -> bool {
+    if next == current {
+        return update_url_allowed(next);
+    }
+    let Some(rest) = next.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    match host {
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
+            update_url_allowed(next)
+        }
+        "api.github.com" => next == RELEASES_API,
+        "github.com" => url_segments(next, "github.com").is_some_and(|segments| {
+            segments.len() == 6
+                && segments[0].eq_ignore_ascii_case("iK4w4")
+                && segments[1].eq_ignore_ascii_case("AetherMode")
+                && segments[2] == "releases"
+                && segments[3] == "download"
+                && segments[5].eq_ignore_ascii_case("AetherMode.exe")
+        }),
+        _ => false,
+    }
+}
+
 pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("release data unreadable: {e}"))?;
@@ -136,7 +221,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             ) else {
                 continue;
             };
-            if !update_url_allowed(url) {
+            if !release_asset_url_allowed(url, tag) {
                 continue;
             }
             let sha256 = a
@@ -160,7 +245,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let html_url = v
         .get("html_url")
         .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("https://github.com/"))
+        .filter(|u| release_page_url_allowed(u, tag))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     Ok(Release {
@@ -417,13 +502,16 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
+    // Hash the input in place; only the final partial block is
+    // materialized with its padding. Copying the whole download
+    // (7.5 MB) just to append padding was pure allocation.
+    let (full, tail) = data.as_chunks::<64>();
+    let mut padded = [0u8; 128];
+    padded[..tail.len()].copy_from_slice(tail);
+    padded[tail.len()] = 0x80;
+    let padded_len = if tail.len() < 56 { 64 } else { 128 };
+    padded[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in full.iter().chain(padded[..padded_len].as_chunks::<64>().0) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -796,13 +884,30 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
         return false;
     }
     if attempts <= MAX_UPDATE_ATTEMPTS {
-        let _ = write_marker(
-            &pending_marker_path(exe),
-            &format!("aethermode update pending\n{version}\n{attempts}\n"),
-        );
+        if let Err(e) = write_attempt_marker(exe, &version, attempts) {
+            // The attempt count cannot be recorded, so this
+            // launch cannot be counted: silently continuing would
+            // let a broken update retry forever with no rollback.
+            // Log it and roll back now instead; with nothing to
+            // roll back to, the log is the record and the launch
+            // proceeds (a working update still confirms itself).
+            eprintln!(
+                "AetherMode update: could not record launch attempt {attempts} for {version}: {e}"
+            );
+            return rollback_to_old(exe);
+        }
         return false;
     }
     rollback_to_old(exe)
+}
+
+/// Record one launch attempt in the pending marker. Failure is
+/// returned, never swallowed: the caller decides the fail-safe.
+fn write_attempt_marker(exe: &Path, version: &str, attempts: u32) -> Result<(), String> {
+    write_marker(
+        &pending_marker_path(exe),
+        &format!("aethermode update pending\n{version}\n{attempts}\n"),
+    )
 }
 
 /// Restore .old as the exe. The failed new exe is kept beside it as
@@ -883,10 +988,14 @@ fn confirm_update_started_at(exe: &Path) {
         // it, so later launches never roll back a working update
         // just because the marker could not be deleted.
         if let Some((version, attempts, _)) = read_pending_marker(exe) {
-            let _ = write_marker(
+            if let Err(e) = write_marker(
                 &marker,
                 &format!("aethermode update pending\n{version}\n{attempts}\nconfirmed\n"),
-            );
+            ) {
+                // Not silent: without the confirmation a later
+                // launch counts attempts against a working update.
+                eprintln!("AetherMode update: could not confirm {version} in its marker: {e}");
+            }
         }
     }
 }
@@ -917,9 +1026,18 @@ pub fn download_and_install_progress(
     let asset = release.asset.as_ref().ok_or(
         "this release has no AetherMode.exe asset to install; use View release to download it by hand",
     )?;
-    // Fail before any bytes move: a missing digest or an
-    // implausible size is knowable from the release data, and a
-    // full download wasted on a slow link is not.
+    // Fail before any bytes move: an asset URL outside this
+    // repo's release download for this version, a missing digest
+    // or an implausible size is knowable from the release data,
+    // and a full download wasted on a slow link is not.
+    if !asset.name.eq_ignore_ascii_case("AetherMode.exe")
+        || !asset_url_for_version(&asset.url, &release.version)
+    {
+        return Err(
+            "this release asset does not point at AetherMode.exe in the iK4w4/AetherMode releases, so it was not downloaded"
+                .into(),
+        );
+    }
     if asset.sha256.as_deref().is_none_or(|d| d.len() != 64) {
         return Err(
             "this release asset carries no SHA-256 digest, so it cannot be installed safely; use View release to download it by hand"
@@ -934,7 +1052,7 @@ pub fn download_and_install_progress(
     }
     let total = asset.size;
     progress(UpdateProgress::Downloading { done: 0, total });
-    let bytes = https_get(&asset.url, 64 * 1024 * 1024, total, &mut |done, total| {
+    let bytes = https_get(&asset.url, total as usize, total, &mut |done, total| {
         progress(UpdateProgress::Downloading { done, total });
     })?;
     progress(UpdateProgress::Verifying);
@@ -970,28 +1088,56 @@ pub fn download_and_install_progress(
         return Err(e);
     }
     // Re-verify the staged file from disk, not just the bytes in
-    // memory, so what gets installed is what was checked.
-    let staged_bytes = std::fs::read(&staged).map_err(|e| format!("read staged update: {e}"))?;
+    // memory, so what gets installed is what was checked. Every
+    // failure from here removes the staged file: a failed install
+    // must not leave a multi-MB exe beside the user's exe.
+    let staged_bytes = match std::fs::read(&staged) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!("read staged update: {e}"));
+        }
+    };
     if let Err(e) = verify_download(&staged_bytes, asset) {
         let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_dir(&dir);
         return Err(e);
     }
     progress(UpdateProgress::Installing);
-    replace_exe(&exe, &staged)?;
-    // The pending marker is what rolls back a new exe that cannot
-    // start: if it cannot be written, say the update IS installed
-    // but unguarded, never that nothing changed.
-    // Installed-but-marker-failed must never read as a plain
-    // failure: retrying would replace the exe again and destroy
-    // the .old rollback copy of the previous version. The
-    // "installed:" prefix tells the UI to reopen only.
-    if let Err(e) = write_pending_marker(&exe, &release.version) {
-        return Err(format!(
-            "installed:the update is installed, but its rollback marker could not be written ({e}); reopening it now"
-        ));
+    install_staged_update(&exe, &staged, &dir, &release.version)
+}
+
+/// Install a verified staged exe and write its rollback marker.
+/// Any failure removes the staged file (when it still exists) and
+/// the staging folder, so retries never accumulate staged exes.
+fn install_staged_update(
+    exe: &Path,
+    staged: &Path,
+    dir: &Path,
+    version: &str,
+) -> Result<PathBuf, String> {
+    let result = (|| -> Result<PathBuf, String> {
+        replace_exe(exe, staged)?;
+        // The pending marker is what rolls back a new exe that
+        // cannot start: if it cannot be written, say the update
+        // IS installed but unguarded, never that nothing changed.
+        // Installed-but-marker-failed must never read as a plain
+        // failure: retrying would replace the exe again and
+        // destroy the .old rollback copy of the previous version.
+        // The "installed:" prefix tells the UI to reopen only.
+        if let Err(e) = write_pending_marker(exe, version) {
+            return Err(format!(
+                "installed:the update is installed, but its rollback marker could not be written ({e}); reopening it now"
+            ));
+        }
+        Ok(exe.to_path_buf())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(staged);
     }
-    let _ = std::fs::remove_dir(&dir);
-    Ok(exe)
+    let _ = std::fs::remove_dir(dir);
+    result
 }
 
 /// Resolve a redirect `Location` against the current update URL.
@@ -999,7 +1145,7 @@ pub fn download_and_install_progress(
 /// paths resolve against the current host and directory. Anything
 /// else — http downgrades, scheme-relative URLs, `..` escapes, empty
 /// values — is refused. The result is always re-checked with
-/// `update_url_allowed` before any request is made.
+/// `redirect_allowed` before any request is made.
 pub fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
     let location = location.trim();
     if location.is_empty() || location.contains("..") {
@@ -1174,6 +1320,11 @@ fn https_get(
                 }
                 let mut out = Vec::new();
                 let mut buf = [0u8; 16384];
+                // Total deadline: per-read timeouts alone let a
+                // drip-feed inside 30 s keep the update busy
+                // forever. 30 min still fits a 7.5 MB exe on a
+                // very slow link.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
                 loop {
                     let mut read: u32 = 0;
                     if WinHttpReadData(
@@ -1187,6 +1338,9 @@ fn https_get(
                     }
                     if read == 0 {
                         break;
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return Err("download timed out".into());
                     }
                     out.extend_from_slice(&buf[..read as usize]);
                     progress(out.len() as u64, expected_total);
@@ -1208,8 +1362,11 @@ fn https_get(
                     break;
                 }
                 Ok(Err(location)) => match resolve_redirect_url(&current, &location) {
-                    Some(next) => current = next,
-                    None => {
+                    // Bound hop: asset CDN, the exact API URL, or
+                    // this repo's bound asset path only. Another
+                    // repo's release on github.com is refused.
+                    Some(next) if redirect_allowed(&current, &next) => current = next,
+                    _ => {
                         result = Err("update redirect refused".into());
                         break;
                     }
@@ -1319,6 +1476,121 @@ mod tests {
         assert!(!update_url_allowed("https://example.invalid/x"));
         assert!(!update_url_allowed("https://github.com@example.invalid/x"));
         assert!(!update_url_allowed("http://github.com/x"));
+    }
+
+    #[test]
+    fn asset_url_is_bound_to_this_repo_release_and_tag() {
+        let good = "https://github.com/iK4w4/AetherMode/releases/download/v0.3.5/AetherMode.exe";
+        assert!(release_asset_url_allowed(good, "v0.3.5"));
+        assert!(asset_url_for_version(good, "0.3.5"));
+        // Another repo, another tag, another file, encoded or
+        // query-smuggled paths: all refused however real the host.
+        for bad in [
+            "https://github.com/evil/AetherMode/releases/download/v0.3.5/AetherMode.exe",
+            "https://github.com/iK4w4/Other/releases/download/v0.3.5/AetherMode.exe",
+            "https://github.com/iK4w4/AetherMode/releases/download/v9.9.9/AetherMode.exe",
+            "https://github.com/iK4w4/AetherMode/releases/download/v0.3.5/other.exe",
+            "https://github.com/iK4w4/AetherMode/releases/download/v0.3.5/AetherMode.exe?x=1",
+            "https://github.com/iK4w4/AetherMode/releases/download/v0.3.5%2f..%2fAetherMode.exe",
+            "https://objects.githubusercontent.com/abc/AetherMode.exe",
+            "https://github.com@evil.invalid/iK4w4/AetherMode/releases/download/v0.3.5/AetherMode.exe",
+        ] {
+            assert!(!release_asset_url_allowed(bad, "v0.3.5"), "{bad}");
+            assert!(!asset_url_for_version(bad, "0.3.5"), "{bad}");
+        }
+        // Crafted release JSON: the foreign asset is dropped and
+        // the foreign page falls back to the releases index,
+        // while the version still parses.
+        let text = r#"{"tag_name":"v0.3.5","body":"notes","html_url":"https://github.com/evil/AetherMode/releases/tag/v0.3.5","assets":[
+          {"name":"AetherMode.exe","browser_download_url":"https://github.com/evil/AetherMode/releases/download/v0.3.5/AetherMode.exe","size":3,"digest":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#;
+        let r = parse_release_json(text).unwrap();
+        assert!(r.asset.is_none());
+        assert_eq!(r.html_url, RELEASES_PAGE);
+        // This repo's own page for the tag is kept.
+        let text = r#"{"tag_name":"v0.3.5","body":"notes","html_url":"https://github.com/iK4w4/AetherMode/releases/tag/v0.3.5","assets":[]}"#;
+        assert_eq!(
+            parse_release_json(text).unwrap().html_url,
+            "https://github.com/iK4w4/AetherMode/releases/tag/v0.3.5"
+        );
+    }
+
+    #[test]
+    fn redirect_hops_stay_bound_to_this_repo_or_cdn() {
+        let current = "https://github.com/iK4w4/AetherMode/releases/download/v0.3.5/AetherMode.exe";
+        assert!(redirect_allowed(
+            current,
+            "https://objects.githubusercontent.com/abc/AetherMode.exe?sig=1"
+        ));
+        assert!(redirect_allowed(
+            current,
+            "https://release-assets.githubusercontent.com/abc"
+        ));
+        assert!(redirect_allowed(current, current));
+        // Another repo's release, or any other github.com path.
+        assert!(!redirect_allowed(
+            current,
+            "https://github.com/evil/AetherMode/releases/download/v0.3.5/AetherMode.exe"
+        ));
+        assert!(!redirect_allowed(
+            current,
+            "https://github.com/iK4w4/AetherMode/releases"
+        ));
+        assert!(!redirect_allowed(current, "https://example.invalid/x"));
+        assert!(redirect_allowed(RELEASES_API, RELEASES_API));
+        assert!(!redirect_allowed(
+            RELEASES_API,
+            "https://api.github.com/repos/evil/AetherMode/releases/latest"
+        ));
+    }
+
+    #[test]
+    fn failed_install_removes_staged_file() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-stage-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stage = dir.join("AetherMode-update");
+        std::fs::create_dir_all(&stage).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        // Unmarked .old blocks replace_exe: staged file and its
+        // folder must not be left behind.
+        std::fs::write(old_exe_path(&exe), b"user copy").unwrap();
+        let staged = stage.join("AetherMode-new-1-0.exe");
+        std::fs::write(&staged, b"MZ-new").unwrap();
+        assert!(install_staged_update(&exe, &staged, &stage, "0.3.5").is_err());
+        assert!(!staged.exists());
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        // Success path installs and writes the pending marker.
+        std::fs::remove_file(old_exe_path(&exe)).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(&staged, b"MZ-new").unwrap();
+        assert_eq!(
+            install_staged_update(&exe, &staged, &stage, "0.3.5").unwrap(),
+            exe
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        assert!(pending_marker_path(&exe).exists());
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempt_marker_write_failure_is_returned_not_swallowed() {
+        let dir = std::env::temp_dir().join(format!("aethermode-attempt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        // Marker path blocked by a directory: the write fails and
+        // the caller (update_launch_attempt) logs + rolls back
+        // instead of silently retrying forever.
+        std::fs::create_dir(pending_marker_path(&exe)).unwrap();
+        assert!(write_attempt_marker(&exe, "0.3.5", 1).is_err());
+        std::fs::remove_dir(pending_marker_path(&exe)).unwrap();
+        write_attempt_marker(&exe, "0.3.5", 2).unwrap();
+        assert_eq!(read_pending_marker(&exe), Some(("0.3.5".into(), 2, false)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

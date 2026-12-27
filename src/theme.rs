@@ -12,7 +12,7 @@
 use egui::epaint::{RectShape, Shadow, Shape};
 use egui::{
     Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText,
-    Rounding, Sense, Stroke, Ui, Vec2,
+    Rounding, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
 // ------------------------------------------------------------------ grid
@@ -119,7 +119,7 @@ pub fn slider_key_value(value: u32, lo: u32, hi: u32, key: egui::Key, shift: boo
 pub fn slider(
     ui: &mut Ui,
     p: &Palette,
-    _id: &str,
+    id: &str,
     value: &mut u32,
     lo: u32,
     hi: u32,
@@ -131,7 +131,7 @@ pub fn slider(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), sense);
     let knob_r = 8.0;
     let track = Rect::from_min_max(
         Pos2::new(rect.left() + knob_r, rect.center().y - 3.0),
@@ -167,28 +167,38 @@ pub fn slider(
                     },
                 );
             });
-            let shift = ui.input(|i| i.modifiers.shift);
-            for key in [
-                egui::Key::ArrowRight,
-                egui::Key::ArrowUp,
-                egui::Key::ArrowLeft,
-                egui::Key::ArrowDown,
-                egui::Key::PageUp,
-                egui::Key::PageDown,
-                egui::Key::Home,
-                egui::Key::End,
-            ] {
-                if ui.input(|i| i.key_pressed(key)) {
-                    if let Some(new) = slider_key_value(*value, lo, hi, key, shift) {
-                        if new != *value {
-                            *value = new;
-                            changed = true;
+            // Ctrl/Alt+arrows belong to the app/OS, not the slider.
+            if ui.input(|i| i.modifiers.ctrl || i.modifiers.alt) {
+                // fall through to painting only
+            } else {
+                let shift = ui.input(|i| i.modifiers.shift);
+                for key in [
+                    egui::Key::ArrowRight,
+                    egui::Key::ArrowUp,
+                    egui::Key::ArrowLeft,
+                    egui::Key::ArrowDown,
+                    egui::Key::PageUp,
+                    egui::Key::PageDown,
+                    egui::Key::Home,
+                    egui::Key::End,
+                ] {
+                    if ui.input(|i| i.key_pressed(key)) {
+                        if let Some(new) = slider_key_value(*value, lo, hi, key, shift) {
+                            if new != *value {
+                                *value = new;
+                                changed = true;
+                            }
                         }
                     }
                 }
             }
         }
     }
+    scroll_focus_into_view(&resp);
+    if changed {
+        resp.mark_changed();
+    }
+    resp.widget_info(|| WidgetInfo::slider(enabled, *value as f64, format!("{id}, {lo} to {hi}")));
 
     let painter = ui.painter();
     inset_surface(painter, track, 3.0, p, p.inset, p.inset_border);
@@ -267,6 +277,15 @@ pub const TWO_COL_MIN_W: f32 = 980.0;
 /// GUTTER apart and both outer edges stay flush with the content.
 pub fn settings_col_width(content_w: f32) -> f32 {
     ((content_w - GUTTER) * 0.5).max(0.0)
+}
+
+/// Width of one of two equal columns separated by a single explicit
+/// G3 gap (Scan / About rows): two columns plus that one gap fill
+/// `content_w` exactly. The row must zero its item_spacing: the
+/// default G2 spacing also lands on both sides of the explicit
+/// add_space(G3), which ran these rows 8 px past the right edge.
+pub fn two_col_width(content_w: f32) -> f32 {
+    ((content_w - G3) * 0.5).max(0.0)
 }
 
 /// Slider track width inside a card of inner width `inner_w`: label
@@ -911,11 +930,35 @@ pub fn inset_surface(
 /// keyboard focus. Nothing else is ever ringed.
 pub fn focus_ring(painter: &egui::Painter, rect: Rect, rounding: f32, focused: bool, p: &Palette) {
     if focused {
+        // Two-tone ring on the exact control: accent alone is invisible
+        // on accent-filled controls (Apply, primary, selected, switch
+        // on), where accent == ring colour. The inner contrasting line
+        // (dark on dark theme, white on light) stays visible on both
+        // accent fills and card grounds.
         painter.rect_stroke(
             rect.shrink(1.0),
             (rounding - 1.0).max(0.0),
             Stroke::new(2.0_f32, p.accent_ring),
         );
+        let inner = if matches!(p.kind, ThemeKind::Dark) {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(10, 30, 45)
+        };
+        painter.rect_stroke(
+            rect.shrink(3.0),
+            (rounding - 3.0).max(0.0),
+            Stroke::new(1.0_f32, inner),
+        );
+    }
+}
+
+/// Keyboard focus must never land off-screen: when a control gains
+/// focus by Tab/arrows, scroll it into view (egui ScrollArea has no
+/// keyboard scrolling of its own).
+pub fn scroll_focus_into_view(resp: &Response) {
+    if resp.gained_focus() {
+        resp.scroll_to_me(Some(egui::Align::Center));
     }
 }
 
@@ -974,6 +1017,8 @@ pub fn nav_row(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    scroll_focus_into_view(&resp);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
     resp
 }
 
@@ -984,6 +1029,13 @@ pub enum BtnKind {
     Ghost,
     Danger,
     DangerFilled,
+}
+
+/// Scale RGB only, alpha stays opaque (gamma_multiply scales alpha too).
+pub fn opaque_scale(c: Color32, f: f32) -> Color32 {
+    let [r, g, b, _] = c.to_array();
+    let s = |v: u8| ((v as f32 * f).round()).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(s(r), s(g), s(b))
 }
 
 /// Flat button: fill plus border, darker while pressed.
@@ -1054,13 +1106,16 @@ pub fn button_icon(
         BtnKind::DangerFilled => {
             // The filled danger surface is a deeper red than the danger text
             // token so a white label keeps WCAG AA contrast on it.
-            let base = p.danger.gamma_multiply(0.72);
+            // Opaque darkened red: gamma_multiply also scales alpha,
+            // which composited over the card and dropped the white
+            // label below WCAG AA in hover/pressed states.
+            let base = opaque_scale(p.danger, 0.65);
             let f = if !enabled {
                 p.inset
             } else if down {
-                base.gamma_multiply(0.85)
+                opaque_scale(base, 0.85)
             } else if hovered {
-                base.gamma_multiply(1.10)
+                opaque_scale(base, 1.10)
             } else {
                 base
             };
@@ -1068,7 +1123,7 @@ pub fn button_icon(
                 f,
                 if enabled { Color32::WHITE } else { p.faint },
                 if enabled {
-                    p.danger.gamma_multiply(0.7)
+                    opaque_scale(p.danger, 0.7)
                 } else {
                     p.border
                 },
@@ -1188,6 +1243,8 @@ pub fn button_icon(
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    scroll_focus_into_view(&resp);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     resp
 }
 
@@ -1275,6 +1332,7 @@ pub fn icon_button(
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    scroll_focus_into_view(&resp);
     resp
 }
 
@@ -1293,7 +1351,7 @@ pub fn switch(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(W_SWITCH, H_SWITCH), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(W_SWITCH, H_SWITCH), sense);
     let mut changed = false;
     if enabled && resp.clicked() {
         *on = !*on;
@@ -1304,11 +1362,36 @@ pub fn switch(
         ui.ctx().animate_bool(egui::Id::new(id), *on),
         reduced_motion,
     );
+    scroll_focus_into_view(&resp);
+    if changed {
+        resp.mark_changed();
+    }
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, id));
     paint_switch(ui.painter(), rect, p, t, enabled, resp.has_focus());
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     changed
+}
+
+/// Busy spinner that respects reduced motion. egui's Spinner
+/// requests a repaint every frame, so with Windows animation
+/// effects off it still spun at vsync; reduced motion gets a
+/// static ring in the same box and requests no repaint at all.
+/// The label beside it carries the meaning either way.
+pub fn spinner(ui: &mut Ui, p: &Palette, size: f32, reduced_motion: bool) {
+    if !reduced_motion {
+        ui.add(egui::Spinner::new().color(p.accent).size(size));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_stroke(
+        rect.center(),
+        size * 0.5 - 2.0,
+        Stroke::new(2.0_f32, p.border),
+    );
+    painter.circle_filled(Pos2::new(rect.center().x, rect.top() + 2.0), 2.0, p.accent);
 }
 
 /// Neutral chip for header facts: flat card ground, dim text, hairline.
@@ -1766,6 +1849,7 @@ pub fn apply_button(
             font_id(F::Sb, 15.0),
             p.text,
         );
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, false, &text));
         return resp;
     }
     let down = enabled && resp.is_pointer_button_down_on();
@@ -1791,6 +1875,8 @@ pub fn apply_button(
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    scroll_focus_into_view(&resp);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     resp
 }
 
@@ -1992,11 +2078,22 @@ mod tests {
                 ("primary pressed", p.accent_pressed, p.on_accent),
                 (
                     "danger filled",
-                    p.danger.gamma_multiply(0.72),
+                    opaque_scale(p.danger, 0.65),
+                    Color32::WHITE,
+                ),
+                (
+                    "danger filled hover",
+                    opaque_scale(opaque_scale(p.danger, 0.65), 1.10),
+                    Color32::WHITE,
+                ),
+                (
+                    "danger filled pressed",
+                    opaque_scale(opaque_scale(p.danger, 0.65), 0.85),
                     Color32::WHITE,
                 ),
             ] {
                 let ratio = contrast(fg, bg);
+                assert_eq!(bg.a(), 255, "{kind:?} {name} must be opaque");
                 assert!(ratio >= 4.5, "{kind:?} {name}: {ratio:.2}:1 < 4.5:1");
             }
         }
@@ -2309,6 +2406,57 @@ mod tests {
             assert_eq!(h % G1, 0.0);
         }
         const { assert!(CONTROL_H < ROW_H) }
+    }
+
+    #[test]
+    fn two_col_rows_fill_the_width_exactly() {
+        // Scan / About two-column rows: two columns + the single
+        // explicit G3 gap = content width, no 8 px overflow, at
+        // the two-column threshold and wide widths alike.
+        for w in [980.0, 1168.0, 1648.0] {
+            assert_eq!(two_col_width(w) * 2.0 + G3, w);
+        }
+        assert_eq!(two_col_width(0.0), 0.0);
+    }
+
+    #[test]
+    fn reduced_motion_spinner_requests_no_repaint() {
+        // The whole point: a static ring must not arm the vsync
+        // repaint egui's Spinner requests every frame.
+        let ctx = egui::Context::default();
+        // Warm frame first: egui itself requests one repaint on
+        // the very first frame whatever is painted.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                spinner(ui, &palette(ThemeKind::Dark), 18.0, true);
+            });
+        });
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                spinner(ui, &palette(ThemeKind::Dark), 18.0, true);
+            });
+        });
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
+        // And the animated one really does ask for the next frame,
+        // so the reduced branch is the difference, not the harness.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                spinner(ui, &palette(ThemeKind::Dark), 18.0, false);
+            });
+        });
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                spinner(ui, &palette(ThemeKind::Dark), 18.0, false);
+            });
+        });
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO
+        );
     }
 
     #[test]

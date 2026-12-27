@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.5
+
+### Changed
+
+- **Settings GPU card cost** — app running state, preference readback and file checks refresh at most every two seconds per app instead of enumerating every process on every frame.
+- **Process enumeration cost** — the running-app check prefilters plain paths on the snapshot exe name and computes its match keys once, so it opens only same-named processes instead of every process on the machine, and diagnostics no longer reopen matched processes to reread their paths; update hashing no longer copies the whole download to append padding.
+- **Reduced motion spinner** — busy spinners stay still and request no repaint when Windows animations are off.
+
+### Fixed
+
+- **Plan identity** — a same-named plan this app never recorded is never overwritten, deleted or claimed as a keeper; it is left untouched and named, and a duplicate whose deletion failed stays tracked so rollback retries it.
+- **GPU preference hives** — an unknown signed-in user is warned instead of silent success, the global DirectX flag reaches the signed-in user's hive, unknown hive names fail closed, and clearing an app reports leftovers instead of claiming success.
+- **Snapshot and config salvage** — a pre-existing registry value of the wrong type no longer blocks apply, UNC app paths keep their server share, unusable paired settings derive from their partner, and GPU preference clamps are named.
+- **Honest state** — verify failures log as errors, rollback and drift clear the green Verified claim, Reset backs up unsaved edits, GPU remove reports save failure, launch works with GPU policies off, and edits are gated while an update installs.
+- **Update trust** — the asset URL must name this repository's exact release, staged files are cleaned on every install failure, a failed attempt-marker write rolls back instead of retrying forever, and confirmation waits for the second frame.
+- **Alignment** — Scan and About two-column rows fill their width exactly instead of painting 8 px past the edge, and page cards end on the same right edge as the header instead of 16 px short of it.
+- **Keyboard and screen readers** — dialog focus can no longer escape behind the modal, Tab focus scrolls into view, the focus ring stays visible on accent-filled controls, shortcuts no longer fire while typing, text size multiplies Windows display scaling instead of cancelling it, and controls expose names, roles and states to screen readers through AccessKit.
+- **Safety and recovery** — a pre-activation abort never tells you to roll back over the working mode, applied-and-verified requires the mode plan still active at the end, rollback proves its backup was consumed, GPU sibling tokens changed after apply survive snapshot, clear and rollback, preservation copies are flushed to disk, invalid-text config and state heal with a backup instead of dead-ending every save, and huge config lists deduplicate in linear time.
+- **Danger button contrast** — filled danger buttons are opaque in every state, so their white label keeps WCAG AA contrast on hover and press.
+- **Close, sensor and worker honesty** — closing is refused while an update installs or reopens instead of exiting mid-swap, hung sensor polls back off 30, 60 then 120 seconds instead of spawning a new thread every 10 seconds, and a background or update task that ends without answering is reported and stays retryable instead of leaving the window busy or silent.
+- **Slider keys and list-editor focus** — Ctrl/Alt+arrows no longer step a focused slider, and the Settings list editors show a focus ring while typing.
+- **Rollback consumption order** — the backup snapshot is removed before its pointer and GPU preference originals clear only after consumption is proven, so a locked snapshot stays reachable for the retry instead of stranding unreachable, cleanup failures after consumption warn instead of claiming a kept backup, and the running-app name prefilter applies only to plain paths so Squirrel version-folder apps are never missed.
+
 ## 0.3.4
 
 ### Changed

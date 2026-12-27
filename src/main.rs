@@ -161,6 +161,17 @@ enum CloseAction {
     BlockUpdate,
 }
 
+/// Backoff after consecutive hung sensor polls: 30 s, 60 s, then
+/// 120 s cap. Abandoned hung threads stay bounded instead of one
+/// new thread every 10 s for a whole session.
+fn sensor_timeout_backoff(timeouts: u32) -> Duration {
+    match timeouts {
+        0 | 1 => Duration::from_secs(30),
+        2 => Duration::from_secs(60),
+        _ => Duration::from_secs(120),
+    }
+}
+
 fn close_action(
     busy: bool,
     dirty: bool,
@@ -185,6 +196,25 @@ fn close_action(
 /// dialog. egui's own Tab focus movement is consumed before any
 /// widget sees it, so this is the only mover and every button
 /// stays reachable in both directions.
+/// Lock egui's own focus movement on a modal button: egui records
+/// Tab/arrow direction in begin_pass, before update() can consume
+/// the keys, so consuming them later does not stop focus escaping
+/// behind the dialog. The lock filter is the supported stop; the
+/// manual trap then moves focus between dialog buttons only.
+fn lock_modal_focus(ctx: &egui::Context, resp: &egui::Response) {
+    ctx.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            resp.id,
+            egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
+}
+
 fn modal_tab_target(focused: Option<usize>, count: usize, shift: bool) -> usize {
     if count == 0 {
         return 0;
@@ -463,6 +493,113 @@ struct LogRowsCache {
     offsets: Vec<f32>,
 }
 
+/// A cached reading is fresh only inside its TTL; no reading at all
+/// is never fresh. One rule for the per-app GPU status cache, so a
+/// frame can never re-enumerate processes or re-read the registry
+/// just because the window repainted.
+fn cache_fresh(age: Option<Duration>, ttl: Duration) -> bool {
+    age.map(|a| a < ttl).unwrap_or(false)
+}
+
+/// Log level for one verify readback line, from the same row
+/// classification the verified-values table paints: a mismatch,
+/// unreadable-after-write, MISSING or bare failure line is an
+/// error, never Info; a skipped-but-unreadable row warns; a match
+/// is Ok; other skipped rows stay Info.
+fn verify_log_level(line: &str) -> LogLevel {
+    let owned = [line.to_string()];
+    match verify_rows(&owned).first().and_then(|r| r.ok) {
+        Some(true) => LogLevel::Ok,
+        Some(false) if line.contains("skipped") => LogLevel::Warn,
+        Some(false) => LogLevel::Error,
+        None => LogLevel::Info,
+    }
+}
+
+/// Log level for one drift-check line: every drift finding warns,
+/// including the "Drift found:" summary and an unreadable active
+/// plan (both used to log Info under a warning toast); a clean
+/// check is Ok; skipped/context lines stay Info.
+fn drift_log_level(line: &str) -> LogLevel {
+    if line.starts_with("Drift:")
+        || line.starts_with("Drift found:")
+        || line == "Active plan unreadable."
+    {
+        LogLevel::Warn
+    } else if line.starts_with("No drift") {
+        LogLevel::Ok
+    } else {
+        LogLevel::Info
+    }
+}
+
+fn drift_bad_count(lines: &[String]) -> usize {
+    lines.iter().filter(|l| l.starts_with("Drift:")).count()
+}
+
+/// Tone of the current Verified claim, shared by the header chip
+/// and the Diagnostics chip so neither can stay green after the
+/// state it claims has moved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClaimTone {
+    Success,
+    Warning,
+    Danger,
+    Dim,
+}
+
+/// The Verified claim as it stands now, not as the apply left it:
+/// a rollback (or a failed one) and found drift both retire the
+/// green claim, a partial verify warns, and no verify yet is dim,
+/// never green.
+fn verified_claim(report: Option<&Report>, drift_bad: usize) -> (String, ClaimTone) {
+    let Some(r) = report.filter(|r| r.verify_checked > 0) else {
+        return ("Not verified yet".into(), ClaimTone::Dim);
+    };
+    let base = format!("Verified {}/{}", r.verify_ok, r.verify_checked);
+    if r.rollback_error.is_some() {
+        (format!("{base} \u{b7} rollback failed"), ClaimTone::Danger)
+    } else if r.rolled_back {
+        (format!("{base} \u{b7} rolled back"), ClaimTone::Danger)
+    } else if drift_bad > 0 {
+        (
+            format!("{base} \u{b7} {drift_bad} drift"),
+            ClaimTone::Warning,
+        )
+    } else if r.verify_ok == r.verify_checked {
+        (base, ClaimTone::Success)
+    } else {
+        (base, ClaimTone::Warning)
+    }
+}
+
+fn claim_color(p: &Palette, tone: ClaimTone) -> egui::Color32 {
+    match tone {
+        ClaimTone::Success => p.success,
+        ClaimTone::Warning => p.warning,
+        ClaimTone::Danger => p.danger,
+        ClaimTone::Dim => p.dim,
+    }
+}
+
+/// Launch/Restart proceed when the GPU preference write landed, or
+/// when GPU policies are off and nothing was meant to be written:
+/// turning the policy off must not block starting the app. A real
+/// write failure still blocks, so the app never launches onto the
+/// wrong GPU under a success toast.
+fn launch_after_gpu_apply(policies_on: bool, apply_ok: bool) -> bool {
+    !policies_on || apply_ok
+}
+
+/// An update is confirmed only once a whole frame has completed:
+/// confirming at the start of the first update() would clear the
+/// rollback marker before anything was presented, so a first frame
+/// that hangs or panics mid-render would still count as working.
+/// The second frame's start is the first proof frame one landed.
+fn update_confirm_due(frames_completed: u8, already_confirmed: bool) -> bool {
+    !already_confirmed && frames_completed >= 1
+}
+
 struct App {
     ctx: egui::Context,
     hw: Option<Hardware>,
@@ -534,7 +671,10 @@ struct App {
     problems_cache: Option<(Instant, Vec<Problem>)>,
     /// Cached settings warnings keyed by the exact config (with the
     /// list texts folded in) they were computed from.
-    warnings_cache: Option<(Config, Vec<String>)>,
+    /// Key includes has_discrete: the same config warns
+    /// differently once the scan lands, and a config-only key
+    /// served the pre-scan warnings forever.
+    warnings_cache: Option<(Config, bool, Vec<String>)>,
     /// Cached log filter rows + level counts, keyed by log length,
     /// filter text and level filter.
     log_rows_cache: Option<LogRowsCache>,
@@ -551,6 +691,12 @@ struct App {
     gpu_verdicts: Vec<(String, AppGpuVerdict)>,
     gpu_verdict_at: Option<Instant>,
     gpu_verdict_rx: Option<Receiver<Vec<(String, AppGpuVerdict)>>>,
+    /// Per-app GPU status (exists, running, Windows readback),
+    /// refreshed at most every 2 s per app: app_running enumerates
+    /// every process, so reading it, the registry readback and
+    /// is_file on every Settings frame was the app's biggest CPU
+    /// cost while the page was open.
+    gpu_app_status: std::collections::HashMap<String, (Instant, bool, bool, Option<u32>)>,
     /// Path of the app the Restart confirm dialog is about.
     restart_target: Option<String>,
     /// Result of a background app restart, for the toast.
@@ -565,6 +711,10 @@ struct App {
     sensors_ever_polled: bool,
     sensor_started: Option<Instant>,
     last_sensor_poll: Option<Instant>,
+    /// Consecutive sensor timeouts + earliest respawn: a hung
+    /// driver must not accumulate abandoned threads every 10 s.
+    sensor_timeouts: u32,
+    sensor_retry_after: Option<Instant>,
     /// Modal that already received its initial focus.
     modal_focused: Option<Modal>,
     /// Tab press consumed for the modal this frame: Some(shift).
@@ -611,8 +761,12 @@ struct App {
     /// Installed exe waiting to be reopened (spawn failed once:
     /// retry reopens, never re-downloads).
     update_ready_exe: Option<std::path::PathBuf>,
-    /// First frame after an update confirms the new version works.
+    /// First presented frame after an update confirms the new
+    /// version works (see update_confirm_due).
     update_confirmed: bool,
+    /// Whole update() frames completed, capped at 2: the update
+    /// confirmation waits for the second frame to start.
+    frames_completed: u8,
     /// App logo texture (the shipped icon, embedded as raw RGBA).
     logo: egui::TextureHandle,
     /// Debug harness only: frames rendered and sensor samples landed, so a
@@ -694,6 +848,7 @@ impl App {
             gpu_verdicts: Vec::new(),
             gpu_verdict_at: None,
             gpu_verdict_rx: None,
+            gpu_app_status: std::collections::HashMap::new(),
             restart_target: None,
             notice_rx: None,
             cfg,
@@ -744,6 +899,8 @@ impl App {
             sensors_ever_polled: false,
             sensor_started: None,
             last_sensor_poll: None,
+            sensor_timeouts: 0,
+            sensor_retry_after: None,
             modal_focused: None,
             modal_tab: None,
             busy_job: "",
@@ -770,6 +927,7 @@ impl App {
             update_progress_rx: None,
             update_ready_exe: None,
             update_confirmed: false,
+            frames_completed: 0,
             logo,
             #[cfg(debug_assertions)]
             frame_count: 0,
@@ -1357,6 +1515,8 @@ impl App {
                 Ok(sensors) => {
                     self.sensor_inflight = false;
                     self.sensor_started = None;
+                    self.sensor_timeouts = 0;
+                    self.sensor_retry_after = None;
                     #[cfg(debug_assertions)]
                     {
                         self.sample_count += 1;
@@ -1398,8 +1558,14 @@ impl App {
                         self.sensor_inflight = false;
                         self.sensor_started = None;
                         self.sensor_rx = None;
+                        self.sensor_timeouts = self.sensor_timeouts.saturating_add(1);
+                        let backoff = sensor_timeout_backoff(self.sensor_timeouts);
+                        self.sensor_retry_after = Some(Instant::now() + backoff);
                         self.push_log(
-                            "Sensor poll timed out and was restarted.".into(),
+                            format!(
+                                "Sensor poll timed out; retrying in {} s.",
+                                backoff.as_secs()
+                            ),
                             LogLevel::Warn,
                         );
                     }
@@ -1424,7 +1590,11 @@ impl App {
             return;
         };
         let age = self.last_sensor_poll.map(|t| t.elapsed());
-        if poll_due(age, cadence, self.sensor_inflight) {
+        let retry_blocked = self
+            .sensor_retry_after
+            .map(|at| Instant::now() < at)
+            .unwrap_or(false);
+        if !retry_blocked && poll_due(age, cadence, self.sensor_inflight) {
             self.sensor_inflight = true;
             self.sensor_started = Some(Instant::now());
             self.last_sensor_poll = Some(Instant::now());
@@ -1519,6 +1689,10 @@ impl App {
     /// Save with the same words everywhere: the Settings save bar and
     /// Ctrl+S share this, so the result never reads two ways.
     fn save_settings_ui(&mut self) {
+        if self.update_phase.installing() {
+            self.toast("Update is installing. Save when it finishes.".into(), false);
+            return;
+        }
         match self.save_settings() {
             Ok(corrections) => {
                 for c in &corrections {
@@ -1589,7 +1763,37 @@ impl App {
         }
     }
 
+    /// One app's (exists, running, Windows readback), cached ~2 s
+    /// per app. app_running enumerates every process on the
+    /// machine; doing that plus the registry readback and is_file
+    /// for every listed app on every Settings frame was the
+    /// biggest CPU cost in the app while the page was open.
+    fn gpu_app_status_cached(&mut self, path: &str) -> (bool, bool, Option<u32>) {
+        if let Some(&(at, exists, running, readback)) = self.gpu_app_status.get(path) {
+            if cache_fresh(Some(at.elapsed()), Duration::from_secs(2)) {
+                return (exists, running, readback);
+            }
+        }
+        let status = (
+            std::path::Path::new(path).is_file(),
+            platform::app_running(std::path::Path::new(path)),
+            platform::gpu_app_readback(path),
+        );
+        self.gpu_app_status.insert(
+            path.to_string(),
+            (Instant::now(), status.0, status.1, status.2),
+        );
+        status
+    }
+
     fn add_gpu_app(&mut self, path: std::path::PathBuf) {
+        if self.update_phase.installing() {
+            self.toast(
+                "Update is installing. Add the app when it finishes.".into(),
+                false,
+            );
+            return;
+        }
         let picked = path.display().to_string();
         // Discord and friends: the picked file is often Update.exe
         // or an old version folder. Store the real program exe.
@@ -1635,6 +1839,21 @@ impl App {
     /// relaunch. The result lands as a toast; the UI never freezes
     /// waiting for another program to close.
     fn restart_gpu_app(&mut self, path: String) {
+        if self.notice_rx.is_some() {
+            self.toast(
+                "A restart is already running. Wait for it to finish.".into(),
+                false,
+            );
+            return;
+        }
+        if self.update_phase.installing() {
+            self.toast(
+                "Update is installing. Restart the app when it finishes.".into(),
+                false,
+            );
+            return;
+        }
+        self.gpu_app_status.remove(&path);
         let pref = platform::gpu_app_readback(&path);
         let (tx, rx) = channel();
         self.notice_rx = Some(rx);
@@ -2119,7 +2338,8 @@ impl App {
                         );
                     }
                     for v in &report.verify {
-                        self.push_log_group(v.clone(), LogLevel::Info, LogGroup::Verify);
+                        let level = verify_log_level(v);
+                        self.push_log_group(v.clone(), level, LogGroup::Verify);
                     }
                     for m in &report.manual {
                         // Guidance, not a warning: a perfect apply must
@@ -2203,11 +2423,7 @@ impl App {
                     self.busy = false;
                     self.busy_since = None;
                     for line in &lines {
-                        let level = if line.starts_with("Drift:") {
-                            LogLevel::Warn
-                        } else {
-                            LogLevel::Info
-                        };
+                        let level = drift_log_level(line);
                         self.push_log_group(line.clone(), level, LogGroup::Apply);
                     }
                     self.drift = lines;
@@ -2224,8 +2440,19 @@ impl App {
                     self.has_backup_cache = None;
                     self.busy = false;
                     self.busy_since = None;
+                    // Either way the mode the report verified is no
+                    // longer the state on the machine, so the green
+                    // Verified claim retires with it: mark the
+                    // report (history stays readable) and clear the
+                    // saved verify flag and stale drift rows.
+                    self.state.verify_ok = false;
+                    self.drift.clear();
+                    self.verify_cache = None;
                     match result {
                         Ok(msg) => {
+                            if let Some(r) = &mut self.last_report {
+                                r.rolled_back = true;
+                            }
                             self.push_log(msg.clone(), LogLevel::Ok);
                             self.toast("Rollback complete.".into(), true);
                             self.state.last_mode = None;
@@ -2233,6 +2460,10 @@ impl App {
                             self.save_state_logged();
                         }
                         Err(e) => {
+                            if let Some(r) = &mut self.last_report {
+                                r.rollback_error = Some(e.clone());
+                            }
+                            self.save_state_logged();
                             self.push_log(e.clone(), LogLevel::Error);
                             self.toast(e, false);
                         }
@@ -2277,6 +2508,9 @@ impl App {
     }
 
     fn set_theme_pref(&mut self, pref: ThemePreference) {
+        if self.update_phase.installing() {
+            return;
+        }
         self.theme_pref = pref;
         self.state.theme = pref.label().into();
         self.save_state_logged();
@@ -2284,6 +2518,9 @@ impl App {
     }
 
     fn set_live_speed(&mut self, speed: LiveUpdateSpeed) {
+        if self.update_phase.installing() {
+            return;
+        }
         if speed == self.live_speed {
             return;
         }
@@ -2874,7 +3111,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Text size applies to every frame, including the
         // already-running window and modals.
-        ctx.set_pixels_per_point(self.cfg.text_scale_factor());
+        // Zoom factor, not pixels-per-point: ppp would cancel the
+        // Windows display scaling (150% display + 100% text rendered
+        // at 100% physical). Zoom multiplies the native DPI instead.
+        ctx.set_zoom_factor(self.cfg.text_scale_factor());
         if self.already_running {
             self.already_running_ui(ctx);
             return;
@@ -2906,9 +3146,12 @@ impl eframe::App for App {
         } else {
             self.modal_tab = None;
         }
-        if !self.update_confirmed {
-            // First rendered frame: if this copy came from an update,
-            // it works — clear the pending marker and the old exe.
+        if update_confirm_due(self.frames_completed, self.update_confirmed) {
+            // A whole frame completed and was presented, and this
+            // second frame started: if this copy came from an
+            // update, it works — clear the pending marker and the
+            // old exe. Confirming at the first frame's start would
+            // clear the rollback before anything was shown.
             self.update_confirmed = true;
             update::confirm_update_started();
         }
@@ -2934,7 +3177,11 @@ impl eframe::App for App {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() && self.modal == Modal::None && !self.busy {
+        if !dropped.is_empty()
+            && self.modal == Modal::None
+            && !self.busy
+            && !self.update_phase.installing()
+        {
             self.tab = Tab::Settings;
             for path in dropped {
                 self.add_gpu_app(path);
@@ -3056,7 +3303,10 @@ impl eframe::App for App {
                             // only on a truly huge window does content cap,
                             // centred with balanced margins, never a narrow
                             // column in a sea of empty space.
-                            let avail = (ui.available_width() - theme::SCROLL_GUTTER).max(0.0);
+                            // Solid scrollbar already reserves SCROLL_GUTTER inside
+                            // available_width; subtracting it again left cards
+                            // 16px short of the header/status right edge.
+                            let avail = ui.available_width().max(0.0);
                             let target = avail.min(1728.0);
                             let margin = ((avail - target) * 0.5).max(0.0);
                             ui.horizontal(|ui| {
@@ -3080,6 +3330,15 @@ impl eframe::App for App {
 
         self.toast_ui(ctx);
         self.modal_ui(ctx);
+        // This frame completed; arm one more so the update
+        // confirmation (second frame) always gets its chance even
+        // on an otherwise idle window.
+        if self.frames_completed < 2 {
+            self.frames_completed += 1;
+            if !self.update_confirmed {
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -3176,7 +3435,11 @@ impl App {
             return;
         }
         let mods = ctx.input(|i| i.modifiers);
-        if help_key_opens(false, mods.ctrl, mods.alt, mods.shift)
+        // While typing in a text field, page/rescan/find shortcuts
+        // must not fire mid-edit; Ctrl+S save stays global.
+        let typing = ctx.wants_keyboard_input();
+        if !typing
+            && help_key_opens(false, mods.ctrl, mods.alt, mods.shift)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
         {
             self.modal = Modal::Shortcuts;
@@ -3195,7 +3458,8 @@ impl App {
         }
         // Plain F5 only: Ctrl, Alt or Shift with F5 stays with
         // Windows (Ctrl+F5 is its hard-refresh form elsewhere).
-        if !mods.ctrl
+        if !typing
+            && !mods.ctrl
             && !mods.alt
             && !mods.shift
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
@@ -3207,13 +3471,20 @@ impl App {
         if !mods.ctrl || mods.alt {
             return;
         }
-        if !mods.shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R)) {
+        if !typing
+            && !mods.shift
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R))
+        {
             self.refresh_key();
             ctx.request_repaint();
             return;
         }
         if !mods.shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
-            match save_key_action(self.settings_dirty(), self.busy, false) {
+            match save_key_action(
+                self.settings_dirty(),
+                self.busy || self.update_phase.installing(),
+                false,
+            ) {
                 SaveKeyAction::Save => self.save_settings_ui(),
                 SaveKeyAction::AlreadySaved => self.toast("Settings already saved.".into(), true),
                 SaveKeyAction::WaitForJob => {
@@ -3224,7 +3495,8 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if find_key_opens(false, mods.alt, mods.shift)
+        if !typing
+            && find_key_opens(false, mods.alt, mods.shift)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
         {
             if self.tab != Tab::Log {
@@ -3232,6 +3504,9 @@ impl App {
             }
             self.focus_log_filter = true;
             ctx.request_repaint();
+            return;
+        }
+        if typing {
             return;
         }
         let target = ctx.input_mut(|i| {
@@ -3441,7 +3716,15 @@ impl App {
                                 ThemePreference::Dark => "Always dark",
                                 ThemePreference::Light => "Always light",
                             };
-                            if theme::button(ui, &p, kind, pref.title(), btn_w, H_CTRL_SM, true)
+                            if theme::button(
+                                    ui,
+                                    &p,
+                                    kind,
+                                    pref.title(),
+                                    btn_w,
+                                    H_CTRL_SM,
+                                    !self.update_phase.installing(),
+                                )
                                 .on_hover_text(hover)
                                 .clicked()
                             {
@@ -3543,10 +3826,11 @@ impl App {
                     tw + gw + G3 * 2.0
                 };
                 // Verified chip, only when a report really exists.
+                // Colour and words follow the claim as it stands:
+                // drift or a rollback since the apply retire green.
                 if let Some(r) = &self.last_report {
                     if r.verify_checked > 0 {
-                        let ok_all = r.verify_ok == r.verify_checked;
-                        let text = format!("Verified {}/{}", r.verify_ok, r.verify_checked);
+                        let (text, tone) = verified_claim(Some(r), drift_bad_count(&self.drift));
                         let w = chip_w(ui, None, &text);
                         if let Some(rect) = place(ui, w) {
                             let mut child = ui.new_child(
@@ -3554,13 +3838,7 @@ impl App {
                                     .max_rect(rect)
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             );
-                            theme::chip_tone(
-                                &mut child,
-                                &p,
-                                None,
-                                &text,
-                                if ok_all { p.success } else { p.warning },
-                            );
+                            theme::chip_tone(&mut child, &p, None, &text, claim_color(&p, tone));
                         }
                     }
                 }
@@ -3774,9 +4052,9 @@ impl App {
             }
             Modal::Rollback => self.busy || update_busy || !self.has_backup(),
             Modal::Reset | Modal::ReloadSettings => self.busy || update_busy,
-            Modal::CloseBusy => !self.busy && !update_busy,
+            Modal::CloseBusy => (!self.busy && !update_busy) || self.update_phase.installing(),
             Modal::CloseUnsaved => self.busy || !self.settings_dirty(),
-            Modal::RestartApp => self.busy || self.restart_target.is_none(),
+            Modal::RestartApp => self.busy || update_busy || self.restart_target.is_none(),
             Modal::Shortcuts => false,
             Modal::None => false,
         };
@@ -3901,7 +4179,12 @@ impl App {
             Modal::RestartApp => (
                 "Restart this app?",
                 format!(
-                    "{} will be asked to close, then launched again so the GPU choice takes effect. Save prompts still appear; nothing is force-closed. Save your work first.",
+                    "{1} will be asked to close, then launched again{0}. Save prompts still appear; nothing is force-closed. Save your work first.",
+                    if self.cfg.apply_gpu_preferences {
+                        " so the GPU choice takes effect"
+                    } else {
+                        " (GPU preferences are turned off in Policies, so no GPU choice is written)"
+                    },
                     self.restart_target
                         .as_deref()
                         .map(|p| GpuApp {
@@ -3979,6 +4262,7 @@ impl App {
                         // on open, Esc closes too.
                         let close =
                             theme::button(ui, &p, confirm_kind, confirm_label, 0.0, H_CTRL, true);
+                        lock_modal_focus(ctx, &close);
                         if self.modal_focused != Some(self.modal) {
                             close.request_focus();
                             self.modal_focused = Some(self.modal);
@@ -4035,6 +4319,9 @@ impl App {
                             H_CTRL,
                             true,
                         );
+                        lock_modal_focus(ctx, &save);
+                        lock_modal_focus(ctx, &discard);
+                        lock_modal_focus(ctx, &cancel);
                         if self.modal_focused != Some(self.modal) {
                             cancel.request_focus();
                             self.modal_focused = Some(self.modal);
@@ -4075,6 +4362,8 @@ impl App {
                     ui.add_space(G2);
                     let confirm =
                         theme::button(ui, &p, confirm_kind, confirm_label, 0.0, H_CTRL, true);
+                    lock_modal_focus(ctx, &cancel);
+                    lock_modal_focus(ctx, &confirm);
                     if confirm.clicked() {
                         confirmed = true;
                         close_modal = true;
@@ -4106,41 +4395,89 @@ impl App {
                     Modal::Rollback => self.rollback_async(),
                     Modal::Reset => {
                         // A misclicked Reset must not destroy the only
-                        // copy of the user's settings: back the current
-                        // file up first, and abort the reset when that
-                        // backup fails instead of overwriting blind.
-                        match platform::backup_config() {
-                            Ok(backup) => {
-                                self.cfg = Config::default();
-                                self.useful_text = list_to_text(&self.cfg.useful_startup_apps);
-                                self.junk_text = list_to_text(&self.cfg.junk_startup_apps);
-                                self.gpu_text = list_to_text(&self.cfg.high_performance_gpu_apps);
-                                match self.save_settings() {
-                                    Ok(_) => {
-                                        let msg = match &backup {
-                                            Some(path) => format!(
-                                                "Settings reset to safe defaults. Previous settings backed up to {}.",
-                                                path.display()
-                                            ),
-                                            None => "Settings reset to safe defaults."
-                                                .into(),
-                                        };
-                                        self.push_log(msg, LogLevel::Ok);
-                                        self.toast("Settings reset to defaults.".into(), true);
-                                    }
+                        // copy of the user's settings, and the backup
+                        // must hold the settings as they stand on
+                        // screen: backing up the disk file alone
+                        // silently threw unsaved edits away. So save
+                        // the current settings first (a save failure
+                        // aborts, nothing reset), back that file up
+                        // (a backup failure aborts), then reset. A
+                        // reset save failure puts the previous
+                        // settings back on screen instead of leaving
+                        // unsaved defaults over the old file.
+                        match self.save_settings() {
+                            Err(e) => self.toast(
+                                format!(
+                                    "Reset aborted: current settings could not be saved for backup: {e}"
+                                ),
+                                false,
+                            ),
+                            Ok(_) => {
+                                let previous = self.cfg.clone();
+                                match platform::backup_config() {
                                     Err(e) => {
-                                        self.toast(format!("Reset could not be saved: {e}"), false)
+                                        self.toast(format!("Reset aborted: {e}"), false)
+                                    }
+                                    Ok(backup) => {
+                                        self.cfg = Config::default();
+                                        self.useful_text =
+                                            list_to_text(&self.cfg.useful_startup_apps);
+                                        self.junk_text =
+                                            list_to_text(&self.cfg.junk_startup_apps);
+                                        self.gpu_text =
+                                            list_to_text(&self.cfg.high_performance_gpu_apps);
+                                        match self.save_settings() {
+                                            Ok(_) => {
+                                                let msg = match &backup {
+                                                    Some(path) => format!(
+                                                        "Settings reset to safe defaults. Previous settings backed up to {}.",
+                                                        path.display()
+                                                    ),
+                                                    None => {
+                                                        "Settings reset to safe defaults.".into()
+                                                    }
+                                                };
+                                                self.push_log(msg, LogLevel::Ok);
+                                                self.toast(
+                                                    "Settings reset to defaults.".into(),
+                                                    true,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.cfg = previous;
+                                                self.useful_text =
+                                                    list_to_text(&self.cfg.useful_startup_apps);
+                                                self.junk_text =
+                                                    list_to_text(&self.cfg.junk_startup_apps);
+                                                self.gpu_text = list_to_text(
+                                                    &self.cfg.high_performance_gpu_apps,
+                                                );
+                                                self.toast(
+                                                    format!(
+                                                        "Reset could not be saved: {e}. Your previous settings are back on screen."
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            Err(e) => self.toast(format!("Reset aborted: {e}"), false),
                         }
                     }
                     Modal::ReloadSettings => self.reload_settings_from_file(),
                     Modal::MaxOnBattery => self.apply(Mode::Maximum),
                     Modal::CloseBusy => {
-                        self.close_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if self.update_phase.installing() {
+                            self.toast(
+                                "Update is installing. Wait for it to finish before closing."
+                                    .into(),
+                                false,
+                            );
+                        } else {
+                            self.close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                     Modal::CloseUnsaved => {
                         // A failed save keeps the app open with the
@@ -4314,7 +4651,7 @@ impl App {
                 if scanning {
                     ui.add_space(G3);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().color(p.accent).size(18.0));
+                        theme::spinner(ui, &p, 18.0, self.reduced_motion);
                         ui.add_space(G2);
                         ui.label(theme::rt("Reading hardware...", F::Med, 14.0, p.dim));
                     });
@@ -4967,7 +5304,11 @@ impl App {
             let pads = [(target - stored[0]).max(0.0), (target - stored[1]).max(0.0)];
             let mut heights = [0.0f32; 2];
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3 - G2) / 2.0;
+                // Explicit G3 gap only: the default G2 item_spacing
+                // also lands on both sides of add_space, which ran
+                // this row 8 px past the right edge.
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let col_w = theme::two_col_width(width);
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     heights[0] =
@@ -5411,6 +5752,15 @@ impl App {
                     egui::Sense::click()
                 },
             );
+            theme::scroll_focus_into_view(&resp);
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::RadioButton,
+                    !self.busy,
+                    selected,
+                    format!("{}{}", mode.label(), if active { ", active" } else { "" }),
+                )
+            });
             if !self.busy
                 && (resp.clicked()
                     || (resp.has_focus()
@@ -5634,7 +5984,14 @@ impl App {
             2
         };
         theme::card(ui, &p, |ui| {
-            Self::detected_card(ui, &p, &self.hw, tile_cols)
+            Self::detected_card(
+                ui,
+                &p,
+                &self.hw,
+                tile_cols,
+                self.reduced_motion,
+                self.detecting,
+            )
         });
         ui.add_space(G4);
         theme::card(ui, &p, |ui| {
@@ -5714,7 +6071,7 @@ impl App {
             theme::card(ui, &p, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
-                    ui.add(egui::Spinner::new().color(p.accent).size(18.0));
+                    theme::spinner(ui, &p, 18.0, self.reduced_motion);
                     // Exact label column between spinner and the
                     // elapsed time, so a long step name wraps in
                     // its column instead of running under the time.
@@ -5835,7 +6192,14 @@ impl App {
         }
     }
 
-    fn detected_card(ui: &mut egui::Ui, p: &Palette, hw: &Option<Hardware>, cols: usize) {
+    fn detected_card(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        hw: &Option<Hardware>,
+        cols: usize,
+        reduced_motion: bool,
+        detecting: bool,
+    ) {
         theme::card_title(
             ui,
             p,
@@ -6010,12 +6374,23 @@ impl App {
                     theme::chip_tone(ui, p, Some(icons::FAN), &fan_boost_label(), p.success);
                 });
             }
-            None => {
+            None if detecting => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().color(p.accent).size(16.0));
+                    theme::spinner(ui, p, 16.0, reduced_motion);
                     ui.add_space(G2);
                     ui.label(theme::rt("Scanning this machine...", F::Med, 14.0, p.dim));
                 });
+            }
+            None => {
+                // Failed first scan: static text, no spinner. A
+                // spinner here repainted at vsync rate forever
+                // while claiming to scan.
+                ui.label(theme::rt(
+                    "Scan did not finish. Press F5 to scan again.",
+                    F::Med,
+                    14.0,
+                    p.dim,
+                ));
             }
         }
     }
@@ -7631,10 +8006,19 @@ impl App {
         // Adapter verdicts refresh in the background (passive PDH
         // counters, no GPU wake), at most every 10 s.
         if let Some(rx) = &self.gpu_verdict_rx {
-            if let Ok(verdicts) = rx.try_recv() {
-                self.gpu_verdicts = verdicts;
-                self.gpu_verdict_at = Some(Instant::now());
-                self.gpu_verdict_rx = None;
+            match rx.try_recv() {
+                Ok(verdicts) => {
+                    self.gpu_verdicts = verdicts;
+                    self.gpu_verdict_at = Some(Instant::now());
+                    self.gpu_verdict_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    // Worker died: clear so refresh can retry in
+                    // 10 s instead of wedging stale for the session.
+                    self.gpu_verdict_at = Some(Instant::now());
+                    self.gpu_verdict_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
         let stale = self
@@ -7661,7 +8045,10 @@ impl App {
             });
         }
         let p = self.pal;
-        let busy = self.busy;
+        // Mutations wait while an update is installing/reopening:
+        // the exe is mid-swap and settings saved now would race
+        // the relaunched copy.
+        let busy = self.busy || self.update_phase.installing();
         let has_discrete = self.hw.as_ref().map(|h| h.has_discrete_gpu());
         let mut add_clicked = false;
         let mut remove_at: Option<usize> = None;
@@ -7713,7 +8100,8 @@ impl App {
                     ui.add_space(G2);
                 }
                 let app = self.cfg.gpu_apps[index].clone();
-                let exists = std::path::Path::new(&app.path).is_file() || self.demo_seed;
+                let (exists, running, readback) = self.gpu_app_status_cached(&app.path);
+                let exists = exists || self.demo_seed;
                 // Real exe icon, extracted once and cached. No icon in
                 // the exe means a plain placeholder, never a fake one.
                 if !self.gpu_app_icons.contains_key(&app.path) {
@@ -7847,8 +8235,7 @@ impl App {
                 // Readback: what Windows actually holds for this
                 // exe right now, never a promise. Running apps
                 // keep their GPU until a real restart (tray quit).
-                let running = platform::app_running(std::path::Path::new(&app.path));
-                let status = match platform::gpu_app_readback(&app.path) {
+                let status = match readback {
                     Some(pref) => format!(
                         "Windows preference now: {} ({pref}){}",
                         gpu_pref_label(pref),
@@ -7948,6 +8335,7 @@ impl App {
                 match self.save_settings() {
                     Ok(_) => {
                         let (msg, ok) = self.apply_gpu_app_now(&app);
+                        self.gpu_app_status.remove(&app.path);
                         self.toast(msg, ok);
                     }
                     Err(e) => self.toast(format!("Save failed: {e}"), false),
@@ -7957,21 +8345,38 @@ impl App {
         if let Some(index) = remove_at {
             if index < self.cfg.gpu_apps.len() {
                 let removed = self.cfg.gpu_apps.remove(index);
-                self.gpu_app_icons.remove(&removed.path);
-                let cleared = platform::clear_gpu_app_pref(&removed.path);
-                let _ = self.save_settings();
-                match cleared {
-                    Ok(()) => self.toast(
-                        format!(
-                            "{} removed and its GPU preference cleared.",
-                            removed.display_name()
-                        ),
-                        true,
-                    ),
-                    Err(e) => self.toast(
-                        format!("{} removed, but {e}", removed.display_name()),
-                        false,
-                    ),
+                // Save first: a failed save restores the entry and
+                // leaves the Windows preference untouched, instead
+                // of a success toast over a removal that returns on
+                // next launch with its preference already cleared.
+                match self.save_settings() {
+                    Ok(_) => {
+                        self.gpu_app_icons.remove(&removed.path);
+                        self.gpu_app_status.remove(&removed.path);
+                        match platform::clear_gpu_app_pref(&removed.path) {
+                            Ok(()) => self.toast(
+                                format!(
+                                    "{} removed and its GPU preference cleared.",
+                                    removed.display_name()
+                                ),
+                                true,
+                            ),
+                            Err(e) => self.toast(
+                                format!("{} removed, but {e}", removed.display_name()),
+                                false,
+                            ),
+                        }
+                    }
+                    Err(e) => {
+                        self.cfg.gpu_apps.insert(index, removed.clone());
+                        self.toast(
+                            format!(
+                                "{} was not removed: save failed: {e}",
+                                removed.display_name()
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -7987,9 +8392,10 @@ impl App {
                     );
                 } else {
                     let (msg, ok) = self.apply_gpu_app_now(&app);
-                    if !ok {
+                    if !launch_after_gpu_apply(self.cfg.apply_gpu_preferences, ok) {
                         self.toast(msg, false);
                     } else {
+                        self.gpu_app_status.remove(&app.path);
                         match platform::launch_app(
                             std::path::Path::new(&app.path),
                             platform::gpu_app_readback(&app.path),
@@ -8006,7 +8412,7 @@ impl App {
         if let Some(index) = restart_at {
             if let Some(app) = self.cfg.gpu_apps.get(index).cloned() {
                 let (msg, ok) = self.apply_gpu_app_now(&app);
-                if !ok {
+                if !launch_after_gpu_apply(self.cfg.apply_gpu_preferences, ok) {
                     self.toast(msg, false);
                 } else if platform::app_running(std::path::Path::new(&app.path)) {
                     self.restart_target = Some(app.path);
@@ -8025,7 +8431,10 @@ impl App {
     /// (the subtitle says so, no button stays lit).
     fn preset_card(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        let busy = self.busy;
+        // Mutations wait while an update is installing/reopening:
+        // the exe is mid-swap and settings saved now would race
+        // the relaunched copy.
+        let busy = self.busy || self.update_phase.installing();
         let current_preset = SettingsPreset::matching(&self.cfg);
         let mut picked_preset: Option<SettingsPreset> = None;
         theme::card(ui, &p, |ui| {
@@ -8084,7 +8493,10 @@ impl App {
     /// width; the path wraps whole, never elides.
     fn files_card(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        let busy = self.busy;
+        // Mutations wait while an update is installing/reopening:
+        // the exe is mid-swap and settings saved now would race
+        // the relaunched copy.
+        let busy = self.busy || self.update_phase.installing();
         let mut open_config = false;
         let mut open_folder = false;
         let mut reload = false;
@@ -8210,7 +8622,10 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        let busy = self.busy;
+        // Mutations wait while an update is installing/reopening:
+        // the exe is mid-swap and settings saved now would race
+        // the relaunched copy.
+        let busy = self.busy || self.update_phase.installing();
         if self.settings_dirty() {
             self.diag_dirty = true;
         }
@@ -8933,20 +9348,26 @@ impl App {
         warn_cfg.useful_startup_apps = text_to_list(&self.useful_text);
         warn_cfg.junk_startup_apps = text_to_list(&self.junk_text);
         warn_cfg.high_performance_gpu_apps = text_to_list(&self.gpu_text);
+        // Same hardware gate as Diagnostics: without a discrete
+        // GPU a discrete pin cannot defeat Efficient, so it does
+        // not warn. No scan yet means unknown hardware, so the
+        // warnings stay on. has_discrete is part of the cache key:
+        // when the scan lands it can flip with the config unchanged,
+        // and the cached pre-scan warnings must not survive that.
+        let has_discrete = self
+            .hw
+            .as_ref()
+            .map(|h| h.has_discrete_gpu())
+            .unwrap_or(true);
         let warnings = match &self.warnings_cache {
-            Some((cached_cfg, cached)) if *cached_cfg == warn_cfg => cached.clone(),
+            Some((cached_cfg, cached_discrete, cached))
+                if *cached_cfg == warn_cfg && *cached_discrete == has_discrete =>
+            {
+                cached.clone()
+            }
             _ => {
-                // Same hardware gate as Diagnostics: without a
-                // discrete GPU a discrete pin cannot defeat
-                // Efficient, so it does not warn. No scan yet means
-                // unknown hardware, so the warnings stay on.
-                let has_discrete = self
-                    .hw
-                    .as_ref()
-                    .map(|h| h.has_discrete_gpu())
-                    .unwrap_or(true);
                 let fresh = warn_cfg.warnings_for_hardware(has_discrete);
-                self.warnings_cache = Some((warn_cfg, fresh.clone()));
+                self.warnings_cache = Some((warn_cfg, has_discrete, fresh.clone()));
                 fresh
             }
         };
@@ -9141,7 +9562,7 @@ fn switch_row(
         ),
         egui::vec2(theme::W_SWITCH, theme::H_SWITCH),
     );
-    let sw = ui.interact(
+    let mut sw = ui.interact(
         sw_rect,
         ui.id().with(id),
         if enabled {
@@ -9150,9 +9571,16 @@ fn switch_row(
             egui::Sense::hover()
         },
     );
+    let mut sw_changed = false;
     if enabled && sw.clicked() {
         *on = !*on;
+        sw_changed = true;
     }
+    theme::scroll_focus_into_view(&sw);
+    if sw_changed {
+        sw.mark_changed();
+    }
+    sw.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, title));
     let t = switch_position(
         *on,
         ui.ctx().animate_bool(egui::Id::new(id), *on),
@@ -9288,7 +9716,7 @@ fn list_editor(
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .show(ui, |ui| {
-                    ui.add_enabled(
+                    let field = ui.add_enabled(
                         enabled,
                         egui::TextEdit::multiline(text)
                             .desired_rows(4)
@@ -9298,6 +9726,16 @@ fn list_editor(
                             .font(theme::font_id(F::Mono, 12.5))
                             .margin(egui::Margin::same(G2)),
                     );
+                    theme::focus_ring(
+                        ui.painter(),
+                        field.rect.expand(G2),
+                        R_CTRL,
+                        field.has_focus(),
+                        p,
+                    );
+                    field.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, title)
+                    });
                 });
         });
     ui.add_space(G2);
@@ -9399,13 +9837,18 @@ impl App {
                         ),
                         p.text,
                     );
-                    let verified = match &self.last_report {
-                        Some(r) if r.verify_checked > 0 => {
-                            format!("Verified {}/{}", r.verify_ok, r.verify_checked)
-                        }
-                        _ => "Not verified yet".into(),
-                    };
-                    theme::chip_tone(ui, &p, Some(icons::SHIELD_CHECK), &verified, p.success);
+                    // Colour by state: not-yet is dim, partial or
+                    // drifted warns, rolled back is danger; green
+                    // only for a full verify still standing.
+                    let (verified, tone) =
+                        verified_claim(self.last_report.as_ref(), drift_bad_count(&self.drift));
+                    theme::chip_tone(
+                        ui,
+                        &p,
+                        Some(icons::SHIELD_CHECK),
+                        &verified,
+                        claim_color(&p, tone),
+                    );
                     theme::chip_tone(
                         ui,
                         &p,
@@ -10099,7 +10542,11 @@ impl App {
         ];
         if width >= 980.0 {
             ui.horizontal_top(|ui| {
-                let col_w = (width - G3 - G2) / 2.0;
+                // Explicit G3 gap only: the default G2 item_spacing
+                // also lands on both sides of add_space, which ran
+                // this row 8 px past the right edge.
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let col_w = theme::two_col_width(width);
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     mode_card(
@@ -10164,7 +10611,10 @@ impl App {
             ];
             if width >= 980.0 {
                 ui.horizontal_top(|ui| {
-                    let col_w = (ui.available_width() - G3 - G2) / 2.0;
+                    // Explicit G3 gap only (see Scan two-column row):
+                    // default item_spacing overflowed by 8 px.
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    let col_w = theme::two_col_width(ui.available_width());
                     for (i, chunk) in rules.chunks(3).enumerate() {
                         if i > 0 {
                             ui.add_space(G3);
@@ -10194,7 +10644,10 @@ impl App {
             ui.add_space(G3);
             if width >= 980.0 {
                 ui.horizontal_top(|ui| {
-                    let col_w = (ui.available_width() - G3 - G2) / 2.0;
+                    // Explicit G3 gap only (see Scan two-column row):
+                    // default item_spacing overflowed by 8 px.
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    let col_w = theme::two_col_width(ui.available_width());
                     for (i, chunk) in HELP_LINES.chunks(3).enumerate() {
                         if i > 0 {
                             ui.add_space(G3);
@@ -10298,6 +10751,117 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod nav_tests {
     use super::*;
+
+    #[test]
+    fn gpu_status_cache_is_fresh_only_inside_its_ttl() {
+        let ttl = Duration::from_secs(2);
+        assert!(!cache_fresh(None, ttl));
+        assert!(cache_fresh(Some(Duration::from_millis(0)), ttl));
+        assert!(cache_fresh(Some(Duration::from_millis(1999)), ttl));
+        assert!(!cache_fresh(Some(Duration::from_secs(2)), ttl));
+        assert!(!cache_fresh(Some(Duration::from_secs(30)), ttl));
+    }
+
+    #[test]
+    fn verify_failure_lines_log_error_or_warn_never_info() {
+        // Mismatch / unreadable-after-write / registry readback /
+        // bare failure: Error. Skipped-but-unreadable: Warn.
+        for line in [
+            "CPU min: intended AC=5 DC=5, actual AC=5 DC=10",
+            "Overlay CPU max: intended AC=99 DC=99, actual AC=100 DC=100",
+            "Registry GameDVR: readback does not match the written value",
+            "Wi-Fi: unreadable after write",
+            "Re-activation after self-correct failed (error 5)",
+        ] {
+            assert_eq!(verify_log_level(line), LogLevel::Error, "{line}");
+        }
+        assert_eq!(
+            verify_log_level(
+                "P-core max: unreadable on a hybrid CPU (expected present); skipped this write"
+            ),
+            LogLevel::Warn
+        );
+        assert_eq!(verify_log_level("CPU max: AC=100 DC=100 OK"), LogLevel::Ok);
+        assert_eq!(
+            verify_log_level("P-core max: absent on this system, skipped"),
+            LogLevel::Info
+        );
+    }
+
+    #[test]
+    fn drift_lines_warn_including_the_summary() {
+        assert_eq!(
+            drift_log_level("Drift: CPU max intended AC=100 DC=100, actual AC=90 DC=90"),
+            LogLevel::Warn
+        );
+        assert_eq!(
+            drift_log_level("Drift found: 1 power value(s), 0 registry value(s). Press Apply Maximum to self-correct."),
+            LogLevel::Warn
+        );
+        assert_eq!(drift_log_level("Active plan unreadable."), LogLevel::Warn);
+        assert_eq!(
+            drift_log_level("No drift: all readable Maximum power values match."),
+            LogLevel::Ok
+        );
+        assert_eq!(
+            drift_log_level("Skipped: Idle time check is not present on this system"),
+            LogLevel::Info
+        );
+    }
+
+    #[test]
+    fn verified_claim_retires_green_after_drift_or_rollback() {
+        let mut r = Report {
+            verify_checked: 26,
+            verify_ok: 26,
+            ..Report::default()
+        };
+        assert_eq!(
+            verified_claim(Some(&r), 0),
+            ("Verified 26/26".into(), ClaimTone::Success)
+        );
+        // Drift since the apply: same counts, no longer green.
+        let (text, tone) = verified_claim(Some(&r), 2);
+        assert_eq!(tone, ClaimTone::Warning);
+        assert!(text.contains("2 drift"), "{text}");
+        // Rollback: danger, named.
+        r.rolled_back = true;
+        let (text, tone) = verified_claim(Some(&r), 0);
+        assert_eq!(tone, ClaimTone::Danger);
+        assert!(text.contains("rolled back"), "{text}");
+        r.rollback_error = Some("plan gone".into());
+        assert_eq!(verified_claim(Some(&r), 0).1, ClaimTone::Danger);
+        // Partial verify warns; nothing verified yet is dim.
+        let partial = Report {
+            verify_checked: 26,
+            verify_ok: 25,
+            ..Report::default()
+        };
+        assert_eq!(verified_claim(Some(&partial), 0).1, ClaimTone::Warning);
+        assert_eq!(
+            verified_claim(None, 0),
+            ("Not verified yet".into(), ClaimTone::Dim)
+        );
+        assert_eq!(
+            verified_claim(Some(&Report::default()), 0).1,
+            ClaimTone::Dim
+        );
+    }
+
+    #[test]
+    fn launch_proceeds_when_gpu_policies_are_off() {
+        assert!(launch_after_gpu_apply(false, false));
+        assert!(launch_after_gpu_apply(true, true));
+        assert!(!launch_after_gpu_apply(true, false));
+    }
+
+    #[test]
+    fn update_confirms_only_from_the_second_frame() {
+        assert!(!update_confirm_due(0, false));
+        assert!(update_confirm_due(1, false));
+        assert!(update_confirm_due(2, false));
+        assert!(!update_confirm_due(1, true));
+    }
 
     // Hybrid-graphics opt-out must stay 0: 1 would ask the driver to
     // render this 2D dashboard on the discrete GPU and keep it awake.
@@ -10465,6 +11029,9 @@ mod nav_tests {
             close_action(false, false, false, true, true),
             CloseAction::BlockUpdate
         );
+        assert_eq!(sensor_timeout_backoff(1), Duration::from_secs(30));
+        assert_eq!(sensor_timeout_backoff(2), Duration::from_secs(60));
+        assert_eq!(sensor_timeout_backoff(99), Duration::from_secs(120));
         assert_eq!(
             close_action(false, true, true, true, true),
             CloseAction::Allow
