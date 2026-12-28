@@ -742,26 +742,31 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
     // the old table computed them, so nothing changes until a slider
     // moves. Never is not offered in Efficient on either source: the
     // mode's promise is that idle time ends in screen-off and sleep.
+    // Clamp to the validate() bounds here too: this table is the
+    // last step before values reach Windows, so a raw config that
+    // never went through validate() (or a future caller) must not
+    // turn into a never-sleep battery guardrail, an Energy Saver
+    // level outside the preset range, or a minutes*60 overflow.
     let standby = if max {
         (
-            cfg.maximum_standby_minutes * 60,
-            cfg.maximum_standby_battery_minutes * 60,
+            cfg.maximum_standby_minutes.clamp(0, 240) * 60,
+            cfg.maximum_standby_battery_minutes.clamp(5, 30) * 60,
         )
     } else {
         (
-            cfg.efficient_standby_plugged_minutes * 60,
-            cfg.efficient_standby_minutes * 60,
+            cfg.efficient_standby_plugged_minutes.clamp(1, 240) * 60,
+            cfg.efficient_standby_minutes.clamp(1, 240) * 60,
         )
     };
     let monitor = if max {
         (
-            cfg.maximum_monitor_minutes * 60,
-            cfg.maximum_monitor_battery_minutes * 60,
+            cfg.maximum_monitor_minutes.clamp(0, 120) * 60,
+            cfg.maximum_monitor_battery_minutes.clamp(1, 10) * 60,
         )
     } else {
         (
-            cfg.efficient_monitor_plugged_minutes * 60,
-            cfg.efficient_monitor_minutes * 60,
+            cfg.efficient_monitor_plugged_minutes.clamp(1, 120) * 60,
+            cfg.efficient_monitor_minutes.clamp(1, 120) * 60,
         )
     };
     // Disk spin-down only pays on spinning disks and costs wake latency;
@@ -826,18 +831,16 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
     // of charge remains. Efficient starts at its own chosen level,
     // half charge by default, bounded to the full 10-50% preset range.
     let es = if max {
-        (0, cfg.maximum_energy_saver_percent)
+        (0, cfg.maximum_energy_saver_percent.clamp(10, 30))
     } else {
-        (0, cfg.efficient_energy_saver_percent)
+        (0, cfg.efficient_energy_saver_percent.clamp(10, 50))
     };
     // Low battery warning level, chosen in Settings, same in both
     // modes: 10% by default, and the 10-30% clamp means it can only
     // ever warn earlier than the old fixed level, never later, so the
     // reserve (7%) and critical (5%) steps below it never move.
-    let low_battery = (
-        cfg.low_battery_warning_percent,
-        cfg.low_battery_warning_percent,
-    );
+    let low_battery_level = cfg.low_battery_warning_percent.clamp(10, 30);
+    let low_battery = (low_battery_level, low_battery_level);
     // Brightness is chosen per power source, as Windows itself stores
     // it: Maximum plugged in and on battery, Efficient plugged in and
     // on battery. Defaults keep the old pair exactly (Maximum 100/80,
@@ -845,9 +848,15 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
     // new values from the old ones, so nothing changes until the user
     // moves a slider. The 10% floor in validate keeps a panel readable.
     let bright = if max {
-        (cfg.maximum_brightness, cfg.maximum_brightness_battery)
+        (
+            cfg.maximum_brightness.clamp(10, 100),
+            cfg.maximum_brightness_battery.clamp(10, 100),
+        )
     } else {
-        (cfg.efficient_brightness_plugged, cfg.efficient_brightness)
+        (
+            cfg.efficient_brightness_plugged.clamp(10, 100),
+            cfg.efficient_brightness.clamp(10, 100),
+        )
     };
     // Devices: full speed plugged in where latency is felt; moderate
     // saving on battery, never maximum saving (wake latency, drops).
@@ -933,6 +942,7 @@ pub fn power_settings(mode: Mode, cfg: &Config) -> Vec<PowerSetting> {
         (
             50.min(dim_cap(bright.0)),
             cfg.efficient_dimmed_brightness_percent
+                .clamp(20, 60)
                 .min(dim_cap(bright.1)),
         )
     };
@@ -2311,7 +2321,12 @@ pub fn expand_candidate_path(template: &str, lookup: &dyn Fn(&str) -> Option<Str
         ("{APPDATA}", "AppData"),
     ] {
         if out.contains(token) {
-            if let Some(v) = lookup(var) {
+            // An empty folder variable is a missing folder, not the
+            // drive root: expanding it would turn the candidate into
+            // a root-relative path that can find (and pin) an exe on
+            // whatever drive is current. Leave the token in place so
+            // discovery skips the candidate.
+            if let Some(v) = lookup(var).filter(|v| !v.trim().is_empty()) {
                 out = out.replace(token, &v);
             }
         }
@@ -2358,10 +2373,13 @@ pub fn resolve_wildcard_paths(path: &str, list_dir: &dyn Fn(&str) -> Vec<String>
     let mut names: Vec<String> = list_dir(parent)
         .into_iter()
         .filter(|n| {
+            // Windows folder names are case-insensitive: an
+            // "App-1.0" folder is the same install as "app-1.0".
+            let lower = n.to_ascii_lowercase();
             !n.is_empty()
                 && !n.contains(['\\', '/'])
-                && n.starts_with(prefix)
-                && n.ends_with(suffix)
+                && lower.starts_with(&prefix.to_ascii_lowercase())
+                && lower.ends_with(&suffix.to_ascii_lowercase())
         })
         .collect();
     if names.is_empty() {
@@ -2419,7 +2437,12 @@ pub fn discover_apps_with_dirs(
                 if !out.iter().any(|a| a.name == cand.name) {
                     out.push(DiscoveredApp {
                         name: cand.name.to_string(),
-                        path,
+                        // Canonical separators: the GPU preference is
+                        // keyed by this exact path string, so a
+                        // doubled separator from an environment
+                        // folder would pin a spelling Windows never
+                        // matches to the running exe.
+                        path: normalize_windows_path(&path),
                         category: cand.category,
                     });
                 }
@@ -2564,7 +2587,10 @@ pub struct BrowserPresence {
 pub fn browser_gpu_pref(mode: Mode, cfg: &Config, on_ac: Option<bool>, hybrid: bool) -> u32 {
     let integrated = if hybrid { 1 } else { 0 };
     match cfg.browser_gpu_preference {
-        2 => integrated,
+        // 2 and anything above it: validate() clamps the choice to
+        // 0-2, so an out-of-range raw value resolves the same way
+        // here instead of falling into Smart and pinning discrete.
+        2.. => integrated,
         1 => {
             if mode == Mode::Maximum {
                 2
@@ -3239,7 +3265,11 @@ pub fn app_gpu_pref(
     Some(match choice {
         1 => 2,
         2 => integrated,
-        3 => 0,
+        // 3 Default, and anything above it: validate() clamps an
+        // out-of-range choice to Default, so a raw unknown value
+        // must not fall into Smart and pin the discrete GPU in
+        // Maximum for a choice the user never made.
+        3.. => 0,
         // Smart mirrors the browser rule, including the unread-source
         // fail-safe: integrated in Efficient, never the system default.
         _ => match (mode, on_ac) {
@@ -3434,13 +3464,20 @@ pub fn gpu_app_prefilter_exact(path: &str) -> bool {
 /// beside sibling tokens Windows or another tool added.
 pub fn parse_gpu_pref_value(value: &str) -> Option<u32> {
     for token in value.split(';') {
-        let token = token.trim();
-        if let Some(rest) = token
-            .to_ascii_lowercase()
-            .strip_prefix("gpupreference=")
-            .map(str::to_string)
-        {
-            return rest.trim().parse::<u32>().ok().filter(|v| *v <= 2);
+        // Key and value are trimmed separately, like the merge
+        // below judges them: "GpuPreference = 2" is the same token
+        // another tool may have written, and reading it as absent
+        // made drift report a correct pin as wrong forever. An
+        // unusable first token does not hide a usable later one.
+        let Some((key, rest)) = token.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("GpuPreference") {
+            if let Ok(v) = rest.trim().parse::<u32>() {
+                if v <= 2 {
+                    return Some(v);
+                }
+            }
         }
     }
     None
@@ -3464,6 +3501,9 @@ pub fn gpu_pref_label(pref: u32) -> &'static str {
 /// silently undid other settings. Only the GpuPreference token is
 /// set; duplicates collapse to the single set value.
 pub fn merge_gpu_pref_value(current: Option<&str>, pref: u32) -> String {
+    // Only 0-2 exist; anything else is the system default, matching
+    // gpu_pref_label, never a value Windows would misread.
+    let pref = if pref <= 2 { pref } else { 0 };
     let mut out = String::new();
     let mut set = false;
     for token in current.unwrap_or("").split(';') {
@@ -3564,10 +3604,15 @@ pub fn gpu_original_to_snapshot(
 
 /// True when the stored GpuPreference token is still the one this
 /// app last wrote, whatever sibling tokens changed around it.
+/// Preference 0 is not persisted by Windows, so a written 0 reading
+/// back absent (or siblings only, no token) is still ours.
 pub fn gpu_pref_token_matches(last_written: &str, current: Option<&str>) -> bool {
-    match (parse_gpu_pref_value(last_written), current) {
-        (Some(written), Some(now)) => parse_gpu_pref_value(now) == Some(written),
-        _ => false,
+    match parse_gpu_pref_value(last_written) {
+        Some(written) => match current.and_then(parse_gpu_pref_value) {
+            Some(now) => now == written,
+            None => written == 0,
+        },
+        None => false,
     }
 }
 
@@ -3591,8 +3636,14 @@ pub fn gpu_pref_restore_value(original: Option<&str>, current: Option<&str>) -> 
 /// Same user (the common elevate-own-account case): HKCU only.
 pub fn gpu_pref_hives(current_sid: Option<&str>, interactive_sid: Option<&str>) -> Vec<String> {
     let mut hives = vec!["HKCU".to_string()];
-    if let (Some(cur), Some(inter)) = (current_sid, interactive_sid) {
-        if !cur.eq_ignore_ascii_case(inter) && is_plausible_sid(inter) {
+    // Write the interactive hive whenever it is known and not proven
+    // to be this process's own user. When the current SID could not
+    // be read, HKCU may be a different admin's hive and skipping the
+    // interactive copy silently strands the pin; writing both when
+    // they turn out to be the same user is harmless (same target).
+    if let Some(inter) = interactive_sid {
+        let proven_same = current_sid.is_some_and(|cur| cur.eq_ignore_ascii_case(inter));
+        if !proven_same && is_plausible_sid(inter) {
             hives.push(format!("HKU\\{inter}"));
         }
     }
@@ -3603,11 +3654,21 @@ pub fn gpu_pref_hives(current_sid: Option<&str>, interactive_sid: Option<&str>) 
 /// by digits and dashes only, bounded length. Anything else is not
 /// a SID this app will write under.
 pub fn is_plausible_sid(sid: &str) -> bool {
-    sid.len() >= 8
-        && sid.len() <= 184
-        && sid.starts_with("S-1-")
-        && sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-')
-        && !sid.ends_with('-')
+    // A real user SID has at least four numeric components after
+    // S-1- (authority, domain/machine parts, RID). The short forms
+    // are well-known non-user identities (S-1-5-18 SYSTEM,
+    // S-1-5-32-544 Administrators, S-1-0-0 Nobody): a snapshot must
+    // never restore a GPU pin under those hives, and the interactive
+    // user is never one of them. Empty components ("S-1--5") are
+    // not SIDs either.
+    if sid.len() < 8 || sid.len() > 184 || !sid.starts_with("S-1-") {
+        return false;
+    }
+    let parts: Vec<&str> = sid[4..].split('-').collect();
+    parts.len() >= 4
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Which adapter a running app's GPU work is on, from passive PDH
@@ -3966,7 +4027,11 @@ impl SettingsPreset {
             SettingsPreset::Desk => (
                 [100, 80, 70, 50],
                 [0, 0],
-                [60, 15, 30, 10, 30, 10, 30, 10],
+                // Efficient plugged in 60/15, not 30/10: battery
+                // keeps the relaxed 30/10, so AC and DC still
+                // differ and the plugged-in timers really are the
+                // longer pair the summary promises.
+                [60, 15, 30, 10, 60, 15, 30, 10],
                 30,
                 20,
                 10,
@@ -3984,10 +4049,12 @@ impl SettingsPreset {
             SettingsPreset::Quiet => (
                 [80, 50, 40, 30],
                 [0, 0],
-                // Efficient plugged-in 15/5, not 30/10: the saving mode
-                // must not keep the machine awake longer than Maximum
-                // plugged in (20/5) on the same source.
-                [20, 5, 20, 5, 15, 10, 10, 3],
+                // Efficient plugged-in 15/10: the saving mode must
+                // not keep the machine awake longer than Maximum
+                // plugged in (20/5) on the same source. Maximum on
+                // battery is 15/3, not the plugged-in 20/5 again:
+                // AC and DC differ in every preset.
+                [20, 5, 15, 3, 15, 10, 10, 3],
                 40,
                 20,
                 15,
@@ -4257,7 +4324,7 @@ impl Config {
                 if trimmed.is_empty() || trimmed.len() > 128 {
                     continue;
                 }
-                if !seen.insert(trimmed.to_ascii_lowercase()) {
+                if !seen.insert(trimmed.to_lowercase()) {
                     continue;
                 }
                 cleaned_count += 1;
@@ -4293,11 +4360,14 @@ impl Config {
             let mut cleaned: Vec<GpuApp> = Vec::new();
             let mut cleaned_count = 0usize;
             for app in self.gpu_apps.iter() {
-                let path = app.path.trim().trim_matches('"').to_string();
+                // Canonical spelling stored: a forward-slash or
+                // doubled-separator paste of the same exe is one
+                // entry, not two pins Windows treats differently.
+                let path = normalize_windows_path(&app.path);
                 if path.is_empty() || path.len() > 512 {
                     continue;
                 }
-                if !seen.insert(path.to_ascii_lowercase()) {
+                if !seen.insert(path.to_lowercase()) {
                     continue;
                 }
                 cleaned_count += 1;
@@ -5085,6 +5155,15 @@ const BUILTIN_PLAN_GUIDS: &[&str] = &[
     "e9a42b02-d5df-448d-aa00-03f14749eb61",
 ];
 
+/// GUID text equality the way the parser sees it: surrounding
+/// whitespace and case never make a different GUID. Comparing raw
+/// strings let a snapshot name Balanced with spaces around it as a
+/// created plan -- parse_guid_parts trims, so rollback would have
+/// deleted the built-in plan the protected check meant to save.
+pub fn same_guid(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
 /// Validate a rollback snapshot before anything is restored. The mode label
 /// must name a real mode (or be empty for a legacy snapshot), GUIDs must
 /// parse and must not be the zero GUID, every registry entry must sit on the
@@ -5109,12 +5188,37 @@ pub fn validate_snapshot(
     if prev == (0, 0, 0, [0; 8]) {
         return Err("snapshot previous-plan GUID is the zero GUID".into());
     }
+    // The previous plan is what rollback re-activates: a Windows 11
+    // overlay scheme is not an activatable plan, so naming one
+    // would strand rollback on a target that cannot be set.
+    if same_guid(prev_active_guid, POWER_MODE_BEST_PERFORMANCE)
+        || same_guid(prev_active_guid, POWER_MODE_BEST_EFFICIENCY)
+    {
+        return Err("snapshot previous plan is a power-mode overlay, not a plan".into());
+    }
+    // The created list is capped where it is validated, not only in
+    // one caller: rollback deletes every GUID it names. The
+    // singular GUID repeating in the list is the normal shape; a
+    // duplicate inside the list itself is not.
+    if created_plan_guids.len() > 16 {
+        return Err("snapshot holds too many created-plan GUIDs".into());
+    }
+    {
+        let mut seen_created: Vec<String> = Vec::new();
+        for guid_text in created_plan_guids.iter().filter(|g| !g.trim().is_empty()) {
+            let key = guid_text.trim().to_ascii_lowercase();
+            if seen_created.contains(&key) {
+                return Err("snapshot holds a duplicate created-plan GUID".into());
+            }
+            seen_created.push(key);
+        }
+    }
     // Every created-plan GUID, singular and list alike: rollback
     // deletes these plans, so each must parse, be non-zero, differ
     // from the previous plan, and never name a built-in Windows plan.
     for guid_text in std::iter::once(&created_plan_guid.to_string())
         .chain(created_plan_guids.iter())
-        .filter(|g| !g.is_empty())
+        .filter(|g| !g.trim().is_empty())
     {
         let created = parse_guid_parts(guid_text)
             .ok_or_else(|| "snapshot created-plan GUID does not parse".to_string())?;
@@ -5145,7 +5249,10 @@ pub fn validate_snapshot(
     if registry.len() > 8192 {
         return Err("snapshot holds too many registry values".into());
     }
-    let mut seen: Vec<(String, String, String)> = Vec::new();
+    // Hash set, not Vec::contains: the 8192-entry cap made the
+    // duplicate check quadratic on a large preserved snapshot.
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for (hive, key, value, old) in registry {
         if value.is_empty() || value.len() > 512 || value.contains('\0') {
             return Err("snapshot value name is not sane".into());
@@ -5157,10 +5264,9 @@ pub fn validate_snapshot(
             key.to_ascii_lowercase(),
             value.to_ascii_lowercase(),
         );
-        if seen.contains(&target) {
+        if !seen.insert(target) {
             return Err("snapshot holds a duplicate registry target".into());
         }
-        seen.push(target);
         // Any captured type is accepted for an allowlisted target:
         // the pre-existing value may have been left in a type this
         // app never writes (a string where a DWORD belongs, a DWORD
@@ -5257,10 +5363,10 @@ pub fn active_is_mode_plan(
     created_guids: &[String],
     snapshot_usable: bool,
 ) -> bool {
-    if created_guids
-        .iter()
-        .any(|g| g.eq_ignore_ascii_case(active_guid))
-    {
+    // An empty active GUID is an unread plan, not identity: it must
+    // never match an empty recorded entry and claim the machine is
+    // on a mode plan.
+    if !active_guid.trim().is_empty() && created_guids.iter().any(|g| same_guid(g, active_guid)) {
         return true;
     }
     let name_is_mode =
@@ -5279,26 +5385,39 @@ pub fn plan_backup(
     if snapshot_usable {
         return BackupPlan::Preserve;
     }
-    if let Some((guid, name)) = schemes
+    let mode_named =
+        |name: &str| name == Mode::Maximum.plan_name() || name == Mode::Efficient.plan_name();
+    // A recovery target must be a real, activatable plan: parseable,
+    // non-zero, and never a power-mode overlay. Balanced first, then
+    // any other non-mode plan; a Balanced renamed to a mode name is
+    // only the last resort, after every honestly named plan.
+    let valid = |guid: &str| {
+        parse_guid_parts(guid).is_some_and(|parts| parts != (0, 0, 0, [0; 8]))
+            && !same_guid(guid, POWER_MODE_BEST_PERFORMANCE)
+            && !same_guid(guid, POWER_MODE_BEST_EFFICIENCY)
+    };
+    let target = schemes
         .iter()
-        .find(|(guid, _)| guid.eq_ignore_ascii_case(BALANCED_GUID))
-    {
+        .find(|(guid, name)| valid(guid) && same_guid(guid, BALANCED_GUID) && !mode_named(name))
+        .or_else(|| {
+            schemes
+                .iter()
+                .find(|(guid, name)| valid(guid) && !mode_named(name))
+        })
+        .or_else(|| {
+            schemes
+                .iter()
+                .find(|(guid, _)| valid(guid) && same_guid(guid, BALANCED_GUID))
+        });
+    if let Some((guid, name)) = target {
         return BackupPlan::Recover {
             target_guid: guid.clone(),
             target_name: if name.is_empty() {
-                "Balanced".into()
-            } else {
-                name.clone()
-            },
-        };
-    }
-    if let Some((guid, name)) = schemes.iter().find(|(_, name)| {
-        name != &Mode::Maximum.plan_name() && name != &Mode::Efficient.plan_name()
-    }) {
-        return BackupPlan::Recover {
-            target_guid: guid.clone(),
-            target_name: if name.is_empty() {
-                "Previous plan".into()
+                if same_guid(guid, BALANCED_GUID) {
+                    "Balanced".into()
+                } else {
+                    "Previous plan".into()
+                }
             } else {
                 name.clone()
             },
@@ -5316,7 +5435,7 @@ pub fn is_protected_plan_guid(guid: &str) -> bool {
     BUILTIN_PLAN_GUIDS
         .iter()
         .chain([POWER_MODE_BEST_PERFORMANCE, POWER_MODE_BEST_EFFICIENCY].iter())
-        .any(|protected| guid.eq_ignore_ascii_case(protected))
+        .any(|protected| same_guid(guid, protected))
 }
 
 /// The duplicate cleanup one apply performs, decided purely so the
@@ -5367,7 +5486,7 @@ pub fn plan_dedup(
     recorded_guids: &[String],
     rollback_guid: &str,
 ) -> PlanDedup {
-    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let same = |a: &str, b: &str| same_guid(a, b);
     let candidates = |mode: Mode| -> Vec<&(String, String)> {
         let mut out: Vec<&(String, String)> = Vec::new();
         for scheme in schemes {
@@ -5399,6 +5518,28 @@ pub fn plan_dedup(
     };
     let keep_maximum = keeper(Mode::Maximum);
     let keep_efficient = keeper(Mode::Efficient);
+    // Exactly two plans means two different GUIDs: if the other
+    // mode's only candidate is the plan this apply just built (the
+    // same GUID listed under both names), there is no other-mode
+    // keeper and the caller creates one instead of recording one
+    // physical plan as both modes.
+    let (keep_maximum, keep_efficient) = match applied {
+        Mode::Maximum
+            if keep_efficient
+                .as_deref()
+                .is_some_and(|keep| same(keep, new_plan_guid)) =>
+        {
+            (keep_maximum, None)
+        }
+        Mode::Efficient
+            if keep_maximum
+                .as_deref()
+                .is_some_and(|keep| same(keep, new_plan_guid)) =>
+        {
+            (None, keep_efficient)
+        }
+        _ => (keep_maximum, keep_efficient),
+    };
     let is_keeper = |guid: &str| {
         [&keep_maximum, &keep_efficient]
             .into_iter()
@@ -5481,7 +5622,11 @@ pub fn plan_dedup(
                     Mode::Maximum => keep_efficient.clone(),
                     Mode::Efficient => keep_maximum.clone(),
                 };
-                other_keep.map(|guid| (guid, applied.other().plan_name()))
+                // Never retarget rollback onto the plan this apply
+                // just built: that is the mode being rolled back.
+                other_keep
+                    .filter(|guid| !same(guid, new_plan_guid))
+                    .map(|guid| (guid, applied.other().plan_name()))
             });
         match target {
             Some(target) => rollback_target = Some(target),
@@ -5499,13 +5644,19 @@ pub fn plan_dedup(
 
 /// Pick the refresh rate to apply from enumerated panel rates.
 /// Maximum: config value if the panel offers it, else panel maximum.
-/// Efficient: config value if offered, else the lowest rate >= 50 Hz
-/// (below that most panels flicker / feel broken), else panel minimum.
+/// Efficient: config value if offered, else the highest rate up to
+/// the 120 Hz smart bound, else the panel minimum.
 pub fn choose_refresh(mode: Mode, cfg: &Config, available: &[u32]) -> Option<u32> {
-    if available.is_empty() {
+    // Only real rates count: a 0 or absurd enumeration entry is an
+    // unread panel, never a rate to apply.
+    let mut rates: Vec<u32> = available
+        .iter()
+        .copied()
+        .filter(|r| (10..=1000).contains(r))
+        .collect();
+    if rates.is_empty() {
         return None;
     }
-    let mut rates: Vec<u32> = available.to_vec();
     rates.sort_unstable();
     rates.dedup();
     match mode {
@@ -11620,27 +11771,33 @@ pub fn verify_rows(lines: &[String]) -> Vec<VerifyRow> {
     // A provisional "MISSING, rewriting" row is superseded by the
     // self-correct outcome for the same parameter: keeping both would
     // show a red row for a value that was corrected and verified.
-    let mut out: Vec<VerifyRow> = Vec::new();
+    // Hash lookups, not rescans: a 2000-line verify section of skip
+    // or MISSING rows made both checks quadratic (5 ms per
+    // log_sections/diagnostic rebuild at the log cap, x4 per
+    // doubling past it).
+    let mut last_outcome: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (i, row) in rows.iter().enumerate() {
-        if row.actual.starts_with("MISSING")
-            && rows[i + 1..]
-                .iter()
-                .any(|later| later.parameter == row.parameter && later.ok.is_some())
-        {
-            continue;
+        if row.ok.is_some() {
+            last_outcome.insert(row.parameter.as_str(), i);
         }
+    }
+    let mut kept_skip: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut keep: Vec<bool> = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
         // One skip row per parameter: a second informational row for the
         // same parameter only inflates the skipped count.
-        if row.ok.is_none()
-            && out
-                .iter()
-                .any(|kept: &VerifyRow| kept.parameter == row.parameter && kept.ok.is_none())
-        {
-            continue;
-        }
-        out.push(row.clone());
+        keep.push(
+            !(row.actual.starts_with("MISSING")
+                && last_outcome
+                    .get(row.parameter.as_str())
+                    .is_some_and(|&last| last > i))
+                && !(row.ok.is_none() && !kept_skip.insert(row.parameter.as_str())),
+        );
     }
-    out
+    rows.into_iter()
+        .zip(keep)
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .collect()
 }
 
 /// Designed short form for a verify row's Actual cell. Known long
@@ -11903,18 +12060,27 @@ impl SampleBuffer {
 /// defeated the battery bound on unplug and dimmed AC after a
 /// battery apply.
 pub fn brightness_pair(mode: Mode, cfg: &Config) -> (u32, u32) {
+    // Clamped like the plan table: the live panel never receives a
+    // raw out-of-range level from an unvalidated config.
     match mode {
-        Mode::Maximum => (cfg.maximum_brightness, cfg.maximum_brightness_battery),
-        Mode::Efficient => (cfg.efficient_brightness_plugged, cfg.efficient_brightness),
+        Mode::Maximum => (
+            cfg.maximum_brightness.clamp(10, 100),
+            cfg.maximum_brightness_battery.clamp(10, 100),
+        ),
+        Mode::Efficient => (
+            cfg.efficient_brightness_plugged.clamp(10, 100),
+            cfg.efficient_brightness.clamp(10, 100),
+        ),
     }
 }
 
 pub fn live_brightness(mode: Mode, cfg: &Config, on_ac: Option<bool>) -> u32 {
+    let (ac, dc) = brightness_pair(mode, cfg);
     match (mode, on_ac) {
-        (Mode::Maximum, Some(false)) => cfg.maximum_brightness_battery,
-        (Mode::Maximum, _) => cfg.maximum_brightness,
-        (Mode::Efficient, Some(true)) => cfg.efficient_brightness_plugged,
-        (Mode::Efficient, _) => cfg.efficient_brightness,
+        (Mode::Maximum, Some(false)) => dc,
+        (Mode::Maximum, _) => ac,
+        (Mode::Efficient, Some(true)) => ac,
+        (Mode::Efficient, _) => dc,
     }
 }
 
@@ -18154,6 +18320,96 @@ mod tests {
     }
 
     #[test]
+    fn verify_rows_large_skip_and_missing_sections_keep_exact_rows() {
+        // Log-cap-sized verify section: distinct skip rows all stay,
+        // a duplicate skip drops, a superseded MISSING drops, an
+        // unsuperseded MISSING stays. (The hash-lookup rewrite of
+        // the old quadratic rescans must not change any of this.)
+        let mut lines: Vec<String> = (0..2000)
+            .map(|i| format!("Setting {i}: skipped: absent"))
+            .collect();
+        lines.push("Setting 0: skipped: absent".into());
+        lines.push("USB selective: MISSING on this system, rewriting".into());
+        lines.push("USB selective: intended AC=0 DC=0, corrected to AC=0 DC=0".into());
+        lines.push("Wi-Fi: MISSING on this system, rewriting".into());
+        let rows = verify_rows(&lines);
+        assert_eq!(rows.len(), 2002);
+        assert_eq!(rows[0].parameter, "Setting 0");
+        assert_eq!(rows[1999].parameter, "Setting 1999");
+        assert_eq!(rows[2000].parameter, "USB selective");
+        assert_eq!(rows[2000].ok, Some(true));
+        assert_eq!(rows[2001].parameter, "Wi-Fi");
+        assert_eq!(rows[2001].ok, Some(false));
+        // Same, all-MISSING with no outcomes: nothing superseded.
+        let lines: Vec<String> = (0..2000)
+            .map(|i| format!("Setting {i}: MISSING, rewriting"))
+            .collect();
+        assert_eq!(verify_rows(&lines).len(), 2000);
+    }
+
+    #[test]
+    fn config_snapshot_and_gpu_parsers_never_panic_on_token_soup() {
+        // Deterministic fuzz-ish probe: seeded token soup through
+        // the config, snapshot-validation and GPU-pref parsers.
+        let tokens = [
+            "[",
+            "]",
+            "{",
+            "}",
+            "=",
+            ";",
+            "\"",
+            "'",
+            "\\",
+            "GpuPreference",
+            "maximum_brightness",
+            "gpu_apps",
+            "path",
+            "true",
+            "1e999",
+            "nan",
+            "99999999999999999999999",
+            "-1",
+            "\u{feff}",
+            "é",
+            "\u{0}",
+            "\n",
+            "HKCU",
+            "Maximum",
+            "C:\\a.exe",
+            "381b4222-f694-41f0-9685-ff5bb260df2e",
+        ];
+        let mut state = 0x0fed_cba9_8765_4321u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let mut text = String::new();
+            for _ in 0..(next() % 40) {
+                text.push_str(tokens[(next() as usize) % tokens.len()]);
+            }
+            let _ = Config::from_toml(&text);
+            let _ = parse_gpu_pref_value(&text);
+            let _ = merge_gpu_pref_value(Some(&text), 2);
+            let _ = strip_gpu_pref_value(Some(&text));
+            let _ = parse_semicolon_token(&text, "GpuPreference");
+            let registry = vec![(
+                text.clone(),
+                text.clone(),
+                text.clone(),
+                Some(RegVal::Str(text.clone())),
+            )];
+            let _ = validate_snapshot(&text, &text, &text, &[text.clone()], &registry, 165);
+        }
+        // Deep nesting is a clean parse error, never a stack overflow.
+        let deep = format!("x={}1{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(Config::from_toml(&deep).is_err());
+    }
+
+    #[test]
     fn drift_toast_names_the_outcome() {
         let (text, ok) = drift_toast(&[
             "Active plan: AetherMode Maximum (x)".into(),
@@ -20813,6 +21069,17 @@ mod tests {
             Some("GpuPreference=0;AutoHDREnable=1;"),
         );
         assert_eq!(snap.as_deref(), Some("GpuPreference=0;AutoHDREnable=1;"));
+        // Our preference 0 reading back absent is still ours, so the
+        // captured original stands instead of the absent current.
+        let snap =
+            gpu_original_to_snapshot(Some("GpuPreference=1;"), Some("GpuPreference=0;"), None);
+        assert_eq!(snap.as_deref(), Some("GpuPreference=1;"));
+        let snap = gpu_original_to_snapshot(
+            Some("GpuPreference=1;"),
+            Some("GpuPreference=0;"),
+            Some("AutoHDREnable=1;"),
+        );
+        assert_eq!(snap.as_deref(), Some("AutoHDREnable=1;GpuPreference=1;"));
     }
 
     #[test]
@@ -28220,5 +28487,270 @@ mod tests {
         let text = diagnostic(&hw, &cfg, None, None, &log, "now");
         assert!(!text.contains("unsaved Settings edits"), "{text}");
         assert!(!text.contains("earlier session log"), "{text}");
+    }
+    #[test]
+    fn presets_are_valid_warning_free_and_ac_dc_differ() {
+        for preset in SettingsPreset::ALL {
+            let mut cfg = Config::default();
+            preset.apply_to(&mut cfg);
+            let mut probe = cfg.clone();
+            assert!(
+                probe.validate().is_empty(),
+                "{}: validate corrected a preset value",
+                preset.label()
+            );
+            assert!(
+                cfg.warnings().is_empty(),
+                "{}: {:?}",
+                preset.label(),
+                cfg.warnings()
+            );
+            assert_eq!(SettingsPreset::matching(&cfg), Some(preset));
+            // AC and DC differ for brightness and for both timers,
+            // in both modes, in every preset.
+            assert_ne!(
+                cfg.maximum_brightness,
+                cfg.maximum_brightness_battery,
+                "{}",
+                preset.label()
+            );
+            assert_ne!(
+                cfg.efficient_brightness_plugged,
+                cfg.efficient_brightness,
+                "{}",
+                preset.label()
+            );
+            assert_ne!(
+                cfg.maximum_standby_minutes,
+                cfg.maximum_standby_battery_minutes,
+                "{}",
+                preset.label()
+            );
+            assert_ne!(
+                cfg.maximum_monitor_minutes,
+                cfg.maximum_monitor_battery_minutes,
+                "{}",
+                preset.label()
+            );
+            assert_ne!(
+                cfg.efficient_standby_plugged_minutes,
+                cfg.efficient_standby_minutes,
+                "{}",
+                preset.label()
+            );
+            assert_ne!(
+                cfg.efficient_monitor_plugged_minutes,
+                cfg.efficient_monitor_minutes,
+                "{}",
+                preset.label()
+            );
+        }
+        // Everyday is exactly the defaults.
+        let mut cfg = Config::default();
+        SettingsPreset::Everyday.apply_to(&mut cfg);
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn power_table_clamps_a_raw_unvalidated_config() {
+        let cfg = Config {
+            maximum_brightness: 1000,
+            maximum_brightness_battery: 0,
+            efficient_brightness_plugged: 0,
+            efficient_brightness: 1000,
+            maximum_standby_minutes: u32::MAX,
+            maximum_monitor_minutes: u32::MAX,
+            maximum_standby_battery_minutes: 0,
+            maximum_monitor_battery_minutes: 0,
+            efficient_standby_plugged_minutes: 0,
+            efficient_monitor_plugged_minutes: 0,
+            efficient_standby_minutes: 0,
+            efficient_monitor_minutes: 0,
+            efficient_energy_saver_percent: 100,
+            maximum_energy_saver_percent: 0,
+            low_battery_warning_percent: 0,
+            efficient_dimmed_brightness_percent: 100,
+            ..Default::default()
+        };
+        for mode in [Mode::Maximum, Mode::Efficient] {
+            let rows = power_settings(mode, &cfg);
+            let get = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+            // Battery standby never becomes never-sleep, timers
+            // never overflow, percents stay in their safe ranges.
+            assert!(get("Standby timeout s").dc > 0, "{mode:?}");
+            assert!(get("Monitor timeout s").dc > 0, "{mode:?}");
+            assert!(get("Standby timeout s").ac <= 240 * 60, "{mode:?}");
+            assert!(
+                (10..=100).contains(&get("Plan brightness %").ac),
+                "{mode:?}"
+            );
+            assert!(
+                (10..=100).contains(&get("Plan brightness %").dc),
+                "{mode:?}"
+            );
+            assert!(
+                (10..=50).contains(&get("Energy Saver threshold %").dc),
+                "{mode:?}"
+            );
+            assert!(
+                (10..=30).contains(&get("Low battery level %").dc),
+                "{mode:?}"
+            );
+            assert!(get("Dimmed brightness %").dc <= 60, "{mode:?}");
+        }
+        assert_eq!(brightness_pair(Mode::Maximum, &cfg), (100, 10));
+        assert_eq!(live_brightness(Mode::Efficient, &cfg, Some(false)), 100);
+    }
+
+    #[test]
+    fn snapshot_guid_whitespace_cannot_name_a_builtin_created_plan() {
+        // parse_guid_parts trims, so the protected check must too:
+        // Balanced with spaces is still Balanced, and rollback must
+        // never delete it.
+        for created in [
+            format!(" {BALANCED_GUID} "),
+            format!("\t{POWER_MODE_BEST_PERFORMANCE}"),
+            " 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c ".to_string(),
+        ] {
+            assert!(
+                validate_snapshot(
+                    "Maximum",
+                    "11111111-2222-3333-4444-555555555555",
+                    &created,
+                    &[],
+                    &[],
+                    60
+                )
+                .is_err(),
+                "{created:?}"
+            );
+            assert!(is_protected_plan_guid(&created));
+        }
+        // Previous plan cannot be an overlay; created list is capped
+        // and duplicate-free inside the list.
+        assert!(
+            validate_snapshot("Maximum", POWER_MODE_BEST_EFFICIENCY, "", &[], &[], 60).is_err()
+        );
+        let dup = vec![
+            "11111111-2222-3333-4444-555555555555".to_string(),
+            " 11111111-2222-3333-4444-555555555555 ".to_string(),
+        ];
+        assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &dup, &[], 60).is_err());
+        let many: Vec<String> = (0..17)
+            .map(|i| format!("11111111-2222-3333-4444-{i:012}"))
+            .collect();
+        assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &many, &[], 60).is_err());
+        // A GPU pin under a well-known non-user SID is not restorable.
+        let system_pin = (
+            r"HKU\S-1-5-18".to_string(),
+            GPU_PREF_KEY.to_string(),
+            r"C:\app.exe".to_string(),
+            None,
+        );
+        assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &[], &[system_pin], 60).is_err());
+        let user_pin = (
+            r"HKU\S-1-5-21-1-2-3-1001".to_string(),
+            GPU_PREF_KEY.to_string(),
+            r"C:\app.exe".to_string(),
+            None,
+        );
+        assert!(validate_snapshot("Maximum", BALANCED_GUID, "", &[], &[user_pin], 60).is_ok());
+    }
+
+    #[test]
+    fn plan_recovery_and_dedup_keep_exactly_two_real_plans() {
+        // Recovery skips overlays, zero/malformed GUIDs and prefers an
+        // honestly named plan over a mode-renamed Balanced.
+        let schemes = vec![
+            (POWER_MODE_BEST_PERFORMANCE.to_string(), "Overlay".into()),
+            ("00000000-0000-0000-0000-000000000000".into(), "Zero".into()),
+            (BALANCED_GUID.to_string(), Mode::Maximum.plan_name()),
+            ("11111111-2222-3333-4444-555555555555".into(), "Mine".into()),
+        ];
+        assert_eq!(
+            plan_backup(true, false, &schemes),
+            BackupPlan::Recover {
+                target_guid: "11111111-2222-3333-4444-555555555555".into(),
+                target_name: "Mine".into(),
+            }
+        );
+        // An unread active GUID never matches an empty recorded entry.
+        assert!(!active_is_mode_plan("", "Balanced", &["".into()], true));
+        // The same GUID under both mode names is one plan, not two:
+        // the other-mode keeper is None so the caller creates it.
+        let fresh = "aaaaaaaa-1111-2222-3333-444444444444";
+        let both = vec![
+            (fresh.to_string(), Mode::Maximum.plan_name()),
+            (fresh.to_string(), Mode::Efficient.plan_name()),
+            (BALANCED_GUID.to_string(), "Balanced".into()),
+        ];
+        let dedup = plan_dedup(&both, Mode::Maximum, fresh, Some(fresh), &[], BALANCED_GUID);
+        assert_eq!(dedup.keep_maximum.as_deref(), Some(fresh));
+        assert_eq!(dedup.keep_efficient, None);
+    }
+
+    #[test]
+    fn gpu_unknown_choices_and_tokens_resolve_safely() {
+        // Unknown app choice is Default, never Smart/discrete.
+        assert_eq!(
+            app_gpu_pref(99, Mode::Maximum, Some(true), true, true),
+            Some(0)
+        );
+        // Unknown browser choice clamps like validate(): integrated.
+        let cfg = Config {
+            browser_gpu_preference: 99,
+            ..Default::default()
+        };
+        assert_eq!(browser_gpu_pref(Mode::Maximum, &cfg, Some(true), true), 1);
+        // Spaced and duplicated tokens parse; merge never writes >2.
+        assert_eq!(parse_gpu_pref_value("GpuPreference = 2;"), Some(2));
+        assert_eq!(
+            parse_gpu_pref_value("GpuPreference=9;GpuPreference=1;"),
+            Some(1)
+        );
+        assert_eq!(merge_gpu_pref_value(None, 99), "GpuPreference=0;");
+        // Interactive hive is written when the current SID is unread.
+        assert_eq!(
+            gpu_pref_hives(None, Some("S-1-5-21-1-2-3-1001")),
+            vec!["HKCU".to_string(), r"HKU\S-1-5-21-1-2-3-1001".to_string()]
+        );
+        assert!(!is_plausible_sid("S-1-5-18"));
+        assert!(!is_plausible_sid("S-1--5-21-1001"));
+        assert!(is_plausible_sid("S-1-5-21-1-2-3-1001"));
+    }
+
+    #[test]
+    fn discovery_and_refresh_ignore_unread_values() {
+        // Empty environment folder leaves the token, so discovery
+        // skips instead of finding a root-relative exe.
+        let expanded = expand_candidate_path(r"{PF}\Steam\steam.exe", &|_| Some(String::new()));
+        assert!(expanded.contains('{'), "{expanded}");
+        // Wildcard folder match is case-insensitive like Windows.
+        let paths = resolve_wildcard_paths(r"C:\Discord\app-*\Discord.exe", &|_| {
+            vec!["App-1.0.9".into(), "APP-1.0.10".into()]
+        });
+        assert_eq!(
+            paths.first().map(String::as_str),
+            Some(r"C:\Discord\APP-1.0.10\Discord.exe")
+        );
+        // A 0 Hz enumeration entry is not a rate to apply.
+        let cfg = Config::default();
+        assert_eq!(choose_refresh(Mode::Maximum, &cfg, &[0]), None);
+        assert_eq!(
+            choose_refresh(Mode::Efficient, &cfg, &[0, 60, 240]),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn config_gpu_app_paths_dedup_by_canonical_spelling() {
+        let (cfg, _notes) = Config::from_toml(
+            "[[gpu_apps]]\npath = 'C:/Games/app.exe'\npreference = 1\n\
+             [[gpu_apps]]\npath = 'c:\\\\Games\\\\APP.EXE'\npreference = 2\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.gpu_apps.len(), 1, "{:?}", cfg.gpu_apps);
+        assert_eq!(cfg.gpu_apps[0].path, r"C:\Games\app.exe");
+        assert_eq!(cfg.gpu_apps[0].preference, 1);
     }
 }

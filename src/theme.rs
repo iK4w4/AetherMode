@@ -983,6 +983,7 @@ pub fn nav_row(
     label: &str,
     selected: bool,
     badge: Option<Color32>,
+    badge_text: Option<&str>,
 ) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, H_NAV), Sense::click());
@@ -1018,7 +1019,16 @@ pub fn nav_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     scroll_focus_into_view(&resp);
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
+    // The badge dot is colour only on screen; its meaning (unsaved
+    // changes, update waiting) must ride the accessible name too,
+    // not only the hover tooltip a screen reader never sees.
+    let info_label = match badge_text {
+        Some(text) => format!("{label}, {text}"),
+        None => label.to_string(),
+    };
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &info_label)
+    });
     resp
 }
 
@@ -1049,7 +1059,43 @@ pub fn button(
     height: f32,
     enabled: bool,
 ) -> Response {
-    button_icon(ui, p, kind, None, label, width, height, enabled)
+    button_icon_impl(
+        ui, p, kind, None, label, label, width, height, enabled, None,
+    )
+}
+
+/// One choice in a pick-one group (theme, segmented setting, preset,
+/// per-app GPU). The picked choice is filled on screen, so its
+/// selected state is exposed to screen readers too; a plain button
+/// name left the current choice invisible without sight.
+#[allow(clippy::too_many_arguments)]
+pub fn button_choice(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    info_label: &str,
+    width: f32,
+    height: f32,
+    enabled: bool,
+    selected: bool,
+) -> Response {
+    let kind = if selected {
+        BtnKind::Primary
+    } else {
+        BtnKind::Secondary
+    };
+    button_icon_impl(
+        ui,
+        p,
+        kind,
+        None,
+        label,
+        info_label,
+        width,
+        height,
+        enabled,
+        Some(selected),
+    )
 }
 
 /// Button with an optional leading icon. Icon and label are centred as one
@@ -1064,6 +1110,24 @@ pub fn button_icon(
     width: f32,
     height: f32,
     enabled: bool,
+) -> Response {
+    button_icon_impl(
+        ui, p, kind, glyph, label, label, width, height, enabled, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button_icon_impl(
+    ui: &mut Ui,
+    p: &Palette,
+    kind: BtnKind,
+    glyph: Option<&str>,
+    label: &str,
+    info_label: &str,
+    width: f32,
+    height: f32,
+    enabled: bool,
+    selected: Option<bool>,
 ) -> Response {
     let label_font = font_id(F::Med, 13.0);
     let text_w = text_width(ui, label, label_font.clone());
@@ -1244,7 +1308,12 @@ pub fn button_icon(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     scroll_focus_into_view(&resp);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    match selected {
+        Some(selected) => resp.widget_info(|| {
+            WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, info_label)
+        }),
+        None => resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label)),
+    }
     resp
 }
 
@@ -1254,6 +1323,7 @@ pub fn icon_button(
     p: &Palette,
     kind: BtnKind,
     glyph: &str,
+    label: &str,
     size: f32,
     enabled: bool,
 ) -> Response {
@@ -1333,6 +1403,9 @@ pub fn icon_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     scroll_focus_into_view(&resp);
+    // Icon only on screen: without this the button had no
+    // accessible name at all, only a hover tooltip.
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     resp
 }
 
@@ -1342,6 +1415,7 @@ pub fn switch(
     ui: &mut Ui,
     p: &Palette,
     id: &str,
+    label: &str,
     on: &mut bool,
     enabled: bool,
     reduced_motion: bool,
@@ -1366,7 +1440,7 @@ pub fn switch(
     if changed {
         resp.mark_changed();
     }
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, id));
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
     paint_switch(ui.painter(), rect, p, t, enabled, resp.has_focus());
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1405,6 +1479,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, glyph: Option<&str>, text: &str) -> Respon
     let w = (text_w + icon_w + G3 * 2.0).min(ui.available_width().max(0.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H_CHIP), Sense::hover());
     let resp = resp.on_hover_text(text);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
     let painter = ui.painter();
     inset_surface(painter, rect, H_CHIP * 0.5, p, p.card, p.border);
     let start_x = rect.left() + G3;
@@ -1482,6 +1557,7 @@ fn chip_tone_sized(
         .min(ui.available_width().max(0.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H_CHIP), Sense::hover());
     let resp = resp.on_hover_text(text);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
     let painter = ui.painter();
     painter.rect_filled(rect, H_CHIP * 0.5, tint(p, fg));
     painter.rect_stroke(
@@ -1791,7 +1867,15 @@ pub fn card_measured<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R
 /// Flat progress track with a flat fill.
 pub fn progress_bar(ui: &mut Ui, p: &Palette, frac: f32, color: Color32) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, H_PROGRESS), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, H_PROGRESS), Sense::hover());
+    let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+    resp.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::ProgressIndicator,
+            true,
+            format!("Progress {pct}%"),
+        )
+    });
     let painter = ui.painter();
     painter.rect_filled(rect, H_PROGRESS * 0.5, p.inset);
     painter.rect_stroke(rect, H_PROGRESS * 0.5, Stroke::new(1.0_f32, p.border));
@@ -1842,13 +1926,21 @@ pub fn apply_button(
             clipped.rect_filled(fill, rounding, p.selected_bg);
         }
         let text = format!("{:.0}%  {}", f * 100.0, busy_label);
-        paint_centered(
-            &painter.with_clip_rect(rect.shrink2(Vec2::new(G3, 0.0))),
-            rect.center(),
-            &text,
-            font_id(F::Sb, 15.0),
-            p.text,
-        );
+        // Elide a long step label inside the button: centred paint
+        // with a clip cut both ends off mid-word at narrow widths.
+        let text_rect = rect.shrink2(Vec2::new(G3, 0.0));
+        if text_width(ui, &text, font_id(F::Sb, 15.0)) > text_rect.width() {
+            paint_elided(
+                painter,
+                text_rect,
+                &text,
+                font_id(F::Sb, 15.0),
+                p.text,
+                false,
+            );
+        } else {
+            paint_centered(painter, rect.center(), &text, font_id(F::Sb, 15.0), p.text);
+        }
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, false, &text));
         return resp;
     }
@@ -1871,7 +1963,12 @@ pub fn apply_button(
     );
     focus_ring(painter, rect, rounding, resp.has_focus(), p);
     let fg = if enabled { p.on_accent } else { p.faint };
-    paint_centered(painter, rect.center(), label, font_id(F::Sb, 16.0), fg);
+    let text_rect = rect.shrink2(Vec2::new(G3, 0.0));
+    if text_width(ui, label, font_id(F::Sb, 16.0)) > text_rect.width() {
+        paint_elided(painter, text_rect, label, font_id(F::Sb, 16.0), fg, false);
+    } else {
+        paint_centered(painter, rect.center(), label, font_id(F::Sb, 16.0), fg);
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

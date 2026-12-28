@@ -3627,7 +3627,22 @@ impl App {
                     } else {
                         None
                     };
-                    let resp = theme::nav_row(ui, &p, glyph, tab.title(), self.tab == tab, badge)
+                    let badge_text = if unsaved {
+                        Some("unsaved changes")
+                    } else if update_waiting {
+                        Some("update available")
+                    } else {
+                        None
+                    };
+                    let resp = theme::nav_row(
+                        ui,
+                        &p,
+                        glyph,
+                        tab.title(),
+                        self.tab == tab,
+                        badge,
+                        badge_text,
+                    )
                         .on_hover_text(if unsaved {
                             format!(
                                 "{} ({}) \u{b7} unsaved changes \u{b7} Ctrl+S saves",
@@ -3704,11 +3719,6 @@ impl App {
                         ui.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
                         let btn_w = (full_w - G2 * 2.0) / 3.0;
                         for pref in ThemePreference::ALL {
-                            let kind = if self.theme_pref == pref {
-                                BtnKind::Primary
-                            } else {
-                                BtnKind::Secondary
-                            };
                             let hover = match pref {
                                 ThemePreference::System => {
                                     "Follow the Windows app mode (Settings > Personalization > Colors)"
@@ -3716,14 +3726,15 @@ impl App {
                                 ThemePreference::Dark => "Always dark",
                                 ThemePreference::Light => "Always light",
                             };
-                            if theme::button(
+                            if theme::button_choice(
                                     ui,
                                     &p,
-                                    kind,
                                     pref.title(),
+                                    &format!("Theme: {}", pref.title()),
                                     btn_w,
                                     H_CTRL_SM,
                                     !self.update_phase.installing(),
+                                    self.theme_pref == pref,
                                 )
                                 .on_hover_text(hover)
                                 .clicked()
@@ -3739,14 +3750,16 @@ impl App {
                     let (crow, _) =
                         ui.allocate_exact_size(egui::vec2(full_w, 32.0), egui::Sense::hover());
                     let btn = 32.0;
-                    for (i, (glyph, hover, url)) in [
+                    for (i, (glyph, label, hover, url)) in [
                         (
                             icons::GITHUB_LOGO,
+                            "GitHub iK4w4",
                             "GitHub iK4w4\nhttps://github.com/iK4w4",
                             "https://github.com/iK4w4",
                         ),
                         (
                             icons::PAPER_PLANE_TILT,
+                            "Telegram @AskKawaBot",
                             "Telegram @AskKawaBot\nhttps://t.me/AskKawaBot",
                             "https://t.me/AskKawaBot",
                         ),
@@ -3764,7 +3777,15 @@ impl App {
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         );
                         let resp =
-                            theme::icon_button(&mut child, &p, BtnKind::Ghost, glyph, btn, true)
+                            theme::icon_button(
+                                &mut child,
+                                &p,
+                                BtnKind::Ghost,
+                                glyph,
+                                label,
+                                btn,
+                                true,
+                            )
                                 .on_hover_text(hover);
                         if resp.clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -4006,7 +4027,11 @@ impl App {
                 .size()
                 .x
         });
-        let w = (tw + 16.0 + G2 + G4 * 2.0).min(520.0);
+        // Cap to the central area the toast centres in: at a narrow
+        // window with large text a 520 px toast painted past the
+        // window's right edge.
+        let max_w = (ctx.screen_rect().width() - SIDEBAR_W - G4 * 2.0).max(160.0);
+        let w = (tw + 16.0 + G2 + G4 * 2.0).min(520.0).min(max_w);
         egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Foreground)
             .anchor(
@@ -4232,25 +4257,66 @@ impl App {
                 ui.set_width(440.0 - G5 * 2.0);
                 ui.label(theme::rt(title, F::Sb, 16.0, p.text));
                 ui.add_space(G2);
-                if self.modal == Modal::Shortcuts {
-                    // Two exact columns: keys left, what they do right,
-                    // same left edges on every row.
-                    for (key, action) in shortcut_help_rows().iter().copied() {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
-                            ui.vertical(|ui| {
-                                ui.set_width(140.0);
-                                ui.label(theme::rt(key, F::Sb, 13.5, p.text));
-                            });
-                            ui.vertical(|ui| {
-                                ui.set_width(440.0 - G5 * 2.0 - 140.0 - G3);
-                                ui.label(theme::rt(action, F::Reg, 13.5, p.dim));
-                            });
-                        });
-                        ui.add_space(G2);
-                    }
+                // A short window with large text made the shortcut
+                // list (and long confirm bodies) taller than the
+                // screen, pushing the buttons off it. Cap the body
+                // and scroll it only when it would overflow; at
+                // normal sizes nothing changes.
+                let body_max =
+                    (ctx.screen_rect().height() - G5 * 2.0 - 28.0 - G5 - H_CTRL - G4).max(80.0);
+                let inner_w = 440.0 - G5 * 2.0;
+                let body_h = if self.modal == Modal::Shortcuts {
+                    shortcut_help_rows()
+                        .iter()
+                        .map(|(key, action)| {
+                            let kh =
+                                theme::wrapped_height(ui, key, theme::font_id(F::Sb, 13.5), 140.0);
+                            let ah = theme::wrapped_height(
+                                ui,
+                                action,
+                                theme::font_id(F::Reg, 13.5),
+                                inner_w - 140.0 - G3,
+                            );
+                            kh.max(ah) + G2
+                        })
+                        .sum::<f32>()
                 } else {
-                    ui.label(theme::rt(body, F::Reg, 13.5, p.dim));
+                    theme::wrapped_height(ui, &body, theme::font_id(F::Reg, 13.5), inner_w)
+                };
+                let body_ui = |ui: &mut egui::Ui| {
+                    if self.modal == Modal::Shortcuts {
+                        // Two exact columns: keys left, what they do right,
+                        // same left edges on every row.
+                        for (key, action) in shortcut_help_rows().iter().copied() {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(G3, 0.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(140.0);
+                                    ui.label(theme::rt(key, F::Sb, 13.5, p.text));
+                                });
+                                ui.vertical(|ui| {
+                                    ui.set_width(440.0 - G5 * 2.0 - 140.0 - G3);
+                                    ui.label(theme::rt(action, F::Reg, 13.5, p.dim));
+                                });
+                            });
+                            ui.add_space(G2);
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(theme::rt(body.clone(), F::Reg, 13.5, p.dim))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                };
+                if body_h > body_max {
+                    egui::ScrollArea::vertical()
+                        .max_height(body_max)
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            body_ui(ui);
+                        });
+                } else {
+                    body_ui(ui);
                 }
                 ui.add_space(G5);
                 ui.horizontal(|ui| {
@@ -5885,8 +5951,6 @@ impl App {
         ui.add_space(G2);
         // Caption centred under the button, or the admin relaunch row.
         if has_hw && !elevated {
-            let (row, _) =
-                ui.allocate_exact_size(egui::vec2(width, H_CTRL_SM), egui::Sense::hover());
             let warn = "Not administrator. Applying is blocked.";
             let font = theme::font_id(F::Med, 12.5);
             let warn_w = theme::text_width(ui, warn, font.clone());
@@ -5896,12 +5960,37 @@ impl App {
                 + G2
                 + G3 * 2.0;
             let group_w = warn_w + G3 + btn_w;
-            let gx = row.center().x - group_w * 0.5;
-            theme::paint_left_centered(ui.painter(), gx, row.center().y, warn, font, p.warning);
-            let btn_rect = egui::Rect::from_min_size(
-                egui::Pos2::new(gx + warn_w + G3, row.top()),
-                egui::vec2(btn_w, H_CTRL_SM),
-            );
+            // Narrow: warning and button stack, both centred. One
+            // centred group wider than the page painted past both
+            // edges and cut the button off.
+            let stacked = group_w > width;
+            let row_h = if stacked {
+                20.0 + G2 + H_CTRL_SM
+            } else {
+                H_CTRL_SM
+            };
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
+            let btn_rect = if stacked {
+                theme::paint_centered_wrapped(
+                    ui.painter(),
+                    egui::Rect::from_min_size(row.min, egui::vec2(width, 20.0)),
+                    warn,
+                    font,
+                    p.warning,
+                    1,
+                );
+                egui::Rect::from_min_size(
+                    egui::Pos2::new(row.center().x - btn_w * 0.5, row.top() + 20.0 + G2),
+                    egui::vec2(btn_w, H_CTRL_SM),
+                )
+            } else {
+                let gx = row.center().x - group_w * 0.5;
+                theme::paint_left_centered(ui.painter(), gx, row.center().y, warn, font, p.warning);
+                egui::Rect::from_min_size(
+                    egui::Pos2::new(gx + warn_w + G3, row.top()),
+                    egui::vec2(btn_w, H_CTRL_SM),
+                )
+            };
             let mut btn_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(btn_rect)
@@ -6513,13 +6602,16 @@ impl App {
                         theme::font_id(F::Sb, 14.5),
                         p.text,
                     );
-                    theme::paint_left_centered(
+                    theme::paint_elided(
                         ui.painter(),
-                        strip.left() + 48.0,
-                        strip.center().y + 12.0,
+                        egui::Rect::from_min_max(
+                            egui::Pos2::new(strip.left() + 48.0, strip.center().y),
+                            egui::Pos2::new(strip.right() - G3, strip.bottom()),
+                        ),
                         "Read back exact after apply. Drift check re-verifies any time.",
                         theme::font_id(F::Reg, 12.5),
                         p.dim,
+                        false,
                     );
                 }
             }
@@ -7388,6 +7480,13 @@ impl App {
                 );
                 painter.rect_stroke(btn_rect, R_CTRL, Stroke::new(1.0_f32, p.border));
                 theme::focus_ring(painter, btn_rect, R_CTRL, resp.has_focus(), &p);
+                // Painted label only before: screen readers got an
+                // unnamed button. Name it with its action label,
+                // like every theme button.
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, toggle_label.clone())
+                });
+                theme::scroll_focus_into_view(&resp);
                 theme::paint_elided(
                     painter,
                     btn_rect.shrink2(egui::vec2(G5, 0.0)),
@@ -7576,7 +7675,16 @@ impl App {
             .map(|text| theme::text_width(ui, text, chip_font.clone()) + G3 * 2.0)
             .collect();
         let chips_w: f32 = chip_widths.iter().sum::<f32>() + G2 * (counts.len() - 1) as f32;
-        let filter_w = theme::log_filter_width(toolbar_w, chips_w);
+        // Narrow (small window, large text): filter plus chips no
+        // longer fit one row and the chips painted past the right
+        // edge. Stack instead: filter full width, chips on their
+        // own row under it, both flush left and right.
+        let stacked = toolbar_w < chips_w + 180.0;
+        let filter_w = if stacked {
+            toolbar_w
+        } else {
+            theme::log_filter_width(toolbar_w, chips_w)
+        };
         let divider = |ui: &mut egui::Ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), egui::Sense::hover());
             ui.painter().line_segment(
@@ -7584,8 +7692,9 @@ impl App {
                 Stroke::new(1.0_f32, p.border),
             );
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        let mut toolbar_row = |ui: &mut egui::Ui| {
+            // Stacked rows keep one G2 gap between filter and chips.
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, if stacked { G2 } else { 0.0 });
             // Hand-painted field surface in the app palette: the stock
             // TextEdit frame follows egui visuals, which the OS theme
             // can reset, leaving a white box in the dark theme.
@@ -7626,10 +7735,15 @@ impl App {
                     state.store(ui.ctx(), field_resp.id);
                 }
             }
+            field_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Filter log")
+            });
             theme::focus_ring(ui.painter(), field_rect, R_CTRL, field_resp.has_focus(), &p);
-            ui.add_space(G3);
-            divider(ui);
-            ui.add_space(G3);
+            if !stacked {
+                ui.add_space(G3);
+                divider(ui);
+                ui.add_space(G3);
+            }
             for (idx, (level, _, _, color)) in counts.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(G2);
@@ -7663,6 +7777,14 @@ impl App {
                     ),
                 );
                 theme::focus_ring(painter, rect, radius, resp.has_focus(), &p);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::RadioButton,
+                        true,
+                        selected,
+                        format!("Show {} log lines", chip_texts[idx]),
+                    )
+                });
                 theme::paint_centered(
                     painter,
                     rect.center(),
@@ -7681,7 +7803,12 @@ impl App {
                     };
                 }
             }
-        });
+        };
+        if stacked {
+            ui.horizontal_wrapped(|ui| toolbar_row(ui));
+        } else {
+            ui.horizontal(|ui| toolbar_row(ui));
+        }
         ui.add_space(G2);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -7693,6 +7820,7 @@ impl App {
                 ui,
                 &p,
                 "log-follow",
+                "Follow the live log",
                 &mut self.log_follow,
                 true,
                 self.reduced_motion,
@@ -7819,6 +7947,26 @@ impl App {
                             );
                             painter.rect_stroke(bar, 8.0, Stroke::new(1.0_f32, p.border));
                             theme::focus_ring(painter, bar, 8.0, resp.has_focus(), &p);
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::CollapsingHeader,
+                                    true,
+                                    open,
+                                    format!(
+                                        "{} section, {} lines{}",
+                                        section.group.label(),
+                                        section.len,
+                                        if section.errors + section.warnings > 0 {
+                                            format!(
+                                                ", {} errors, {} warnings",
+                                                section.errors, section.warnings
+                                            )
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                )
+                            });
                             let cy = bar.center().y;
                             theme::paint_centered(
                                 painter,
@@ -8218,13 +8366,17 @@ impl App {
                         (2, "Integrated"),
                         (3, "Default"),
                     ] {
-                        let kind = if app.preference == value {
-                            BtnKind::Primary
-                        } else {
-                            BtnKind::Secondary
-                        };
-                        if theme::button(ui, &p, kind, label, btn_w, H_CTRL_SM, choices_enabled)
-                            .clicked()
+                        if theme::button_choice(
+                            ui,
+                            &p,
+                            label,
+                            &format!("GPU for {}: {label}", app.display_name()),
+                            btn_w,
+                            H_CTRL_SM,
+                            choices_enabled,
+                            app.preference == value,
+                        )
+                        .clicked()
                         {
                             self.cfg.gpu_apps[index].preference = value;
                             choice_at = Some(index);
@@ -8455,14 +8607,18 @@ impl App {
                 let btn_w = (ui.available_width() - G2 * (SettingsPreset::ALL.len() - 1) as f32)
                     / SettingsPreset::ALL.len() as f32;
                 for preset in SettingsPreset::ALL {
-                    let kind = if current_preset == Some(preset) {
-                        BtnKind::Primary
-                    } else {
-                        BtnKind::Secondary
-                    };
-                    if theme::button(ui, &p, kind, preset.label(), btn_w, CONTROL_H, !busy)
-                        .on_hover_text(preset.summary())
-                        .clicked()
+                    if theme::button_choice(
+                        ui,
+                        &p,
+                        preset.label(),
+                        &format!("Preset: {}", preset.label()),
+                        btn_w,
+                        CONTROL_H,
+                        !busy,
+                        current_preset == Some(preset),
+                    )
+                    .on_hover_text(preset.summary())
+                    .clicked()
                     {
                         picked_preset = Some(preset);
                     }
@@ -9406,7 +9562,11 @@ impl App {
         if self.settings_dirty() {
             ui.add_space(CARD_GAP);
             let width = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 64.0), egui::Sense::hover());
+            // Narrow: label on its own line, buttons under it. One
+            // row painted the buttons over the label.
+            let stacked = width < 460.0;
+            let bar_h = if stacked { 104.0 } else { 64.0 };
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, bar_h), egui::Sense::hover());
             theme::raised_surface(
                 ui.painter(),
                 rect,
@@ -9422,9 +9582,33 @@ impl App {
                     .max_rect(inner)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            bar.label(theme::icon_rt(icons::PENCIL_SIMPLE, false, 16.0, p.warning));
-            bar.add_space(G1);
-            bar.label(theme::rt("Unsaved changes", F::Sb, 14.5, p.text));
+            if stacked {
+                // Label line first, then the button row below it,
+                // right-aligned on the same inner edge.
+                let mut top = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_size(
+                            inner.min,
+                            egui::vec2(inner.width(), 32.0),
+                        ))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                top.label(theme::icon_rt(icons::PENCIL_SIMPLE, false, 16.0, p.warning));
+                top.add_space(G1);
+                top.label(theme::rt("Unsaved changes", F::Sb, 14.5, p.text));
+                bar = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_max(
+                            egui::Pos2::new(inner.left(), inner.top() + 40.0),
+                            inner.max,
+                        ))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+            } else {
+                bar.label(theme::icon_rt(icons::PENCIL_SIMPLE, false, 16.0, p.warning));
+                bar.add_space(G1);
+                bar.label(theme::rt("Unsaved changes", F::Sb, 14.5, p.text));
+            }
             bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::button(
                     ui,
@@ -9668,12 +9852,18 @@ fn segmented_row(
     );
     child.spacing_mut().item_spacing = egui::vec2(G2, 0.0);
     for (i, option) in options.iter().enumerate() {
-        let kind = if *value == i as u32 {
-            BtnKind::Primary
-        } else {
-            BtnKind::Secondary
-        };
-        if theme::button(&mut child, p, kind, option, btn_w, CONTROL_H, enabled).clicked() {
+        if theme::button_choice(
+            &mut child,
+            p,
+            option,
+            &format!("{label}: {option}"),
+            btn_w,
+            CONTROL_H,
+            enabled,
+            *value == i as u32,
+        )
+        .clicked()
+        {
             *value = i as u32;
         }
     }

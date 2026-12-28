@@ -342,12 +342,39 @@ fn publish_file(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), Str
 /// is already durable, losing the only backup exactly when it is
 /// needed. Copy, then flush the destination to disk.
 fn copy_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<u64> {
-    let copied = std::fs::copy(from, to)?;
-    std::fs::OpenOptions::new()
+    // Exclusive create: every caller passes a unique preservation
+    // name that must never overwrite an earlier copy. Plain
+    // fs::copy truncated an existing destination and followed a
+    // pre-planted (even dangling) symlink at that name, writing
+    // the preserved bytes over some other file instead.
+    use std::io::Write;
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = std::fs::OpenOptions::new()
         .write(true)
-        .open(to)?
-        .sync_all()?;
+        .create_new(true)
+        .open(to)?;
+    let copied = std::io::copy(&mut src, &mut dst)?;
+    dst.flush()?;
+    dst.sync_all()?;
     Ok(copied)
+}
+
+/// A preservation name is taken when anything sits there, a
+/// dangling symlink included: `exists()` follows the link and
+/// calls a dangling one free, so the copy landed through it.
+fn path_taken(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Append a plan GUID unless already recorded, case-insensitively:
+/// the snapshot validator rejects case-variant duplicates, so a
+/// legacy uppercase recording plus the lowercase form of the same
+/// plan used to invalidate the app's own backup at rewrite time.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_guid_ci(list: &mut Vec<String>, guid: &str) {
+    if !list.iter().any(|g| g.eq_ignore_ascii_case(guid)) {
+        list.push(guid.to_string());
+    }
 }
 
 /// Load config with self-healing. A missing file gets defaults written.
@@ -465,12 +492,12 @@ pub fn load_config() -> (Config, Vec<String>) {
 /// config backup is never overwritten by a later one.
 fn unique_bad_path(path: &std::path::Path) -> PathBuf {
     let first = path.with_extension("toml.bad");
-    if !first.exists() {
+    if !path_taken(&first) {
         return first;
     }
     for n in 2..1000 {
         let candidate = path.with_extension(format!("toml.bad{n}"));
-        if !candidate.exists() {
+        if !path_taken(&candidate) {
             return candidate;
         }
     }
@@ -496,12 +523,12 @@ fn unique_bad_path(path: &std::path::Path) -> PathBuf {
 /// backup is never overwritten by a later one.
 fn unique_bak_path(path: &std::path::Path) -> PathBuf {
     let first = path.with_extension("toml.bak");
-    if !first.exists() {
+    if !path_taken(&first) {
         return first;
     }
     for n in 2..1000 {
         let candidate = path.with_extension(format!("toml.bak{n}"));
-        if !candidate.exists() {
+        if !path_taken(&candidate) {
             return candidate;
         }
     }
@@ -738,12 +765,12 @@ fn unique_sibling_bad(path: &std::path::Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let first = path.with_file_name(format!("{name}.bad"));
-    if !first.exists() {
+    if !path_taken(&first) {
         return first;
     }
     for n in 2..1000 {
         let candidate = path.with_file_name(format!("{name}.bad{n}"));
-        if !candidate.exists() {
+        if !path_taken(&candidate) {
             return candidate;
         }
     }
@@ -1164,13 +1191,100 @@ fn load_gpu_pref_originals() -> serde_json::Map<String, serde_json::Value> {
     match parsed {
         Some(map) => map,
         None => {
-            let first_bad = path.with_file_name("gpu-pref-originals.json.bad");
-            if !first_bad.exists() {
-                let _ = copy_synced(&path, &first_bad);
-            }
+            preserve_broken_file(&path);
             Default::default()
         }
     }
+}
+
+/// Copy a broken file aside without ever overwriting an earlier
+/// broken copy, and without piling up a fresh copy on every load
+/// of the same broken bytes: an identical `.bad*` sibling already
+/// preserves them. The old first-`.bad`-only rule silently let a
+/// later save destroy a second, different broken originals file
+/// (and the rollback captures inside it) once one `.bad` existed.
+/// Byte equality without loading either file: chunked compare,
+/// false on any read error (unknown is not identical).
+fn files_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 8192];
+    let mut bb = [0u8; 8192];
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else {
+            return false;
+        };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
+fn preserve_broken_file(path: &std::path::Path) {
+    // Implausibly large: preserve by copy, never by reading it in.
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // Same size is not same bytes: a second, different large
+        // broken file used to count as already preserved, and the
+        // next save destroyed it. Compare content in chunks,
+        // never reading either file whole.
+        let already = (0..1000).any(|n| {
+            let candidate = if n == 0 {
+                path.with_file_name(format!("{name}.bad"))
+            } else {
+                path.with_file_name(format!("{name}.bad{}", n + 1))
+            };
+            std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0) == size
+                && files_equal(path, &candidate)
+        });
+        if !already {
+            let _ = copy_synced(path, &unique_sibling_bad(path));
+        }
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 0..1000 {
+        let candidate = if n == 0 {
+            path.with_file_name(format!("{name}.bad"))
+        } else {
+            path.with_file_name(format!("{name}.bad{}", n + 1))
+        };
+        if !path_taken(&candidate) {
+            break;
+        }
+        if std::fs::read(&candidate).is_ok_and(|kept| kept == bytes) {
+            return;
+        }
+    }
+    let _ = copy_synced(path, &unique_sibling_bad(path));
+}
+
+/// Serializes every read-modify-write of the GPU originals map:
+/// two immediate writes (or a write racing a clear) each loading,
+/// editing and saving the whole map could otherwise drop the
+/// other's captured original, and rollback would then delete a
+/// preference that existed before AetherMode.
+fn gpu_originals_lock() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Hives a GPU preference must land in right now (see
@@ -1204,7 +1318,11 @@ fn gpu_pref_hive_warning_for(
 ) -> Option<String> {
     match (current_sid, interactive_sid) {
         (Some(cur), Some(inter)) if cur.eq_ignore_ascii_case(inter) => None,
-        (Some(_), Some(inter)) if is_plausible_sid(inter) => None,
+        // The HKU copy is only targeted when BOTH SIDs are known
+        // and differ (core::gpu_pref_hives). An unknown current
+        // SID with a known interactive SID still writes HKCU
+        // alone, so it must warn, not claim the signed-in hive.
+        (Some(_), Some(inter)) if is_interactive_user_sid(inter) => None,
         _ => Some(
             "the signed-in user could not be identified, so this may have landed in a different admin's hive and not reach the signed-in user's apps"
                 .to_string(),
@@ -1212,6 +1330,7 @@ fn gpu_pref_hive_warning_for(
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn gpu_pref_hive_warning() -> Option<String> {
     #[cfg(windows)]
     {
@@ -1224,6 +1343,217 @@ pub fn gpu_pref_hive_warning() -> Option<String> {
     {
         None
     }
+}
+
+/// A SID that may name the signed-in interactive user. The
+/// well-known service accounts (SYSTEM, LOCAL SERVICE, NETWORK
+/// SERVICE) are never that user: a shell process somehow running
+/// as SYSTEM must not become a GPU-preference hive target, and
+/// de-elevation must never launch an app with a SYSTEM token.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_interactive_user_sid(sid: &str) -> bool {
+    is_plausible_sid(sid)
+        && !matches!(
+            sid.to_ascii_uppercase().as_str(),
+            "S-1-5-18" | "S-1-5-19" | "S-1-5-20"
+        )
+}
+
+/// GPU preferences and launches are for programs: a `.bat`/`.cmd`
+/// (or extensionless) config entry must never receive a pin the
+/// snapshot validator would then reject (aborting every apply),
+/// and must never be spawned as if it were the app.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_exe_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// Does a stored GPU preference string prove the write landed?
+/// Preference 0 (system default) is not persisted by Windows:
+/// absent, or a string with no preference token, is the landed
+/// state, while the sibling tokens merged in must still be
+/// there. Any other preference must read back exactly, siblings
+/// included; a token-only check called a sibling-erasing
+/// override a success.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gpu_pref_readback_ok(pref: u32, merged: &str, back: Option<&str>) -> bool {
+    let token_ok = match back.and_then(parse_gpu_pref_value) {
+        Some(stored) => stored == pref,
+        None => pref == 0,
+    };
+    if !token_ok {
+        return false;
+    }
+    let back_tokens: Vec<&str> = back
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    merged
+        .split(';')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            !t.split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("GpuPreference")
+        })
+        .all(|sibling| back_tokens.contains(&sibling))
+}
+
+/// Is the stored value still the one this app last wrote?
+/// Preference 0 reads back as absent/no-token (Windows does not
+/// persist it), which is still ours, not a manual change:
+/// treating it as manual made the snapshot record "absent" as
+/// the original and lose the pre-AetherMode preference.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gpu_last_written_still_ours(last_written: &str, current: Option<&str>) -> bool {
+    // The pref-0-absent rule lives in the core predicate, shared
+    // with the snapshot rule below so the two cannot drift apart.
+    gpu_pref_token_matches(last_written, current)
+}
+
+/// Stored preference to report from per-hive entries: when a
+/// second hive is targeted it is the signed-in user's, and
+/// Windows reads that copy for their apps, so an absent HKU
+/// entry means no preference even if the admin's HKCU has one.
+/// Falling through to HKCU claimed a pin the user's apps never
+/// see.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gpu_readback_from_entries(entries: &[(String, String, Option<String>)]) -> Option<u32> {
+    entries
+        .last()
+        .and_then(|(_, _, data)| data.as_deref().and_then(parse_gpu_pref_value))
+}
+
+/// Validate an enumerated scheme list before dedup/rollback
+/// decisions trust it: a zero GUID, or the same GUID enumerated
+/// twice under different names, means the enumeration cannot be
+/// believed. Exact duplicates collapse to one entry, so a plan
+/// is never counted twice against exactly-two.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_scheme_list(schemes: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (guid, name) in schemes {
+        if parse_guid_parts(&guid).is_none_or(|parts| parts == (0, 0, 0, [0; 8])) {
+            return None;
+        }
+        match out
+            .iter()
+            .find(|(seen, _)| seen.eq_ignore_ascii_case(&guid))
+        {
+            Some((_, seen_name)) if *seen_name != name => return None,
+            Some(_) => {}
+            None => out.push((guid, name)),
+        }
+    }
+    Some(out)
+}
+
+/// Registry target sanity, checked before any wide-string FFI:
+/// an embedded NUL would truncate the key/value name at the OS
+/// boundary and silently read, write or delete a different
+/// value than the one named. Empty key/value names (the root /
+/// default value) are never this app's targets either.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reg_target_sane(key: &str, value: Option<&str>) -> bool {
+    !key.is_empty()
+        && !key.contains('\0')
+        && value.is_none_or(|v| !v.is_empty() && !v.contains('\0'))
+}
+
+/// Decode one registry value exactly, or refuse it. A short
+/// DWORD/QWORD, or an odd byte count for a UTF-16 string type,
+/// is malformed data another tool left: zero-padding or
+/// dropping the last byte would make the snapshot record a
+/// value that never existed, and rollback would write that
+/// invention back. String decoding strips exactly one NUL
+/// terminator, so an embedded trailing NUL survives the round
+/// trip, and multi-strings keep interior empty entries.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_reg_value(ty: u32, buf: &[u8]) -> Result<RegVal, u32> {
+    const ERROR_INVALID_DATA: u32 = 13;
+    let text = |b: &[u8]| -> Result<String, u32> {
+        if !b.len().is_multiple_of(2) {
+            return Err(ERROR_INVALID_DATA);
+        }
+        let u16s: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let joined = String::from_utf16_lossy(&u16s);
+        Ok(joined.strip_suffix('\0').unwrap_or(&joined).to_string())
+    };
+    Ok(match ty {
+        4 => {
+            let bytes: [u8; 4] = buf.try_into().map_err(|_| ERROR_INVALID_DATA)?;
+            RegVal::Dword(u32::from_le_bytes(bytes))
+        }
+        11 => {
+            let bytes: [u8; 8] = buf.try_into().map_err(|_| ERROR_INVALID_DATA)?;
+            RegVal::Qword(u64::from_le_bytes(bytes))
+        }
+        1 => RegVal::Str(text(buf)?),
+        2 => RegVal::ExpandStr(text(buf)?),
+        7 => {
+            let joined = text(buf)?;
+            // One terminator was stripped by text(); the second
+            // ends the list. Interior empties are real entries.
+            let body = joined.strip_suffix('\0').unwrap_or(&joined);
+            if body.is_empty() {
+                RegVal::MultiStr(Vec::new())
+            } else {
+                RegVal::MultiStr(body.split('\0').map(str::to_string).collect())
+            }
+        }
+        3 => RegVal::Binary(buf.to_vec()),
+        // Any other type (REG_NONE, REG_LINK, resource lists)
+        // cannot be represented exactly, and restoring it as
+        // REG_BINARY would change the value's type: refuse it
+        // so snapshot/apply abort instead of overwriting it.
+        _ => return Err(ERROR_INVALID_DATA),
+    })
+}
+
+/// Rollback form of the DirectX global string: restore only
+/// the SwapEffectUpgradeEnable flag this app set, preserving
+/// sibling flags (Auto HDR, VRR) as they stand now. Writing
+/// the captured string back whole erased sibling changes the
+/// user made after apply, the same bug per-app pins fixed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn restore_directx_global(old: Option<&str>, current: Option<&str>) -> Option<String> {
+    let flag = old.and_then(|text| parse_semicolon_token(text, "SwapEffectUpgradeEnable"));
+    let mut out = String::new();
+    let mut set = false;
+    for token in current.unwrap_or("").split(';') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let key = token.split('=').next().unwrap_or("").trim();
+        if key.eq_ignore_ascii_case("SwapEffectUpgradeEnable") {
+            if !set {
+                if let Some(value) = &flag {
+                    out.push_str(&format!("SwapEffectUpgradeEnable={value};"));
+                }
+                set = true;
+            }
+        } else {
+            out.push_str(token);
+            out.push(';');
+        }
+    }
+    if !set {
+        if let Some(value) = &flag {
+            out.push_str(&format!("SwapEffectUpgradeEnable={value};"));
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The only hive names this app will ever address. Anything else
@@ -1390,6 +1720,7 @@ fn save_gpu_pref_originals(map: &serde_json::Map<String, serde_json::Value>) -> 
 /// failure aborts the write for the same reason.
 #[cfg(windows)]
 fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
+    let _guard = gpu_originals_lock();
     let mut map = load_gpu_pref_originals();
     let mut changed = false;
     for hive in gpu_pref_target_hives() {
@@ -1436,6 +1767,7 @@ fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
 /// snapshot can tell our value from a newer manual change.
 #[cfg(windows)]
 fn note_gpu_pref_written(hive: &str, resolved: &str, written: &str) -> Result<(), String> {
+    let _guard = gpu_originals_lock();
     let mut map = load_gpu_pref_originals();
     let (original, _) = original_entry(&map, hive, resolved).unwrap_or((None, None));
     let key = format!(
@@ -1466,12 +1798,14 @@ fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
                 None => None,
                 Some(_) => return Err(13),
             };
-            return Ok(gpu_original_to_snapshot(
+            // The core snapshot rule, pref-0-absent included: one
+            // implementation, so the tested rule is the shipped one.
+            let snapshot = gpu_original_to_snapshot(
                 original.as_deref(),
                 last_written.as_deref(),
                 current.as_deref(),
-            )
-            .map(RegVal::Str));
+            );
+            return Ok(snapshot.map(RegVal::Str));
         }
     }
     win::reg_read_ex(&w.hive, &w.key, &w.value)
@@ -1505,13 +1839,27 @@ pub fn write_gpu_pref_one_hive(hive: &str, resolved: &str, pref: u32) -> Result<
     let merged = merge_gpu_pref_value(current.as_deref(), pref);
     win::reg_write(hive, GPU_PREF_KEY, resolved, &RegVal::Str(merged.clone()))
         .map_err(|e| format!("Windows refused the GPU preference in {hive} (error {e})."))?;
-    let back = match win::reg_read(hive, GPU_PREF_KEY, resolved) {
-        Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => parse_gpu_pref_value(&text),
-        _ => None,
+    // Read back with errors distinguished: preference 0 is not
+    // persisted by Windows, so absent proves it landed, while
+    // an unreadable value proves nothing.
+    let back = match win::reg_read_ex(hive, GPU_PREF_KEY, resolved) {
+        Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
+        Ok(None) => None,
+        Ok(Some(_)) => {
+            return Err(format!(
+                "GPU preference in {hive} holds a non-text value after writing; something is overriding it."
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "GPU preference in {hive} could not be read back after writing (error {e}); it may not be set."
+            ))
+        }
     };
-    if back != Some(pref) {
+    if !gpu_pref_readback_ok(pref, &merged, back.as_deref()) {
         return Err(format!(
-            "GPU preference wrote {pref} in {hive} but read back {back:?}; something is overriding it."
+            "GPU preference wrote {pref} in {hive} but read back {}; something is overriding it.",
+            back.as_deref().unwrap_or("(absent)")
         ));
     }
     note_gpu_pref_written(hive, resolved, &merged)
@@ -1541,6 +1889,12 @@ pub fn write_gpu_app_now(
     has_discrete: bool,
 ) -> Result<(String, u32), String> {
     let resolved = resolve_gpu_app_path(&app.path);
+    if !is_exe_path(&resolved) {
+        return Err(format!(
+            "{} is not a program (.exe) at {resolved}, so no GPU preference was written.",
+            app.display_name()
+        ));
+    }
     if !std::path::Path::new(&resolved).is_file() {
         return Err(format!(
             "{} was not found at {resolved}.",
@@ -1595,11 +1949,7 @@ pub fn gpu_app_raw_entries(path: &str) -> Vec<(String, String, Option<String>)> 
 /// user's hive wins when it differs (that is the copy Windows
 /// reads for their apps), else HKCU. None = no entry.
 pub fn gpu_app_readback(path: &str) -> Option<u32> {
-    let entries = gpu_app_raw_entries(path);
-    entries
-        .iter()
-        .rev()
-        .find_map(|(_, _, data)| data.as_deref().and_then(parse_gpu_pref_value))
+    gpu_readback_from_entries(&gpu_app_raw_entries(path))
 }
 
 /// Clear an added app's preference from every target hive:
@@ -1611,7 +1961,15 @@ pub fn gpu_app_readback(path: &str) -> Option<u32> {
 /// back, or an unidentifiable signed-in user whose hive may
 /// still hold it) is an error naming the hive, and the capture
 /// stays so a later clear/rollback still knows the original.
+#[cfg_attr(not(windows), allow(unreachable_code))]
 pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
+    // Non-Windows cleared nothing yet still dropped the captured
+    // original and reported success. Refuse, capture kept.
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        return Err("GPU preferences need Windows.".into());
+    }
     let resolved = resolve_gpu_app_path(path);
     #[cfg(windows)]
     {
@@ -1638,7 +1996,9 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
                 // left in place and reported, never silently
                 // claimed cleared; absent, or siblings only, means
                 // no preference remains there.
-                Some((_, Some(last))) if !gpu_pref_token_matches(&last, current_now.as_deref()) => {
+                Some((_, Some(last)))
+                    if !gpu_last_written_still_ours(&last, current_now.as_deref()) =>
+                {
                     if current_now
                         .as_deref()
                         .and_then(parse_gpu_pref_value)
@@ -1681,7 +2041,19 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
                     ))
                 }
             };
-            if back != restore {
+            // Preference 0 in the restored original is not
+            // persisted by Windows, so absent/no-token with the
+            // sibling tokens present is the restored state, not
+            // a value left behind.
+            let restored = match &restore {
+                None => back.is_none(),
+                Some(text) => gpu_pref_readback_ok(
+                    parse_gpu_pref_value(text).unwrap_or(0),
+                    text,
+                    back.as_deref(),
+                ),
+            };
+            if !restored {
                 left.push(format!(
                     "{hive} still holds {} after clearing",
                     back.as_deref().unwrap_or("(absent)")
@@ -1700,18 +2072,22 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
             ));
         }
     }
-    let mut map = load_gpu_pref_originals();
-    let mut changed = map.remove(&resolved.to_ascii_lowercase()).is_some();
-    for hive in gpu_pref_target_hives() {
-        let key = format!(
-            "{}|{}",
-            hive.to_ascii_lowercase(),
-            resolved.to_ascii_lowercase()
-        );
-        changed |= map.remove(&key).is_some();
-    }
-    if changed {
-        save_gpu_pref_originals(&map)?;
+    #[cfg(windows)]
+    {
+        let _guard = gpu_originals_lock();
+        let mut map = load_gpu_pref_originals();
+        let mut changed = map.remove(&resolved.to_ascii_lowercase()).is_some();
+        for hive in gpu_pref_target_hives() {
+            let key = format!(
+                "{}|{}",
+                hive.to_ascii_lowercase(),
+                resolved.to_ascii_lowercase()
+            );
+            changed |= map.remove(&key).is_some();
+        }
+        if changed {
+            save_gpu_pref_originals(&map)?;
+        }
     }
     Ok(())
 }
@@ -2020,17 +2396,28 @@ mod win {
     }
     impl Guid {
         /// Strict parse via core::parse_guid_parts; malformed input yields
-        /// the zero GUID instead of panicking.
+        /// the zero GUID instead of panicking. Only for GUID
+        /// constants this app itself names: anything read from a
+        /// snapshot or report goes through parse_checked, so a
+        /// malformed value can never become a zero-GUID delete,
+        /// activate or write target.
         pub fn parse(s: &str) -> Guid {
-            match parse_guid_parts(s) {
-                Some((d1, d2, d3, d4)) => Guid { d1, d2, d3, d4 },
-                None => Guid {
-                    d1: 0,
-                    d2: 0,
-                    d3: 0,
-                    d4: [0; 8],
-                },
-            }
+            Guid::parse_checked(s).unwrap_or(Guid {
+                d1: 0,
+                d2: 0,
+                d3: 0,
+                d4: [0; 8],
+            })
+        }
+
+        pub fn parse_checked(s: &str) -> Option<Guid> {
+            let (d1, d2, d3, d4) = parse_guid_parts(s)?;
+            let guid = Guid { d1, d2, d3, d4 };
+            (!guid.is_zero()).then_some(guid)
+        }
+
+        pub fn is_zero(&self) -> bool {
+            self.d1 == 0 && self.d2 == 0 && self.d3 == 0 && self.d4 == [0; 8]
         }
     }
     impl std::fmt::Display for Guid {
@@ -2150,6 +2537,9 @@ mod win {
     /// (Err(code)). The snapshot path must never confuse the two: treating
     /// an unreadable value as absent would make rollback delete it.
     pub fn reg_read_ex(hive_name: &str, key: &str, value: &str) -> Result<Option<RegVal>, u32> {
+        if !reg_target_sane(key, Some(value)) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let Some((root, subkey)) = reg_root_key(hive_name, key) else {
             return Err(ERROR_INVALID_PARAMETER);
         };
@@ -2181,84 +2571,42 @@ mod win {
                 RegCloseKey(h);
                 return Err(rc);
             }
-            if len > 1_048_576 {
-                RegCloseKey(h);
-                return Err(ERROR_MORE_DATA);
-            }
-            // Grow-retry once: the value may have grown between calls.
-            // At least one byte: an empty Vec's pointer is an
-            // alignment address, never handed to the OS.
-            let mut buf = vec![0u8; (len as usize).max(1)];
-            let mut rc = RegQueryValueExW(
-                h,
-                wv.as_ptr(),
-                std::ptr::null_mut(),
-                &mut ty,
-                buf.as_mut_ptr(),
-                &mut len,
-            );
-            if rc == ERROR_MORE_DATA {
+            // Grow-retry, bounded: the value may keep growing
+            // between calls, and one retry then read a stale
+            // length as a real error. At least one byte: an
+            // empty Vec's pointer is an alignment address, never
+            // handed to the OS.
+            let mut buf: Vec<u8> = Vec::new();
+            let mut rc = ERROR_MORE_DATA;
+            for _ in 0..4 {
                 if len > 1_048_576 {
                     RegCloseKey(h);
                     return Err(ERROR_MORE_DATA);
                 }
                 buf = vec![0u8; (len as usize).max(1)];
+                let mut capacity = len;
                 rc = RegQueryValueExW(
                     h,
                     wv.as_ptr(),
                     std::ptr::null_mut(),
                     &mut ty,
                     buf.as_mut_ptr(),
-                    &mut len,
+                    &mut capacity,
                 );
+                len = capacity;
+                if rc != ERROR_MORE_DATA {
+                    break;
+                }
             }
             RegCloseKey(h);
             if rc != 0 {
                 return Err(rc);
             }
+            if len as usize > buf.len() {
+                return Err(ERROR_MORE_DATA);
+            }
             buf.truncate(len as usize);
-            let text = |b: &[u8]| -> String {
-                let u16s: Vec<u16> = b
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
-                String::from_utf16_lossy(&u16s)
-                    .trim_end_matches('\0')
-                    .to_string()
-            };
-            Ok(Some(match ty {
-                4 => {
-                    let mut b = [0u8; 4];
-                    b[..buf.len().min(4)].copy_from_slice(&buf[..buf.len().min(4)]);
-                    RegVal::Dword(u32::from_le_bytes(b))
-                }
-                11 => {
-                    let mut b = [0u8; 8];
-                    b[..buf.len().min(8)].copy_from_slice(&buf[..buf.len().min(8)]);
-                    RegVal::Qword(u64::from_le_bytes(b))
-                }
-                1 => RegVal::Str(text(&buf)),
-                2 => RegVal::ExpandStr(text(&buf)),
-                7 => {
-                    let u16s: Vec<u16> = buf
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes(*c))
-                        .collect();
-                    let joined = String::from_utf16_lossy(&u16s);
-                    RegVal::MultiStr(
-                        joined
-                            .split('\0')
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .collect(),
-                    )
-                }
-                _ => RegVal::Binary(buf),
-            }))
+            decode_reg_value(ty, &buf).map(Some)
         }
     }
 
@@ -2279,6 +2627,9 @@ mod win {
     /// Some(false) absent, None unreadable. Some Windows states
     /// are signalled by a key existing, with no value to read.
     pub fn reg_key_state(hive_name: &str, key: &str) -> Option<bool> {
+        if !reg_target_sane(key, None) {
+            return None;
+        }
         let (root, subkey) = reg_root_key(hive_name, key)?;
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
@@ -2330,7 +2681,7 @@ mod win {
                 r"SYSTEM\CurrentControlSet\Control\Session Manager",
                 value,
             ) {
-                Ok(Some(RegVal::MultiStr(parts))) if !parts.is_empty() => {
+                Ok(Some(RegVal::MultiStr(parts))) if parts.iter().any(|p| !p.is_empty()) => {
                     rename_queued = true;
                 }
                 Ok(Some(RegVal::MultiStr(_))) | Ok(None) => {}
@@ -2348,6 +2699,16 @@ mod win {
     }
 
     pub fn reg_write(hive_name: &str, key: &str, value: &str, val: &RegVal) -> Result<(), u32> {
+        if !reg_target_sane(key, Some(value)) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        // A multi-string entry holding a NUL would silently
+        // become two entries on write; refuse it instead.
+        if let RegVal::MultiStr(parts) = val {
+            if parts.iter().any(|part| part.contains('\0')) {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+        }
         let Some((root, subkey)) = reg_root_key(hive_name, key) else {
             return Err(ERROR_INVALID_PARAMETER);
         };
@@ -2390,7 +2751,11 @@ mod win {
             } else {
                 bytes.as_ptr()
             };
-            let rc = RegSetValueExW(h, wide(value).as_ptr(), 0, ty, ptr, bytes.len() as u32);
+            let Ok(byte_len) = u32::try_from(bytes.len()) else {
+                RegCloseKey(h);
+                return Err(ERROR_INVALID_PARAMETER);
+            };
+            let rc = RegSetValueExW(h, wide(value).as_ptr(), 0, ty, ptr, byte_len);
             RegCloseKey(h);
             if rc == 0 {
                 Ok(())
@@ -2401,6 +2766,9 @@ mod win {
     }
 
     pub fn reg_delete_value(hive_name: &str, key: &str, value: &str) -> Result<(), u32> {
+        if !reg_target_sane(key, Some(value)) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let Some((root, subkey)) = reg_root_key(hive_name, key) else {
             return Err(ERROR_INVALID_PARAMETER);
         };
@@ -2425,6 +2793,9 @@ mod win {
 
     pub fn reg_subkeys(hive_name: &str, key: &str) -> Vec<String> {
         let mut out = Vec::new();
+        if !reg_target_sane(key, None) {
+            return out;
+        }
         let Some((root, subkey)) = reg_root_key(hive_name, key) else {
             return out;
         };
@@ -2433,10 +2804,10 @@ mod win {
             if RegOpenKeyExW(root, wide(&subkey).as_ptr(), 0, KEY_READ, &mut h) != 0 {
                 return out;
             }
-            for i in 0..512u32 {
+            for i in 0..4096u32 {
                 let mut buf = [0u16; 256];
                 let mut len = buf.len() as u32;
-                if RegEnumKeyExW(
+                let rc = RegEnumKeyExW(
                     h,
                     i,
                     buf.as_mut_ptr(),
@@ -2445,11 +2816,26 @@ mod win {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                ) != 0
-                {
+                );
+                if rc != 0 {
+                    // ERROR_NO_MORE_ITEMS is the clean end. Any
+                    // other failure (or the cap) means the
+                    // list is partial, and a partial list claimed
+                    // complete misleads GPU/HDR detection: report
+                    // nothing rather than a truncated truth.
+                    if rc != 259 {
+                        out.clear();
+                    }
+                    break;
+                }
+                if len as usize > buf.len() {
+                    out.clear();
                     break;
                 }
                 out.push(String::from_utf16_lossy(&buf[..len as usize]));
+                if i == 4095 {
+                    out.clear();
+                }
             }
             RegCloseKey(h);
         }
@@ -2459,6 +2845,9 @@ mod win {
     /// Value names under a key (Run entries are values, not subkeys).
     pub fn reg_value_names(hive_name: &str, key: &str) -> Vec<String> {
         let mut out = Vec::new();
+        if !reg_target_sane(key, None) {
+            return out;
+        }
         let Some((root, subkey)) = reg_root_key(hive_name, key) else {
             return out;
         };
@@ -2470,7 +2859,7 @@ mod win {
             for i in 0..512u32 {
                 let mut buf = vec![0u16; 16384];
                 let mut len = buf.len() as u32;
-                if RegEnumValueW(
+                let rc = RegEnumValueW(
                     h,
                     i,
                     buf.as_mut_ptr(),
@@ -2479,11 +2868,23 @@ mod win {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                ) != 0
-                {
+                );
+                if rc != 0 {
+                    // Same rule as reg_subkeys: only the clean
+                    // end proves the list complete.
+                    if rc != 259 {
+                        out.clear();
+                    }
+                    break;
+                }
+                if len as usize > buf.len() {
+                    out.clear();
                     break;
                 }
                 out.push(String::from_utf16_lossy(&buf[..len as usize]));
+                if i == 511 {
+                    out.clear();
+                }
             }
             RegCloseKey(h);
         }
@@ -2517,29 +2918,31 @@ mod win {
     fn smbios_info() -> SmbiosInfo {
         unsafe {
             let sig = u32::from_be_bytes(*b"RSMB");
-            let size = GetSystemFirmwareTable(sig, 0, std::ptr::null_mut(), 0);
-            if size == 0 || size > 1_000_000 {
-                return SmbiosInfo {
-                    ram_sticks: 0,
-                    ram_speed_mhz: 0,
-                    chassis: None,
-                    ram_type: String::new(),
-                    ram_channels: None,
-                };
+            let empty = SmbiosInfo {
+                ram_sticks: 0,
+                ram_speed_mhz: 0,
+                chassis: None,
+                ram_type: String::new(),
+                ram_channels: None,
+            };
+            // Retry the sizing dance: the table size can change
+            // between calls, and a mismatch is not "no SMBIOS".
+            for _ in 0..3 {
+                let size = GetSystemFirmwareTable(sig, 0, std::ptr::null_mut(), 0);
+                if size == 0 || size > 1_000_000 {
+                    return empty;
+                }
+                let mut buf = vec![0u8; size as usize];
+                let got = GetSystemFirmwareTable(sig, 0, buf.as_mut_ptr(), size);
+                if got == 0 || got > size {
+                    continue;
+                }
+                buf.truncate(got as usize);
+                // RawSMBIOSData header: 8 bytes, then the table.
+                let table = if buf.len() > 8 { &buf[8..] } else { &[][..] };
+                return parse_smbios(table);
             }
-            let mut buf = vec![0u8; size as usize];
-            if GetSystemFirmwareTable(sig, 0, buf.as_mut_ptr(), size) != size {
-                return SmbiosInfo {
-                    ram_sticks: 0,
-                    ram_speed_mhz: 0,
-                    chassis: None,
-                    ram_type: String::new(),
-                    ram_channels: None,
-                };
-            }
-            // RawSMBIOSData header: 8 bytes, then the structure table.
-            let table = if buf.len() > 8 { &buf[8..] } else { &[][..] };
-            parse_smbios(table)
+            empty
         }
     }
 
@@ -2567,7 +2970,7 @@ mod win {
             );
             let mut rates = Vec::new();
             let mut modes: Vec<(u32, u32, u32)> = Vec::new();
-            for i in 0..1024u32 {
+            for i in 0..8192u32 {
                 let mut m: DEVMODEW = std::mem::zeroed();
                 m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
                 if EnumDisplaySettingsW(std::ptr::null(), i, &mut m) == 0 {
@@ -2635,7 +3038,7 @@ mod win {
                 dm.Anonymous1.Anonymous2.dmDisplayOrientation,
             );
             let mut found = false;
-            for i in 0..1024u32 {
+            for i in 0..8192u32 {
                 let mut m: DEVMODEW = std::mem::zeroed();
                 m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
                 if EnumDisplaySettingsW(std::ptr::null(), i, &mut m) == 0 {
@@ -2764,10 +3167,17 @@ mod win {
                 &["LG Electronics\\LG Control Center", "LG\\LG Control Center"],
             ),
         ];
+        // Only absolute roots: a relative env value would probe
+        // the working directory and could claim vendor software
+        // from a planted folder there.
+        let roots: Vec<&String> = [&pf, &pf86]
+            .into_iter()
+            .filter(|root| Path::new(root).is_absolute())
+            .collect();
         let mut found = Vec::new();
         for (name, rels) in checks {
             for rel in *rels {
-                if Path::new(&pf).join(rel).exists() || Path::new(&pf86).join(rel).exists() {
+                if roots.iter().any(|root| Path::new(root).join(rel).exists()) {
                     found.push(name.to_string());
                     break;
                 }
@@ -2918,6 +3328,7 @@ mod win {
                 return None;
             }
             let mut enumerated = 0u32;
+            let mut complete = false;
             for index in 0..64u32 {
                 let mut info: SP_DEVINFO_DATA = std::mem::zeroed();
                 info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
@@ -2928,9 +3339,12 @@ mod win {
                         SetupDiDestroyDeviceInfoList(devs);
                         return None;
                     }
+                    complete = true;
                     break;
                 }
                 enumerated += 1;
+                let mut accepted = false;
+                let mut virtual_only = false;
                 for property in [SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME] {
                     let mut buf = [0u16; 256];
                     let mut needed: u32 = 0;
@@ -2945,19 +3359,44 @@ mod win {
                         &mut needed,
                     ) != 0
                     {
-                        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-                        let name = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-                        // One entry per device instance: two identical
-                        // cards are two adapters. Only stop at a name
-                        // that was actually accepted.
-                        if !name.is_empty() && !is_virtual_gpu(&name) {
-                            out.push(name);
-                            break;
+                        // A name that does not fit, or has no
+                        // terminator in the buffer, is truncated
+                        // data, not an adapter name.
+                        if needed as usize > buf.len() * 2 {
+                            continue;
                         }
+                        let Some(len) = buf.iter().position(|c| *c == 0) else {
+                            continue;
+                        };
+                        let name = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if is_virtual_gpu(&name) {
+                            virtual_only = true;
+                            continue;
+                        }
+                        // One entry per device instance: two
+                        // identical cards are two adapters.
+                        out.push(name);
+                        accepted = true;
+                        break;
                     }
+                }
+                if !accepted && !virtual_only {
+                    // A present adapter this query cannot name:
+                    // skipping it would misreport the GPU set
+                    // (hybrid read as single-GPU), so the whole
+                    // query answers unknown and the registry
+                    // fallback may speak.
+                    SetupDiDestroyDeviceInfoList(devs);
+                    return None;
                 }
             }
             SetupDiDestroyDeviceInfoList(devs);
+            if !complete {
+                return None;
+            }
             // Devices present but none nameable: the query did not
             // really answer, so the registry fallback may speak.
             if enumerated > 0 && out.is_empty() {
@@ -2988,18 +3427,22 @@ mod win {
             {
                 return (None, None, None);
             }
+            // Parse only the bytes the OS says it filled, and
+            // only a record walk that ends exactly there: a
+            // truncated walk is unknown, not a smaller CPU.
+            let filled = (len as usize).min(buf.len());
             let mut cores = 0u32;
             let mut classes: Vec<u8> = Vec::new();
             let mut offset = 0usize;
-            while offset + 8 <= buf.len() {
+            while offset + 8 <= filled {
                 let size = u32::from_le_bytes([
                     buf[offset + 4],
                     buf[offset + 5],
                     buf[offset + 6],
                     buf[offset + 7],
                 ]) as usize;
-                if size < 8 || offset + size > buf.len() {
-                    break;
+                if size < 8 || offset + size > filled {
+                    return (None, None, None);
                 }
                 // PROCESSOR_RELATIONSHIP follows the 8-byte header; its
                 // EfficiencyClass byte is at offset 1 of that structure.
@@ -3009,7 +3452,7 @@ mod win {
                 cores += 1;
                 offset += size;
             }
-            if cores == 0 {
+            if cores == 0 || offset != filled {
                 return (None, None, None);
             }
             let distinct: Vec<u8> = {
@@ -3018,7 +3461,7 @@ mod win {
                 v.dedup();
                 v
             };
-            if distinct.len() > 1 {
+            if distinct.len() > 1 && classes.len() as u32 == cores {
                 let top = *distinct.iter().max().unwrap();
                 let perf = classes.iter().filter(|c| **c == top).count() as u32;
                 (Some(cores), Some(perf), Some(cores - perf))
@@ -3606,6 +4049,7 @@ mod win {
             // all-packs percent on dual-battery machines.
             let mut packs: Vec<BatteryPack> = Vec::new();
             let mut enumerated = 0usize;
+            let mut complete = false;
             for index in 0..16u32 {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -3617,6 +4061,13 @@ mod win {
                     &mut iface,
                 ) == 0
                 {
+                    // Only the clean end proves completeness;
+                    // a failed enumeration (or the cap) counts
+                    // as an unreadable pack below, so totals
+                    // over the readable subset stay partial.
+                    if GetLastError() == 259 {
+                        complete = true;
+                    }
                     break;
                 }
                 enumerated += 1;
@@ -3670,7 +4121,7 @@ mod win {
                     &mut got,
                     std::ptr::null_mut(),
                 );
-                if ok == 0 || tag == 0 {
+                if ok == 0 || tag == 0 || got < std::mem::size_of::<u32>() as u32 {
                     CloseHandle(h);
                     continue;
                 }
@@ -3690,6 +4141,7 @@ mod win {
                     &mut got,
                     std::ptr::null_mut(),
                 );
+                let info_got = got;
                 // Pack temperature is optional in the battery API:
                 // many drivers answer ERROR_INVALID_FUNCTION, then it
                 // stays unknown instead of borrowing another sensor.
@@ -3715,7 +4167,11 @@ mod win {
                     None
                 };
                 CloseHandle(h);
-                let readable = ok != 0 && (info.Capabilities & BATTERY_CAPACITY_RELATIVE) == 0;
+                // A short answer leaves zeroed fields that must
+                // not read as real capacities.
+                let readable = ok != 0
+                    && info_got >= std::mem::size_of::<BATTERY_INFORMATION>() as u32
+                    && (info.Capabilities & BATTERY_CAPACITY_RELATIVE) == 0;
                 packs.push(BatteryPack {
                     design_mwh: (readable && info.DesignedCapacity > 0)
                         .then_some(info.DesignedCapacity),
@@ -3726,6 +4182,9 @@ mod win {
                 });
             }
             SetupDiDestroyDeviceInfoList(devs);
+            if !complete {
+                enumerated += 1;
+            }
             // A pack that could not be opened at all still counts:
             // totals over the readable subset would be partial.
             while packs.len() < enumerated {
@@ -3751,7 +4210,16 @@ mod win {
         use windows_sys::Win32::System::IO::DeviceIoControl;
         const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
         const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
-        let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        // Only a plain drive letter is trusted from the
+        // environment: anything else could point the volume
+        // query at a different device than the system drive.
+        let system_drive = std::env::var("SystemDrive")
+            .ok()
+            .filter(|drive| {
+                let bytes = drive.as_bytes();
+                bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+            })
+            .unwrap_or_else(|| "C:".into());
         let volume = format!(r"\\.\{system_drive}");
         let mut model = String::new();
         let mut bus = String::new();
@@ -3805,6 +4273,8 @@ mod win {
                     &mut got,
                     std::ptr::null_mut(),
                 );
+                // Never trust a byte count past the allocation.
+                let got = got.min(descriptor.len() as u32);
                 if ok != 0 && got >= 36 {
                     let offset = |at: usize| -> usize {
                         u32::from_le_bytes([
@@ -3893,7 +4363,7 @@ mod win {
                     &mut got2,
                     std::ptr::null_mut(),
                 );
-                if ok != 0 && length > 0 {
+                if ok != 0 && got2 >= 8 && length > 0 {
                     capacity_gb = Some((length as u64) / 1_000_000_000);
                 }
                 CloseHandle(h);
@@ -3973,6 +4443,7 @@ mod win {
             // total unknown instead of silently partial.
             let mut packs: Vec<(Option<f32>, Option<f32>, bool)> = Vec::new();
             let mut enumerated = 0usize;
+            let mut complete = false;
             for index in 0..16u32 {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -3984,6 +4455,9 @@ mod win {
                     &mut iface,
                 ) == 0
                 {
+                    if GetLastError() == 259 {
+                        complete = true;
+                    }
                     break;
                 }
                 enumerated += 1;
@@ -4040,7 +4514,7 @@ mod win {
                     &mut got,
                     std::ptr::null_mut(),
                 );
-                if ok == 0 || tag == 0 {
+                if ok == 0 || tag == 0 || got < std::mem::size_of::<u32>() as u32 {
                     CloseHandle(h);
                     continue;
                 }
@@ -4060,7 +4534,10 @@ mod win {
                     &mut got,
                     std::ptr::null_mut(),
                 );
-                if ok == 0 || (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
+                if ok == 0
+                    || got < std::mem::size_of::<BATTERY_INFORMATION>() as u32
+                    || (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0
+                {
                     CloseHandle(h);
                     continue;
                 }
@@ -4083,7 +4560,7 @@ mod win {
                     std::ptr::null_mut(),
                 );
                 CloseHandle(h);
-                if ok == 0 {
+                if ok == 0 || got < std::mem::size_of::<BATTERY_STATUS>() as u32 {
                     continue;
                 }
                 if status.Rate as u32 == BATTERY_UNKNOWN_RATE {
@@ -4102,6 +4579,9 @@ mod win {
                 packs.push((d, c, readable));
             }
             SetupDiDestroyDeviceInfoList(devs);
+            if !complete {
+                enumerated += 1;
+            }
             while packs.len() < enumerated {
                 packs.push((None, None, false));
             }
@@ -4118,24 +4598,22 @@ mod win {
             }
             let g = *ptr;
             LocalFree(ptr as *mut _);
-            Some(g)
+            // A zero GUID is not a plan; never let it become a
+            // snapshot rollback target or an identity match.
+            (!g.is_zero()).then_some(g)
         }
     }
 
-    fn scheme_name(g: &Guid) -> String {
+    /// Plan friendly name, or None when it cannot be read.
+    /// Unreadable is not unnamed: dedup decisions made on a
+    /// guessed-empty name could delete or duplicate the wrong
+    /// plan, so callers that decide must use this form.
+    fn scheme_name_checked(g: &Guid) -> Option<String> {
         unsafe {
             let mut buf = vec![0u8; 512];
             let mut len = buf.len() as u32;
-            let mut rc = PowerReadFriendlyName(
-                std::ptr::null_mut(),
-                g,
-                std::ptr::null(),
-                std::ptr::null(),
-                buf.as_mut_ptr(),
-                &mut len,
-            );
-            if rc == ERROR_MORE_DATA && len as usize > buf.len() && len <= 8192 {
-                buf = vec![0u8; len as usize];
+            let mut rc = ERROR_MORE_DATA;
+            for _ in 0..4 {
                 rc = PowerReadFriendlyName(
                     std::ptr::null_mut(),
                     g,
@@ -4144,26 +4622,45 @@ mod win {
                     buf.as_mut_ptr(),
                     &mut len,
                 );
+                if rc != ERROR_MORE_DATA {
+                    break;
+                }
+                if len as usize <= buf.len() || len > 8192 {
+                    return None;
+                }
+                buf = vec![0u8; len as usize];
             }
-            if rc != 0 {
-                return String::new();
+            if rc != 0 || len as usize > buf.len() || !len.is_multiple_of(2) {
+                return None;
             }
-            let u16s: Vec<u16> = buf[..(len as usize).min(buf.len())]
+            let u16s: Vec<u16> = buf[..len as usize]
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            String::from_utf16_lossy(&u16s)
-                .trim_end_matches('\0')
-                .to_string()
+            let name = String::from_utf16_lossy(&u16s);
+            // Exactly one terminator: stripping every trailing
+            // NUL could make a different stored name read as a
+            // mode plan name.
+            Some(name.strip_suffix('\0').unwrap_or(&name).to_string())
         }
     }
 
-    fn list_schemes() -> Vec<(Guid, String)> {
-        let mut out = Vec::new();
+    fn scheme_name(g: &Guid) -> String {
+        scheme_name_checked(g).unwrap_or_default()
+    }
+
+    /// Every power scheme, or None when the enumeration cannot
+    /// be proven complete: a non-end error, a short GUID entry,
+    /// an unreadable name, a zero/duplicate-inconsistent GUID,
+    /// or the cap. Dedup, rollback and exactly-two counting
+    /// must never decide on a partial list; display callers use
+    /// list_schemes and accept empty for unknown.
+    fn list_schemes_checked() -> Option<Vec<(Guid, String)>> {
+        let mut out: Vec<(String, String)> = Vec::new();
         unsafe {
-            for i in 0..256u32 {
+            for i in 0..1024u32 {
                 let mut buf = [0u8; 16];
                 let mut len = 16u32;
                 let rc = PowerEnumerate(
@@ -4175,26 +4672,42 @@ mod win {
                     buf.as_mut_ptr(),
                     &mut len,
                 );
-                if rc != 0 {
-                    break;
+                if rc == 259 {
+                    // ERROR_NO_MORE_ITEMS: the clean end.
+                    let valid = validate_scheme_list(out)?;
+                    return Some(
+                        valid
+                            .into_iter()
+                            .map(|(guid, name)| (Guid::parse(&guid), name))
+                            .collect(),
+                    );
                 }
-                if len != 16 {
-                    continue;
+                if rc != 0 || len != 16 {
+                    return None;
                 }
                 let g = std::ptr::read_unaligned(buf.as_ptr() as *const Guid);
-                out.push((g, scheme_name(&g)));
+                if g.is_zero() {
+                    return None;
+                }
+                out.push((g.to_string(), scheme_name_checked(&g)?));
             }
         }
-        out
+        None
+    }
+
+    fn list_schemes() -> Vec<(Guid, String)> {
+        list_schemes_checked().unwrap_or_default()
     }
 
     fn read_power(scheme: &Guid, s: &PowerSetting) -> Option<(u32, u32)> {
+        read_power_by_guid(scheme, &Guid::parse(s.subgroup), &Guid::parse(s.setting))
+    }
+
+    fn read_power_by_guid(scheme: &Guid, sub: &Guid, set: &Guid) -> Option<(u32, u32)> {
         unsafe {
-            let sub = Guid::parse(s.subgroup);
-            let set = Guid::parse(s.setting);
             let (mut ac, mut dc) = (0u32, 0u32);
-            let r1 = PowerReadACValueIndex(std::ptr::null_mut(), scheme, &sub, &set, &mut ac);
-            let r2 = PowerReadDCValueIndex(std::ptr::null_mut(), scheme, &sub, &set, &mut dc);
+            let r1 = PowerReadACValueIndex(std::ptr::null_mut(), scheme, sub, set, &mut ac);
+            let r2 = PowerReadDCValueIndex(std::ptr::null_mut(), scheme, sub, set, &mut dc);
             if r1 == 0 && r2 == 0 {
                 Some((ac, dc))
             } else {
@@ -4274,7 +4787,12 @@ mod win {
             LocalFree(dst as *mut _);
             g
         };
+        if plan.is_zero() {
+            return Err("PowerDuplicateScheme returned the zero GUID".into());
+        }
         let name_w = wide(&mode.plan_name());
+        // Named means the name reads back, not just that the
+        // write call returned success.
         let named = unsafe {
             PowerWriteFriendlyName(
                 std::ptr::null_mut(),
@@ -4284,7 +4802,7 @@ mod win {
                 name_w.as_ptr() as *const u8,
                 (name_w.len() * 2) as u32,
             ) == 0
-        };
+        } && scheme_name_checked(&plan).as_deref() == Some(mode.plan_name().as_str());
         let (written, failed) = write_mode_values(&plan, mode, cfg, kind);
         Ok((plan, written, failed, named))
     }
@@ -4599,10 +5117,13 @@ mod win {
     /// a plan the restore could not delete (or a state the user
     /// wants to return to) is never stranded without its snapshot.
     /// A manual rollback consumes it as before.
-    fn delete_scheme_quiet(guid: &Guid) {
-        unsafe {
-            PowerDeleteScheme(std::ptr::null_mut(), guid);
-        }
+    /// Delete a scheme and prove it is gone: a success return
+    /// with the plan still enumerated is not a deletion.
+    /// Unknown enumeration also fails the proof.
+    fn delete_scheme_verified(guid: &Guid) -> bool {
+        let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), guid) };
+        rc == 0
+            && list_schemes_checked().is_some_and(|schemes| !schemes.iter().any(|(g, _)| g == guid))
     }
 
     fn rollback_inner(keep_backup: bool) -> Result<String, String> {
@@ -4615,16 +5136,27 @@ mod win {
             );
         }
         let (snap, snap_path) = load_snapshot()?;
+        // Scheme enumeration preflight, before any mutation: if
+        // the plan list cannot be proven complete, rollback
+        // could mistake the previous plan for deleted (falling
+        // back to Balanced) or a created plan for already gone
+        // (consuming the backup with the plan still present).
+        let Some(schemes_before) = list_schemes_checked() else {
+            return Err(
+                "The power plan list could not be read completely, so nothing was changed. Try rollback again."
+                    .into(),
+            );
+        };
         let mut notes = Vec::new();
         let mut restored = 0usize;
         for (hive_name, key, value, old) in &snap.registry {
-            // Per-app GPU strings carry sibling tokens (Auto HDR,
-            // flip model) the user may have changed after apply:
-            // restore only the preference token, never the whole
-            // captured string over their newer siblings.
-            let rc = if key.eq_ignore_ascii_case(GPU_PREF_KEY)
-                && !value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
-            {
+            // Per-app GPU strings and the DirectX global string
+            // carry sibling tokens (Auto HDR, flip model, VRR)
+            // the user may have changed after apply: restore
+            // only the token this app set, never the whole
+            // captured string over their newer siblings. A
+            // non-text captured value is restored exactly.
+            let expected: Result<Option<RegVal>, u32> = if key.eq_ignore_ascii_case(GPU_PREF_KEY) {
                 match reg_read_ex(hive_name, key, value) {
                     Ok(current) => {
                         let current_text = match &current {
@@ -4633,6 +5165,10 @@ mod win {
                         };
                         if current.is_some() && current_text.is_none() {
                             Err(13)
+                        } else if matches!(old, Some(v) if !matches!(v, RegVal::Str(_) | RegVal::ExpandStr(_)))
+                            && !value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
+                        {
+                            Ok(old.clone())
                         } else {
                             let old_text = match old {
                                 Some(RegVal::Str(t)) | Some(RegVal::ExpandStr(t)) => {
@@ -4640,20 +5176,44 @@ mod win {
                                 }
                                 _ => None,
                             };
-                            match gpu_pref_restore_value(old_text, current_text) {
-                                Some(text) => reg_write(hive_name, key, value, &RegVal::Str(text)),
-                                None => reg_delete_value(hive_name, key, value),
-                            }
+                            Ok(if value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE) {
+                                restore_directx_global(old_text, current_text).map(RegVal::Str)
+                            } else {
+                                gpu_pref_restore_value(old_text, current_text).map(RegVal::Str)
+                            })
                         }
                     }
                     Err(e) => Err(e),
                 }
             } else {
-                match old {
+                Ok(old.clone())
+            };
+            let rc = expected.and_then(|expected| {
+                let write_rc = match &expected {
                     Some(v) => reg_write(hive_name, key, value, v),
                     None => reg_delete_value(hive_name, key, value),
-                }
-            };
+                };
+                write_rc.and_then(|()| {
+                    // Read back before counting it restored: a
+                    // write Windows accepted but something
+                    // overrode must keep the backup for a retry,
+                    // not consume it on a claimed success. The
+                    // drift comparison carries the GPU-0-absent
+                    // and StartupApproved semantics.
+                    let probe = RegWrite {
+                        hive: hive_name.clone().into(),
+                        key: key.clone(),
+                        value: value.clone(),
+                        val: expected,
+                        label: format!("{key}\\{value}"),
+                    };
+                    if registry_drift(&[probe], &|h, k, v| reg_read_ex(h, k, v)).is_empty() {
+                        Ok(())
+                    } else {
+                        Err(13)
+                    }
+                })
+            });
             match rc {
                 Ok(()) => restored += 1,
                 Err(e) => notes.push(format!("registry {key}\\{value} restore error {e}")),
@@ -4665,19 +5225,43 @@ mod win {
         for (overlay_guid, subgroup, setting, previous) in &snap.overlay {
             match previous {
                 Some((ac, dc)) => {
-                    let overlay = Guid::parse(overlay_guid);
-                    let sub = Guid::parse(subgroup);
-                    let set = Guid::parse(setting);
-                    let r1 = unsafe {
-                        PowerWriteACValueIndex(std::ptr::null_mut(), &overlay, &sub, &set, *ac)
-                    };
-                    let r2 = unsafe {
-                        PowerWriteDCValueIndex(std::ptr::null_mut(), &overlay, &sub, &set, *dc)
-                    };
-                    if r1 == 0 && r2 == 0 {
-                        overlay_restored += 1;
-                    } else {
-                        notes.push(format!("overlay value restore error AC={r1} DC={r2}"));
+                    let parsed = (
+                        Guid::parse_checked(overlay_guid),
+                        Guid::parse_checked(subgroup),
+                        Guid::parse_checked(setting),
+                    );
+                    match parsed {
+                        (Some(overlay), Some(sub), Some(set)) => {
+                            let r1 = unsafe {
+                                PowerWriteACValueIndex(
+                                    std::ptr::null_mut(),
+                                    &overlay,
+                                    &sub,
+                                    &set,
+                                    *ac,
+                                )
+                            };
+                            let r2 = unsafe {
+                                PowerWriteDCValueIndex(
+                                    std::ptr::null_mut(),
+                                    &overlay,
+                                    &sub,
+                                    &set,
+                                    *dc,
+                                )
+                            };
+                            if r1 == 0
+                                && r2 == 0
+                                && read_power_by_guid(&overlay, &sub, &set) == Some((*ac, *dc))
+                            {
+                                overlay_restored += 1;
+                            } else {
+                                notes.push(format!(
+                                    "overlay value restore error AC={r1} DC={r2} or readback mismatch"
+                                ));
+                            }
+                        }
+                        _ => notes.push("overlay entry GUID does not parse".into()),
                     }
                 }
                 None => overlay_absent += 1,
@@ -4686,7 +5270,17 @@ mod win {
         let mut display_note = String::new();
         if snap.display_hz > 0 {
             match set_refresh(snap.display_hz) {
-                Ok(()) => display_note = format!("Display restored to {} Hz.", snap.display_hz),
+                Ok(()) => {
+                    let (actual, ..) = display_info();
+                    display_note = if actual == snap.display_hz {
+                        format!("Display restored to {} Hz.", snap.display_hz)
+                    } else {
+                        format!(
+                            "Display rate {} Hz was set but the display reports {actual} Hz; left as is.",
+                            snap.display_hz
+                        )
+                    };
+                }
                 // Non-fatal: a rate the panel no longer offers must not
                 // block backup consumption forever.
                 Err(e) => {
@@ -4700,9 +5294,10 @@ mod win {
         // Reactivate the previous plan, then verify it really is active.
         // If that plan was deleted since the snapshot, fall back to
         // Balanced instead of dead-ending every retry.
-        let mut prev = Guid::parse(&snap.prev_active_guid);
+        let mut prev = Guid::parse_checked(&snap.prev_active_guid)
+            .unwrap_or_else(|| Guid::parse(BALANCED_GUID));
         let mut prev_name = snap.prev_active_name.clone();
-        if !list_schemes().iter().any(|(g, _)| *g == prev) {
+        if !schemes_before.iter().any(|(g, _)| *g == prev) {
             prev = Guid::parse(BALANCED_GUID);
             prev_name = format!(
                 "Balanced (previous plan '{}' no longer exists)",
@@ -4734,19 +5329,28 @@ mod win {
                 created_guids.push(snap.created_plan_guid.clone());
             }
             for guid_text in &created_guids {
-                let created = Guid::parse(guid_text);
+                let Some(created) = Guid::parse_checked(guid_text) else {
+                    notes.push(format!("created plan GUID {guid_text} does not parse"));
+                    continue;
+                };
                 // Identity is the recorded GUID: a mode plan the
                 // user renamed is still the plan this app created
                 // and is deleted, instead of being orphaned forever
                 // by a name check. The validator already refuses
                 // built-in plans and the previous plan as created
                 // GUIDs, and the active plan is never deleted.
-                let exists = list_schemes().iter().any(|(g, _)| *g == created);
-                if active_scheme() != Some(created) && exists {
-                    let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &created) };
-                    if rc != 0 {
-                        notes.push(format!("delete created mode plan error {rc}"));
+                let exists = match list_schemes_checked() {
+                    Some(schemes) => schemes.iter().any(|(g, _)| *g == created),
+                    None => {
+                        notes
+                            .push("power plan list unreadable while deleting created plans".into());
+                        continue;
                     }
+                };
+                if active_scheme() == Some(created) {
+                    notes.push("created mode plan is still active and was not deleted".into());
+                } else if exists && !delete_scheme_verified(&created) {
+                    notes.push("delete created mode plan failed or it is still listed".into());
                 }
             }
         }
@@ -4783,6 +5387,7 @@ mod win {
             // proven (or the backup deliberately kept): clearing
             // first left a failed consumption claiming a kept
             // backup whose captures were already gone.
+            let _guard = gpu_originals_lock();
             let mut map = load_gpu_pref_originals();
             let mut changed = false;
             for (hive_name, key, value, _) in &snap.registry {
@@ -4870,18 +5475,35 @@ mod win {
     /// applying a mode would erase the Auto HDR and variable
     /// refresh rate choices sharing the string, and drift would
     /// report a false mismatch forever after.
-    fn resolve_directx_write(writes: &mut [RegWrite]) {
+    fn resolve_directx_write(writes: &mut [RegWrite]) -> Result<(), String> {
         for w in writes.iter_mut() {
-            if w.value == DIRECTX_GLOBAL_VALUE {
-                let current = match reg_read(&w.hive, &w.key, &w.value) {
-                    Some(RegVal::Str(s)) | Some(RegVal::ExpandStr(s)) => Some(s),
-                    _ => None,
+            if w.value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE) {
+                // A read error or non-text value is not absent:
+                // merging against a guessed-absent string would
+                // erase sibling flags or overwrite another
+                // tool's value.
+                let current = match reg_read_ex(&w.hive, &w.key, &w.value) {
+                    Ok(Some(RegVal::Str(s))) | Ok(Some(RegVal::ExpandStr(s))) => Some(s),
+                    Ok(None) => None,
+                    Ok(Some(_)) => {
+                        return Err(format!(
+                            "DirectX global settings in {} hold a non-text value another tool wrote",
+                            w.hive
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "DirectX global settings in {} could not be read (error {e})",
+                            w.hive
+                        ));
+                    }
                 };
                 w.val = Some(RegVal::Str(merge_directx_global_settings(
                     current.as_deref(),
                 )));
             }
         }
+        Ok(())
     }
 
     fn gpu_pref_writes(mode: Mode, cfg: &Config, hw: &Hardware) -> (Vec<RegWrite>, Vec<String>) {
@@ -4935,6 +5557,14 @@ mod win {
                 if !claimed.contains(&key) {
                     claimed.push(key);
                 }
+            }
+            if !is_exe_path(&resolved) {
+                warnings.push(format!(
+                    "{} is not a program (.exe) at {}, so no GPU preference was written for it.",
+                    app.display_name(),
+                    resolved
+                ));
+                continue;
             }
             if !Path::new(&resolved).is_file() {
                 warnings.push(format!(
@@ -5191,7 +5821,30 @@ mod win {
                 return report;
             }
         };
-        let prev_name = scheme_name(&prev);
+        let Some(prev_name) = scheme_name_checked(&prev) else {
+            step(
+                &mut report,
+                "Backup snapshot",
+                false,
+                "The active power plan's name could not be read. Aborted, nothing changed.".into(),
+            );
+            report.finished_at = now_string();
+            return report;
+        };
+        // The complete plan list, proven before anything changes:
+        // backup recovery and dedup decisions on a partial list
+        // could strand rollback or delete the wrong plan.
+        let Some(schemes_checked) = list_schemes_checked() else {
+            step(
+                &mut report,
+                "Backup snapshot",
+                false,
+                "The power plan list could not be read completely. Aborted, nothing changed."
+                    .into(),
+            );
+            report.finished_at = now_string();
+            return report;
+        };
         report.prev_plan_name = prev_name.clone();
         report.prev_plan_guid = prev.to_string();
         let (edge_major, edge_detail) = edge_info();
@@ -5203,7 +5856,16 @@ mod win {
             registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps)),
             &gpu_hives,
         );
-        resolve_directx_write(&mut reg_plan);
+        if let Err(e) = resolve_directx_write(&mut reg_plan) {
+            step(
+                &mut report,
+                "Backup snapshot",
+                false,
+                format!("{e}. Aborted, nothing changed."),
+            );
+            report.finished_at = now_string();
+            return report;
+        }
         let startup = startup_writes(mode, cfg, &|hive_name, run, app| {
             reg_read(hive_name, run, app).is_some()
         });
@@ -5241,7 +5903,7 @@ mod win {
             loaded_any.is_some(),
         );
         let loaded = if prev_is_mode_plan { loaded_any } else { None };
-        let schemes: Vec<(String, String)> = list_schemes()
+        let schemes: Vec<(String, String)> = schemes_checked
             .iter()
             .map(|(g, name)| (g.to_string(), name.clone()))
             .collect();
@@ -5460,15 +6122,18 @@ mod win {
                 // state and deleting both mode plans) for a failure
                 // that changed nothing. Delete only the plan this
                 // apply created, keep the current mode and backup.
-                if !report.plan_guid.is_empty() {
-                    let created = Guid::parse(&report.plan_guid);
-                    if active_scheme() != Some(created) {
-                        delete_scheme_quiet(&created);
+                let mut cleanup_note = String::new();
+                if let Some(created) = Guid::parse_checked(&report.plan_guid) {
+                    if active_scheme() != Some(created) && !delete_scheme_verified(&created) {
+                        cleanup_note = format!(
+                            " The plan this apply created ({created}) could not be deleted; delete it in Windows power settings if it is still listed."
+                        );
                     }
                 }
                 report.aborted_pre_activation = true;
-                report.rollback_detail =
-                    "Apply aborted before activation; the current mode was left untouched.".into();
+                report.rollback_detail = format!(
+                    "Apply aborted before activation; the current mode was left untouched.{cleanup_note}"
+                );
                 report.finished_at = now_string();
                 progress("Aborted, current mode kept".into(), 1.0);
                 return report;
@@ -5501,6 +6166,15 @@ mod win {
             LocalFree(dst as *mut _);
             g
         };
+        if plan.is_zero() {
+            step(
+                &mut report,
+                "Create plan",
+                false,
+                "PowerDuplicateScheme returned the zero GUID.".into(),
+            );
+            abort!();
+        }
         report.plan_guid = plan.to_string();
         // Record the exact created plan in the snapshot before any value
         // writes, so rollback deletes this plan and no other.
@@ -5509,26 +6183,28 @@ mod win {
             // Prune GUIDs of plans already deleted: keeping them forever
             // eventually trips the snapshot entry cap and invalidates
             // the app's own backup.
-            let existing: Vec<String> = list_schemes().iter().map(|(g, _)| g.to_string()).collect();
-            snap_now
-                .created_plan_guids
-                .retain(|g| existing.iter().any(|e| e.eq_ignore_ascii_case(g)));
-            if !snap_now.created_plan_guid.is_empty()
-                && existing
-                    .iter()
-                    .any(|e| e.eq_ignore_ascii_case(&snap_now.created_plan_guid))
-                && !snap_now
-                    .created_plan_guids
-                    .contains(&snap_now.created_plan_guid)
-            {
+            // Prune only on a proven-complete list: pruning on a
+            // partial list would drop recorded plans that still
+            // exist and orphan them as unrecorded duplicates.
+            let existing: Option<Vec<String>> = list_schemes_checked()
+                .map(|schemes| schemes.iter().map(|(g, _)| g.to_string()).collect());
+            if let Some(existing) = &existing {
                 snap_now
                     .created_plan_guids
-                    .push(snap_now.created_plan_guid.clone());
+                    .retain(|g| existing.iter().any(|e| e.eq_ignore_ascii_case(g)));
+            }
+            if !snap_now.created_plan_guid.is_empty()
+                && existing.as_ref().is_none_or(|existing| {
+                    existing
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&snap_now.created_plan_guid))
+                })
+            {
+                let recorded = snap_now.created_plan_guid.clone();
+                push_guid_ci(&mut snap_now.created_plan_guids, &recorded);
             }
             snap_now.created_plan_guid = plan.to_string();
-            if !snap_now.created_plan_guids.contains(&plan.to_string()) {
-                snap_now.created_plan_guids.push(plan.to_string());
-            }
+            push_guid_ci(&mut snap_now.created_plan_guids, &plan.to_string());
             // The loader caps created GUIDs at 16: past that, delete
             // the oldest recorded plans that are not active (they are
             // this app's own creations) instead of writing a snapshot
@@ -5537,9 +6213,9 @@ mod win {
             // valid snapshot with an orphan plan beats no rollback.
             while snap_now.created_plan_guids.len() > 16 {
                 let oldest = snap_now.created_plan_guids[0].clone();
-                let oldest_guid = Guid::parse(&oldest);
-                let deleted = active_scheme() != Some(oldest_guid)
-                    && unsafe { PowerDeleteScheme(std::ptr::null_mut(), &oldest_guid) } == 0;
+                let deleted = Guid::parse_checked(&oldest).is_some_and(|oldest_guid| {
+                    active_scheme() != Some(oldest_guid) && delete_scheme_verified(&oldest_guid)
+                });
                 snap_now.created_plan_guids.remove(0);
                 if !deleted {
                     step(
@@ -5569,7 +6245,8 @@ mod win {
             if let Err(e) = recorded {
                 // The new plan is not recorded anywhere: delete it
                 // now rather than orphan an unnamed Balanced copy.
-                let _ = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &plan) };
+                // The abort path retries and names it if it stays.
+                let _ = delete_scheme_verified(&plan);
                 step(
                     &mut report,
                     "Backup snapshot",
@@ -5590,9 +6267,9 @@ mod win {
                 (name_w.len() * 2) as u32,
             )
         };
-        if rc != 0 {
+        if rc != 0 || scheme_name_checked(&plan).as_deref() != Some(mode.plan_name().as_str()) {
             step(&mut report, "Name plan", false, format!(
-                "PowerWriteFriendlyName error {rc}: the plan works but has no name; mode detection uses the recorded plan GUID instead."
+                "PowerWriteFriendlyName error {rc} or the name did not read back: the plan works but may have no name; mode detection uses the recorded plan GUID instead."
             ));
         }
         step(
@@ -5717,7 +6394,15 @@ mod win {
         //     rollback always lands on a plan that still exists.
         {
             let other = mode.other();
-            let schemes_now: Vec<(String, String)> = list_schemes()
+            // Dedup decisions need the proven-complete list. On
+            // an unreadable list: no companion creation, no
+            // snapshot rewrite dropping recorded plans, no
+            // deletions; the mode is active and cleanup retries
+            // on the next apply.
+            let schemes_checked_now = list_schemes_checked();
+            let list_unreadable = schemes_checked_now.is_none();
+            let schemes_now: Vec<(String, String)> = schemes_checked_now
+                .unwrap_or_default()
                 .iter()
                 .map(|(g, name)| (g.to_string(), name.clone()))
                 .collect();
@@ -5742,9 +6427,16 @@ mod win {
             );
             let mut notes: Vec<String> = Vec::new();
             let mut cleanup_failed = false;
-            let mut other_keeper: Option<Guid> = dedup.keep(other).map(Guid::parse);
+            let mut other_keeper: Option<Guid> = dedup.keep(other).and_then(Guid::parse_checked);
             let mut companion_created = false;
-            if other_keeper.is_none() {
+            if list_unreadable {
+                cleanup_failed = true;
+                notes.push(
+                    "the power plan list could not be read completely, so duplicate cleanup was skipped"
+                        .into(),
+                );
+            }
+            if other_keeper.is_none() && !list_unreadable {
                 match create_companion_plan(other, cfg, hw.machine_kind()) {
                     Ok((guid, written, failed, named)) => {
                         other_keeper = Some(guid);
@@ -5801,23 +6493,33 @@ mod win {
                     snap_final.created_plan_guids.push(keeper.to_string());
                 }
             }
-            let snapshot_result = serde_json::to_string_pretty(&snap_final)
-                .map_err(|e| e.to_string())
-                .and_then(|t| {
-                    if t.len() > 1_000_000 {
-                        return Err(
-                            "Backup snapshot is implausibly large and was rejected.".to_string()
-                        );
-                    }
-                    parse_snapshot(&t).map(|_| t)
-                })
-                .and_then(|t| write_atomic(&backup_file, &t));
+            let snapshot_result = if list_unreadable {
+                Err("power plan list unreadable".to_string())
+            } else {
+                serde_json::to_string_pretty(&snap_final)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| {
+                        if t.len() > 1_000_000 {
+                            return Err("Backup snapshot is implausibly large and was rejected."
+                                .to_string());
+                        }
+                        parse_snapshot(&t).map(|_| t)
+                    })
+                    .and_then(|t| write_atomic(&backup_file, &t))
+            };
             let mut deleted = 0usize;
             let mut failed_deletes: Vec<String> = Vec::new();
             match snapshot_result {
                 Ok(()) => {
                     for guid_text in &dedup.delete {
-                        let duplicate = Guid::parse(guid_text);
+                        let Some(duplicate) = Guid::parse_checked(guid_text) else {
+                            cleanup_failed = true;
+                            failed_deletes.push(guid_text.clone());
+                            notes.push(format!(
+                                "duplicate plan {guid_text} GUID does not parse and was left in place"
+                            ));
+                            continue;
+                        };
                         // Never delete the active plan: the fresh plan
                         // is active, so this only fires if something
                         // switched plans mid-apply.
@@ -5829,14 +6531,13 @@ mod win {
                             ));
                             continue;
                         }
-                        let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), &duplicate) };
-                        if rc == 0 {
+                        if delete_scheme_verified(&duplicate) {
                             deleted += 1;
                         } else {
                             cleanup_failed = true;
                             failed_deletes.push(guid_text.clone());
                             notes.push(format!(
-                                "duplicate plan {guid_text} could not be deleted (error {rc})"
+                                "duplicate plan {guid_text} could not be deleted or is still listed"
                             ));
                         }
                     }
@@ -5917,11 +6618,30 @@ mod win {
                 Err(e) => {
                     // No valid snapshot, no deletions: the mode is
                     // applied and the earlier backup still rolls back,
-                    // but duplicates stay until a later apply.
+                    // but duplicates stay until a later apply. A
+                    // companion created above is recorded nowhere
+                    // in that earlier backup, so remove it rather
+                    // than orphan an unrecorded mode-named plan
+                    // every later apply must leave untouched.
                     cleanup_failed = true;
                     notes.push(format!(
                         "backup could not be rewritten ({e}), so duplicate plans were left in place"
                     ));
+                    if companion_created {
+                        if let Some(keeper) = other_keeper {
+                            if delete_scheme_verified(&keeper) {
+                                notes.push(format!(
+                                    "the new {} plan was removed again because it could not be recorded",
+                                    other.plan_name()
+                                ));
+                            } else {
+                                notes.push(format!(
+                                    "the new {} plan ({keeper}) could not be removed or recorded; delete it in Windows power settings",
+                                    other.plan_name()
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             if !dedup.protected_mode_named.is_empty() {
@@ -5939,11 +6659,15 @@ mod win {
                     names.join(", ")
                 ));
             }
-            let after = list_schemes();
-            let count_named = |name: String| after.iter().filter(|(_, n)| *n == name).count();
+            let after = list_schemes_checked();
+            let count_named = |name: String| {
+                after
+                    .as_ref()
+                    .map(|schemes| schemes.iter().filter(|(_, n)| *n == name).count())
+            };
             let maximum_count = count_named(Mode::Maximum.plan_name());
             let efficient_count = count_named(Mode::Efficient.plan_name());
-            let exactly_two = maximum_count == 1 && efficient_count == 1;
+            let exactly_two = maximum_count == Some(1) && efficient_count == Some(1);
             if !exactly_two {
                 cleanup_failed = true;
             }
@@ -5953,12 +6677,16 @@ mod win {
                     Mode::Maximum.plan_name(),
                     Mode::Efficient.plan_name()
                 )
-            } else {
+            } else if let (Some(maximum_count), Some(efficient_count)) =
+                (maximum_count, efficient_count)
+            {
                 format!(
                     "{} x{maximum_count} and {} x{efficient_count} remain",
                     Mode::Maximum.plan_name(),
                     Mode::Efficient.plan_name()
                 )
+            } else {
+                "mode plan count could not be verified".to_string()
             };
             notes.insert(0, headline);
             step(
@@ -5971,7 +6699,8 @@ mod win {
                 report.manual.push(
                     "A plan carrying a mode name is not recorded as created by AetherMode, so it was left untouched. If it is yours, rename it in Windows power settings; if an older copy left it, delete it there. Exactly two recorded mode plans are kept either way.".into(),
                 );
-            } else if maximum_count > 1 || efficient_count > 1 {
+            } else if maximum_count.is_some_and(|c| c > 1) || efficient_count.is_some_and(|c| c > 1)
+            {
                 report.manual.push(
                     "Extra AetherMode plans remain: delete the duplicates in Windows power settings, or apply a mode again.".into(),
                 );
@@ -6556,45 +7285,148 @@ mod win {
     fn display_adapter_luids() -> Option<Vec<(i32, u32)>> {
         use windows_sys::Win32::Devices::Display::*;
         unsafe {
-            let mut paths: u32 = 0;
-            let mut modes: u32 = 0;
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != 0
-                || paths == 0
-                || paths > 64
-                || modes > 4096
-            {
-                return None;
-            }
-            let mut path_buf: Vec<DISPLAYCONFIG_PATH_INFO> =
-                vec![std::mem::zeroed(); paths as usize];
-            let mut mode_buf: Vec<DISPLAYCONFIG_MODE_INFO> =
-                vec![std::mem::zeroed(); (modes as usize).max(1)];
-            if QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut paths,
-                path_buf.as_mut_ptr(),
-                &mut modes,
-                mode_buf.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ) != 0
-            {
-                return None;
-            }
-            let mut out: Vec<(i32, u32)> = Vec::new();
-            for path in path_buf.iter().take(paths as usize) {
-                let luid = (
-                    path.sourceInfo.adapterId.HighPart,
-                    path.sourceInfo.adapterId.LowPart,
-                );
-                if !out.contains(&luid) {
-                    out.push(luid);
+            // Retry the sizing dance: a display change between
+            // sizing and querying makes the first query fail
+            // with insufficient buffer, which is not "unknown
+            // forever" until the retry also fails.
+            for _ in 0..3 {
+                let mut paths: u32 = 0;
+                let mut modes: u32 = 0;
+                if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != 0
+                    || paths == 0
+                    || paths > 64
+                    || modes > 4096
+                {
+                    return None;
                 }
+                let mut path_buf: Vec<DISPLAYCONFIG_PATH_INFO> =
+                    vec![std::mem::zeroed(); paths as usize];
+                let mut mode_buf: Vec<DISPLAYCONFIG_MODE_INFO> =
+                    vec![std::mem::zeroed(); (modes as usize).max(1)];
+                let allocated_paths = paths as usize;
+                if QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut paths,
+                    path_buf.as_mut_ptr(),
+                    &mut modes,
+                    mode_buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    continue;
+                }
+                let mut out: Vec<(i32, u32)> = Vec::new();
+                for path in path_buf.iter().take((paths as usize).min(allocated_paths)) {
+                    let luid = (
+                        path.sourceInfo.adapterId.HighPart,
+                        path.sourceInfo.adapterId.LowPart,
+                    );
+                    // The zero LUID names no adapter.
+                    if luid != (0, 0) && !out.contains(&luid) {
+                        out.push(luid);
+                    }
+                }
+                return (!out.is_empty()).then_some(out);
             }
-            if out.is_empty() {
-                None
-            } else {
-                Some(out)
+            None
+        }
+    }
+
+    /// Read one PDH formatted counter array, bounded at every
+    /// step. Instances can appear between the sizing call and
+    /// the fill call, so MORE_DATA retries with the new size
+    /// (bounded) instead of reporting no data. The name scan
+    /// is bounded by the allocation actually made, never by
+    /// the size the OS reports back, and a name with no NUL
+    /// inside the buffer (or pointing outside it) is skipped
+    /// rather than truncated into a plausible instance. A
+    /// count that cannot fit the buffer fails the whole read:
+    /// partial instances claimed complete would mis-split the
+    /// adapters. Passive counters only; no GPU device opens.
+    fn pdh_counter_instances(
+        counter: windows_sys::Win32::System::Performance::PDH_HCOUNTER,
+    ) -> Option<Vec<(String, f64)>> {
+        use windows_sys::Win32::System::Performance::*;
+        unsafe {
+            let mut size: u32 = 0;
+            let mut count: u32 = 0;
+            let rc = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut size,
+                &mut count,
+                std::ptr::null_mut(),
+            );
+            if rc != PDH_MORE_DATA || size == 0 || count == 0 || size > 16 * 1024 * 1024 {
+                return None;
             }
+            for _ in 0..3 {
+                // u64 backing keeps the item array 8-aligned.
+                let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+                let allocated = buf.len() * 8;
+                let mut fill_size = size;
+                let mut fill_count = count;
+                let rc = PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut fill_size,
+                    &mut fill_count,
+                    buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+                );
+                if rc == PDH_MORE_DATA {
+                    if fill_size == 0 || fill_size > 16 * 1024 * 1024 {
+                        return None;
+                    }
+                    size = fill_size;
+                    count = fill_count;
+                    continue;
+                }
+                if rc != 0
+                    || fill_count == 0
+                    || fill_count as usize
+                        > allocated / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+                {
+                    return None;
+                }
+                let items = std::slice::from_raw_parts(
+                    buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                    fill_count as usize,
+                );
+                let buf_start = buf.as_ptr() as usize;
+                let buf_end = buf_start + allocated;
+                let mut instances: Vec<(String, f64)> = Vec::new();
+                for item in items {
+                    let status = item.FmtValue.CStatus;
+                    if (status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA)
+                        || item.szName.is_null()
+                    {
+                        continue;
+                    }
+                    let name_start = item.szName as usize;
+                    if name_start < buf_start
+                        || name_start >= buf_end
+                        || !name_start.is_multiple_of(2)
+                    {
+                        continue;
+                    }
+                    let max_len = ((buf_end - name_start) / 2).min(512);
+                    let mut len = 0usize;
+                    while len < max_len && *item.szName.add(len) != 0 {
+                        len += 1;
+                    }
+                    if len == max_len {
+                        // No terminator inside the bound: a
+                        // truncated name could still parse a
+                        // pid/LUID and claim the wrong adapter.
+                        continue;
+                    }
+                    let name =
+                        String::from_utf16_lossy(std::slice::from_raw_parts(item.szName, len));
+                    instances.push((name, item.FmtValue.Anonymous.doubleValue));
+                }
+                return Some(instances);
+            }
+            None
         }
     }
 
@@ -6669,68 +7501,11 @@ mod win {
                 *guard = Some((query as usize, counter as usize, true));
                 (None, None, None)
             } else {
-                let mut size: u32 = 0;
-                let mut count: u32 = 0;
-                let rc = PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    &mut size,
-                    &mut count,
-                    std::ptr::null_mut(),
-                );
-                if rc != PDH_MORE_DATA || size == 0 || count == 0 || size > 16 * 1024 * 1024 {
-                    (None, None, None)
-                } else {
-                    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-                    let rc = PdhGetFormattedCounterArrayW(
-                        counter,
-                        PDH_FMT_DOUBLE,
-                        &mut size,
-                        &mut count,
-                        buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
-                    );
-                    if rc != 0
-                        || count == 0
-                        || count as usize
-                            > size as usize / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
-                    {
-                        (None, None, None)
-                    } else {
-                        let items = std::slice::from_raw_parts(
-                            buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-                            count as usize,
-                        );
-                        let mut instances: Vec<(String, f64)> = Vec::new();
-                        for item in items {
-                            let status = item.FmtValue.CStatus;
-                            if status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA {
-                                continue;
-                            }
-                            if item.szName.is_null() {
-                                continue;
-                            }
-                            // Bound the name scan to the buffer the
-                            // OS filled, never past its end.
-                            let buf_start = buf.as_ptr() as usize;
-                            let buf_end = buf_start + size as usize;
-                            let name_start = item.szName as usize;
-                            let max_len = if name_start >= buf_start && name_start < buf_end {
-                                ((buf_end - name_start) / 2).min(512)
-                            } else {
-                                0
-                            };
-                            let mut len = 0usize;
-                            while len < max_len && *item.szName.add(len) != 0 {
-                                len += 1;
-                            }
-                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(
-                                item.szName,
-                                len,
-                            ));
-                            instances.push((name, item.FmtValue.Anonymous.doubleValue));
-                        }
+                match pdh_counter_instances(counter) {
+                    Some(instances) => {
                         gpu_loads_from_instances(&instances, display_adapter_luids().as_deref())
                     }
+                    None => (None, None, None),
                 }
             }
         };
@@ -6834,13 +7609,20 @@ mod win {
             registry_plan(mode, cfg, edge_major, browser_presence(&hw.discovered_apps)),
             &gpu_hives,
         );
-        resolve_directx_write(&mut writes);
+        let mut extra_bad = 0usize;
+        if let Err(e) = resolve_directx_write(&mut writes) {
+            extra_bad += 1;
+            out.push(format!("Drift: {e}."));
+        }
         writes.extend(startup_writes(mode, cfg, &|hive_name, run, app| {
             reg_read(hive_name, run, app).is_some()
         }));
         let (gpu, _) = gpu_pref_writes(mode, cfg, &hw);
         writes.extend(expand_gpu_pref_writes(gpu, &gpu_hives));
         let hive_warning = gpu_pref_hive_warning();
+        if hive_warning.is_some() {
+            extra_bad += 1;
+        }
         if let Some(warning) = &hive_warning {
             out.push(format!(
                 "Drift: GPU preferences were checked in {} only, but {warning}.",
@@ -6848,7 +7630,10 @@ mod win {
             ));
         }
         let reg = registry_drift(&writes, &|hive, key, value| reg_read_ex(hive, key, value));
-        let reg_bad = reg.iter().filter(|l| l.starts_with("Drift:")).count();
+        // DirectX-resolve and hive-warning drift count too: without
+        // them a check whose only drift was one of those produced
+        // neither "No drift" nor "Drift found", so no outcome/toast.
+        let reg_bad = reg.iter().filter(|l| l.starts_with("Drift:")).count() + extra_bad;
         out.extend(reg);
         if power_bad == 0 && reg_bad == 0 && hive_warning.is_none() {
             out.push(format!(
@@ -6895,12 +7680,20 @@ mod win {
             // The elevated copy starts while this window is still closing, so
             // it must be allowed past the single-instance mutex.
             let params = wide(ELEVATED_ARG);
+            // Working directory is the exe folder, never the
+            // caller's: the elevated copy must not resolve
+            // anything relative to a folder the user happened
+            // to launch from.
+            let dir = exe
+                .parent()
+                .map(|d| wide(&d.display().to_string()))
+                .unwrap_or_else(|| wide("."));
             let rc = ShellExecuteW(
                 std::ptr::null_mut(),
                 wide("runas").as_ptr(),
                 wide(&exe.display().to_string()).as_ptr(),
                 params.as_ptr(),
-                std::ptr::null(),
+                dir.as_ptr(),
                 SW_SHOWNORMAL,
             );
             if (rc as isize) > 32 {
@@ -6912,6 +7705,11 @@ mod win {
     }
 
     pub fn shell_open(path: &str) -> Result<(), String> {
+        // An embedded NUL would truncate the path at the OS
+        // boundary and open a different file than named.
+        if path.is_empty() || path.contains('\0') {
+            return Err(format!("Could not open {path}"));
+        }
         unsafe {
             let rc = ShellExecuteW(
                 std::ptr::null_mut(),
@@ -6939,7 +7737,7 @@ mod win {
             .encode_utf16()
             .collect();
         let title = wide("Add app");
-        let mut file = vec![0u16; 1024];
+        let mut file = vec![0u16; 32768];
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
             lpstrFilter: filter.as_ptr(),
@@ -6954,7 +7752,9 @@ mod win {
         if ok == 0 {
             return None;
         }
-        let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+        // No terminator means the dialog filled the buffer:
+        // a truncated path is not the file the user picked.
+        let end = file.iter().position(|c| *c == 0)?;
         if end == 0 {
             return None;
         }
@@ -7043,7 +7843,9 @@ mod win {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if lines == 0 {
+            // A partial scan leaves zero rows that would read
+            // as transparent pixels, not as a failed read.
+            if lines != height {
                 None
             } else {
                 Some(bits)
@@ -7169,15 +7971,25 @@ mod win {
             if handle.is_null() {
                 return None;
             }
-            let mut buf = vec![0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            // Grow to the long-path limit: a fixed 1024 buffer
+            // made a running app under a long path read as not
+            // running, so restart launched a second copy.
+            let mut capacity = 1024usize;
+            let result = loop {
+                let mut buf = vec![0u16; capacity];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+                if ok != 0 {
+                    break (len > 0 && (len as usize) <= buf.len())
+                        .then(|| String::from_utf16_lossy(&buf[..len as usize]).to_string());
+                }
+                if capacity >= 32768 {
+                    break None;
+                }
+                capacity = (capacity * 2).min(32768);
+            };
             CloseHandle(handle);
-            if ok == 0 || len == 0 {
-                None
-            } else {
-                Some(String::from_utf16_lossy(&buf[..len as usize]))
-            }
+            result
         }
     }
 
@@ -7225,11 +8037,18 @@ mod win {
             {
                 return None;
             }
-            if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            if (len as usize) < std::mem::size_of::<TOKEN_USER>() || len as usize > buf.len() {
                 return None;
             }
             // Byte buffer: alignment not guaranteed.
             let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+            // The SID pointer must lie inside the returned
+            // buffer before it is handed back to the OS.
+            let sid_ptr = user.User.Sid as usize;
+            let base = buf.as_ptr() as usize;
+            if sid_ptr < base || sid_ptr + 8 > base + len as usize {
+                return None;
+            }
             let mut text: *mut u16 = std::ptr::null_mut();
             if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 || text.is_null() {
                 return None;
@@ -7238,9 +8057,15 @@ mod win {
             while n < 256 && *text.add(n) != 0 {
                 n += 1;
             }
+            if n == 256 {
+                // No terminator in bound: a truncated SID could
+                // name a different user's hive.
+                LocalFree(text as HLOCAL);
+                return None;
+            }
             let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
             LocalFree(text as HLOCAL);
-            Some(sid)
+            is_plausible_sid(&sid).then_some(sid)
         }
     }
 
@@ -7284,7 +8109,8 @@ mod win {
             }
             let sid = token_user_sid(token);
             CloseHandle(token);
-            sid
+            // A service account is never the signed-in user.
+            sid.filter(|sid| is_interactive_user_sid(sid))
         }
     }
 
@@ -7310,65 +8136,7 @@ mod win {
             if PdhCollectQueryData(query) == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 if PdhCollectQueryData(query) == 0 {
-                    let mut size: u32 = 0;
-                    let mut count: u32 = 0;
-                    let rc = PdhGetFormattedCounterArrayW(
-                        counter,
-                        PDH_FMT_DOUBLE,
-                        &mut size,
-                        &mut count,
-                        std::ptr::null_mut(),
-                    );
-                    if rc == PDH_MORE_DATA && size > 0 && size <= 16 * 1024 * 1024 {
-                        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-                        if PdhGetFormattedCounterArrayW(
-                            counter,
-                            PDH_FMT_DOUBLE,
-                            &mut size,
-                            &mut count,
-                            buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
-                        ) == 0
-                        {
-                            let items = std::slice::from_raw_parts(
-                                buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-                                (count as usize).min(
-                                    size as usize
-                                        / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
-                                ),
-                            );
-                            for item in items {
-                                let status = item.FmtValue.CStatus;
-                                if (status != PDH_CSTATUS_VALID_DATA
-                                    && status != PDH_CSTATUS_NEW_DATA)
-                                    || item.szName.is_null()
-                                {
-                                    continue;
-                                }
-                                // Bound to the filled buffer, like
-                                // the sensor path: 512 alone could
-                                // still walk past its end.
-                                let buf_start = buf.as_ptr() as usize;
-                                let buf_end = buf_start + size as usize;
-                                let name_start = item.szName as usize;
-                                let max_len = if name_start >= buf_start && name_start < buf_end {
-                                    ((buf_end - name_start) / 2).min(512)
-                                } else {
-                                    0
-                                };
-                                let mut len = 0usize;
-                                while len < max_len && *item.szName.add(len) != 0 {
-                                    len += 1;
-                                }
-                                out.push((
-                                    String::from_utf16_lossy(std::slice::from_raw_parts(
-                                        item.szName,
-                                        len,
-                                    )),
-                                    item.FmtValue.Anonymous.doubleValue,
-                                ));
-                            }
-                        }
-                    }
+                    out = pdh_counter_instances(counter).unwrap_or_default();
                 }
             }
             PdhCloseQuery(query);
@@ -7451,6 +8219,9 @@ mod win {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(shell, &mut pid);
+            if pid == 0 {
+                return Err("shell process unreadable".into());
+            }
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if process.is_null() {
                 return Err("shell process unreadable".into());
@@ -7460,6 +8231,16 @@ mod win {
             CloseHandle(process);
             if ok == 0 {
                 return Err("shell token unreadable".into());
+            }
+            // De-elevation target must be the signed-in user,
+            // never a service account: a shell somehow running
+            // as SYSTEM would launch the app as SYSTEM.
+            match token_user_sid(token) {
+                Some(sid) if is_interactive_user_sid(&sid) => {}
+                _ => {
+                    CloseHandle(token);
+                    return Err("shell user is not the signed-in user".into());
+                }
             }
             let mut primary: HANDLE = std::ptr::null_mut();
             // SecurityImpersonation = 2, TokenPrimary = 1.
@@ -7476,14 +8257,27 @@ mod win {
                 return Err("token duplicate failed".into());
             }
             let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
-            let have_env = CreateEnvironmentBlock(&mut env, primary, 0) != 0;
+            // Fail closed: without the user's environment block
+            // the child would inherit this elevated process's
+            // environment (admin profile paths), which is not
+            // the double-click launch this promises.
+            if CreateEnvironmentBlock(&mut env, primary, 0) == 0 || env.is_null() {
+                CloseHandle(primary);
+                return Err("user environment block unavailable".into());
+            }
             let exe = path.display().to_string();
+            if exe.contains('\0') || exe.contains('"') {
+                DestroyEnvironmentBlock(env);
+                CloseHandle(primary);
+                return Err("program path cannot be quoted safely".into());
+            }
             let mut cmdline = wide(&match switch {
                 Some(sw) => format!("\"{exe}\" {sw}"),
                 None => format!("\"{exe}\""),
             });
             let dir = path
                 .parent()
+                .filter(|d| !d.as_os_str().is_empty())
                 .map(|d| wide(&d.display().to_string()))
                 .unwrap_or_else(|| wide("."));
             let mut startup: STARTUPINFOW = std::mem::zeroed();
@@ -7496,20 +8290,14 @@ mod win {
                 LOGON_WITH_PROFILE,
                 std::ptr::null(),
                 cmdline.as_mut_ptr(),
-                if have_env {
-                    CREATE_UNICODE_ENVIRONMENT
-                } else {
-                    0
-                },
-                if have_env { env } else { std::ptr::null() },
+                CREATE_UNICODE_ENVIRONMENT,
+                env,
                 dir.as_ptr(),
                 &startup,
                 &mut info,
             );
             let error = if ok == 0 { GetLastError() } else { 0 };
-            if have_env {
-                DestroyEnvironmentBlock(env);
-            }
+            DestroyEnvironmentBlock(env);
             CloseHandle(primary);
             if ok == 0 {
                 return Err(format!("CreateProcessWithToken error {error}"));
@@ -7528,6 +8316,9 @@ mod win {
     pub fn launch_app(path: &Path, pref: Option<u32>) -> Result<(), String> {
         let resolved = resolve_gpu_app_path(&path.display().to_string());
         let path = Path::new(&resolved);
+        if !is_exe_path(&resolved) {
+            return Err(format!("{} is not a program (.exe).", path.display()));
+        }
         if !path.is_file() {
             return Err(format!("{} was not found.", path.display()));
         }
@@ -7551,7 +8342,7 @@ mod win {
             });
         }
         let mut cmd = std::process::Command::new(path);
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             cmd.current_dir(dir);
         }
         if let Some(sw) = switch {
@@ -7780,6 +8571,68 @@ mod tests {
         assert_eq!(copy_synced(&from, &to).unwrap(), 9);
         assert_eq!(std::fs::read(&to).unwrap(), b"preserved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_synced_never_overwrites_or_follows_a_planted_link() {
+        let dir = scratch("copy-synced-exclusive");
+        let from = dir.join("a.bin");
+        std::fs::write(&from, b"new bytes").unwrap();
+        // Existing destination: refused, bytes untouched.
+        let to = dir.join("b.bin");
+        std::fs::write(&to, b"earlier copy").unwrap();
+        assert!(copy_synced(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"earlier copy");
+        // Dangling symlink at the preservation name: taken, and
+        // the unique-name picker skips it instead of copying
+        // through it onto its target.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.bin");
+            let link = dir.join("state.json.bad");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(path_taken(&link));
+            assert!(copy_synced(&from, &link).is_err());
+            assert!(!victim.exists(), "copy must not land through the link");
+            assert_eq!(
+                unique_sibling_bad(&dir.join("state.json")),
+                dir.join("state.json.bad2")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_broken_large_same_size_different_bytes_keeps_both() {
+        let dir = scratch("preserve-broken-large");
+        let path = dir.join("gpu-pref-originals.json");
+        let mut first = vec![b'a'; 1_000_001];
+        std::fs::write(&path, &first).unwrap();
+        preserve_broken_file(&path);
+        preserve_broken_file(&path);
+        assert!(!dir.join("gpu-pref-originals.json.bad2").exists());
+        // Same size, different bytes: not already preserved.
+        first[500_000] = b'b';
+        std::fs::write(&path, &first).unwrap();
+        preserve_broken_file(&path);
+        assert_eq!(
+            std::fs::read(dir.join("gpu-pref-originals.json.bad")).unwrap()[500_000],
+            b'a'
+        );
+        assert_eq!(
+            std::fs::read(dir.join("gpu-pref-originals.json.bad2")).unwrap()[500_000],
+            b'b'
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_guid_ci_dedups_case_variants() {
+        let mut list = vec!["AAAAAAAA-1111-2222-3333-444444444444".to_string()];
+        push_guid_ci(&mut list, "aaaaaaaa-1111-2222-3333-444444444444");
+        assert_eq!(list.len(), 1);
+        push_guid_ci(&mut list, "bbbbbbbb-1111-2222-3333-444444444444");
+        assert_eq!(list.len(), 2);
     }
 
     #[test]
@@ -8317,5 +9170,233 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new content");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reg_decode_is_exact_or_refused() {
+        let wide =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(|c| c.to_le_bytes()).collect() };
+        // Exact values round-trip, embedded trailing NUL kept.
+        assert_eq!(
+            decode_reg_value(4, &7u32.to_le_bytes()),
+            Ok(RegVal::Dword(7))
+        );
+        assert_eq!(
+            decode_reg_value(1, &wide("GpuPreference=2;\0")),
+            Ok(RegVal::Str("GpuPreference=2;".into()))
+        );
+        assert_eq!(
+            decode_reg_value(1, &wide("x\0\0")),
+            Ok(RegVal::Str("x\0".into()))
+        );
+        // Interior empty multi-string entries survive.
+        assert_eq!(
+            decode_reg_value(7, &wide("a\0\0b\0\0")),
+            Ok(RegVal::MultiStr(vec!["a".into(), "".into(), "b".into()]))
+        );
+        assert_eq!(
+            decode_reg_value(7, &wide("\0\0")),
+            Ok(RegVal::MultiStr(vec![]))
+        );
+        // Malformed widths are refused, never padded or truncated.
+        assert!(decode_reg_value(4, &[1, 2]).is_err());
+        assert!(decode_reg_value(4, &[1, 2, 3, 4, 5]).is_err());
+        assert!(decode_reg_value(11, &[1; 7]).is_err());
+        assert!(decode_reg_value(1, &[b'a', 0, b'b']).is_err());
+        // Binary stays byte for byte; unrepresentable types refuse.
+        assert_eq!(decode_reg_value(3, &[9, 8]), Ok(RegVal::Binary(vec![9, 8])));
+        assert!(decode_reg_value(0, &[9, 8]).is_err());
+        assert!(decode_reg_value(6, &[9, 8]).is_err());
+    }
+
+    #[test]
+    fn reg_target_never_truncates_at_nul() {
+        assert!(reg_target_sane(r"Software\App", Some("Value")));
+        assert!(reg_target_sane(r"Software\App", None));
+        assert!(!reg_target_sane("Software\0Evil", Some("Value")));
+        assert!(!reg_target_sane(r"Software\App", Some("Val\0ue")));
+        assert!(!reg_target_sane("", Some("Value")));
+        assert!(!reg_target_sane(r"Software\App", Some("")));
+    }
+
+    #[test]
+    fn gpu_pref_zero_readback_and_still_ours() {
+        // Preference 0 is not persisted: absent or tokenless
+        // with siblings present proves the write landed.
+        assert!(gpu_pref_readback_ok(0, "GpuPreference=0;", None));
+        assert!(gpu_pref_readback_ok(
+            0,
+            "AutoHDREnable=1;GpuPreference=0;",
+            Some("AutoHDREnable=1;")
+        ));
+        // Siblings erased by an override is not success.
+        assert!(!gpu_pref_readback_ok(
+            0,
+            "AutoHDREnable=1;GpuPreference=0;",
+            None
+        ));
+        assert!(!gpu_pref_readback_ok(2, "GpuPreference=2;", None));
+        assert!(!gpu_pref_readback_ok(
+            2,
+            "AutoHDREnable=1;GpuPreference=2;",
+            Some("GpuPreference=2;")
+        ));
+        assert!(gpu_pref_readback_ok(
+            2,
+            "AutoHDREnable=1;GpuPreference=2;",
+            Some("GpuPreference=2;AutoHDREnable=1;")
+        ));
+        // Our pref-0 write reading back absent is still ours,
+        // so the captured original is not lost; a newer manual
+        // preference is not ours.
+        assert!(gpu_last_written_still_ours("GpuPreference=0;", None));
+        assert!(gpu_last_written_still_ours(
+            "GpuPreference=0;",
+            Some("AutoHDREnable=1;")
+        ));
+        assert!(!gpu_last_written_still_ours(
+            "GpuPreference=0;",
+            Some("GpuPreference=2;")
+        ));
+        assert!(!gpu_last_written_still_ours("GpuPreference=2;", None));
+    }
+
+    #[test]
+    fn gpu_readback_signed_in_hive_wins_even_when_absent() {
+        let entry = |hive: &str, data: Option<&str>| {
+            (
+                hive.to_string(),
+                "C:\\app.exe".to_string(),
+                data.map(str::to_string),
+            )
+        };
+        // HKCU-only: that copy is the answer.
+        assert_eq!(
+            gpu_readback_from_entries(&[entry("HKCU", Some("GpuPreference=2;"))]),
+            Some(2)
+        );
+        // Signed-in HKU targeted and absent: no preference for
+        // their apps, whatever the admin HKCU holds.
+        assert_eq!(
+            gpu_readback_from_entries(&[
+                entry("HKCU", Some("GpuPreference=2;")),
+                entry("HKU\\S-1-5-21-1-2-3-1001", None),
+            ]),
+            None
+        );
+        assert_eq!(
+            gpu_readback_from_entries(&[
+                entry("HKCU", Some("GpuPreference=2;")),
+                entry("HKU\\S-1-5-21-1-2-3-1001", Some("GpuPreference=1;")),
+            ]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn interactive_sid_rejects_service_accounts() {
+        assert!(is_interactive_user_sid("S-1-5-21-1-2-3-1001"));
+        assert!(!is_interactive_user_sid("S-1-5-18"));
+        assert!(!is_interactive_user_sid("S-1-5-19"));
+        assert!(!is_interactive_user_sid("S-1-5-20"));
+        assert!(!is_interactive_user_sid(r"evil\..\SAM"));
+        // A service interactive SID warns instead of targeting
+        // its hive as the signed-in user's.
+        assert!(gpu_pref_hive_warning_for(Some("S-1-5-21-1-2-3-500"), Some("S-1-5-18")).is_some());
+    }
+
+    #[test]
+    fn scheme_list_validation_collapses_exact_duplicates_only() {
+        let scheme = |guid: &str, name: &str| (guid.to_string(), name.to_string());
+        let a = "11111111-1111-1111-1111-111111111111";
+        let b = "22222222-2222-2222-2222-222222222222";
+        // Exact duplicate: one plan, counted once.
+        assert_eq!(
+            validate_scheme_list(vec![
+                scheme(a, "AetherMode Maximum"),
+                scheme(a, "AetherMode Maximum"),
+                scheme(b, "Balanced"),
+            ])
+            .map(|list| list.len()),
+            Some(2)
+        );
+        // Same GUID, different names: enumeration unbelievable.
+        assert!(validate_scheme_list(
+            vec![scheme(a, "AetherMode Maximum"), scheme(a, "Balanced"),]
+        )
+        .is_none());
+        // Zero and malformed GUIDs never enter a decision.
+        assert!(
+            validate_scheme_list(vec![scheme("00000000-0000-0000-0000-000000000000", "Zero")])
+                .is_none()
+        );
+        assert!(validate_scheme_list(vec![scheme("not-a-guid", "Nope")]).is_none());
+    }
+
+    #[test]
+    fn directx_rollback_restores_only_its_flag() {
+        // Sibling changed after apply survives rollback.
+        assert_eq!(
+            restore_directx_global(
+                Some("SwapEffectUpgradeEnable=0;AutoHDREnable=0;"),
+                Some("SwapEffectUpgradeEnable=1;AutoHDREnable=1;"),
+            ),
+            Some("SwapEffectUpgradeEnable=0;AutoHDREnable=1;".into())
+        );
+        // Flag absent before: stripped, siblings stay.
+        assert_eq!(
+            restore_directx_global(None, Some("SwapEffectUpgradeEnable=1;VRR=1;")),
+            Some("VRR=1;".into())
+        );
+        // Nothing before or after: value deleted.
+        assert_eq!(
+            restore_directx_global(None, Some("SwapEffectUpgradeEnable=1;")),
+            None
+        );
+        // Flag present before, value deleted since: restored.
+        assert_eq!(
+            restore_directx_global(Some("SwapEffectUpgradeEnable=1;"), None),
+            Some("SwapEffectUpgradeEnable=1;".into())
+        );
+    }
+
+    #[test]
+    fn preserve_broken_file_keeps_every_distinct_copy_once() {
+        let dir = scratch("preserve-broken");
+        let path = dir.join("gpu-pref-originals.json");
+        std::fs::write(&path, "broken one").unwrap();
+        preserve_broken_file(&path);
+        preserve_broken_file(&path);
+        // Same broken bytes preserved once, not piled up per load.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("gpu-pref-originals.json.bad")).unwrap(),
+            "broken one"
+        );
+        assert!(!dir.join("gpu-pref-originals.json.bad2").exists());
+        // A second, different broken file is preserved too, and
+        // the first copy survives.
+        std::fs::write(&path, "broken two").unwrap();
+        preserve_broken_file(&path);
+        preserve_broken_file(&path);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("gpu-pref-originals.json.bad")).unwrap(),
+            "broken one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("gpu-pref-originals.json.bad2")).unwrap(),
+            "broken two"
+        );
+        assert!(!dir.join("gpu-pref-originals.json.bad3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_path_gate() {
+        assert!(is_exe_path(r"C:\Apps\Discord.exe"));
+        assert!(is_exe_path(r"C:\Apps\Discord.EXE"));
+        assert!(!is_exe_path(r"C:\Apps\run.bat"));
+        assert!(!is_exe_path(r"C:\Apps\run.cmd"));
+        assert!(!is_exe_path(r"C:\Apps\Discord"));
+        assert!(!is_exe_path(r"C:\Apps\Discord.exe\evil"));
     }
 }

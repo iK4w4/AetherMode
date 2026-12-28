@@ -37,39 +37,122 @@ pub struct Release {
 /// Where View release goes when the API gave no usable page URL.
 pub const RELEASES_PAGE: &str = "https://github.com/iK4w4/AetherMode/releases";
 
+/// Parsed version: numeric core plus pre-release identifiers.
+/// Build metadata (`+...`) is validated and ignored, as semver
+/// requires. Caps keep a crafted tag from allocating a huge core
+/// vector or overflowing a component.
+struct ParsedVersion {
+    core: Vec<u64>,
+    pre: Vec<String>,
+}
+
+fn parse_version_full(s: &str) -> Option<ParsedVersion> {
+    let s = s.trim();
+    // Exactly one leading v: "vv1.2.3" is not a version, and
+    // stripping both used to parse here yet fail the asset-URL
+    // binding later, announcing an update that could never install.
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    let (s, build) = match s.split_once('+') {
+        Some((core, build)) => (core, Some(build)),
+        None => (s, None),
+    };
+    if let Some(build) = build {
+        if build.is_empty()
+            || build.split('.').any(|id| {
+                id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+    }
+    let (core, pre) = match s.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (s, None),
+    };
+    let mut parts = Vec::new();
+    for part in core.split('.') {
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(part.parse::<u64>().ok()?);
+        if parts.len() > 6 {
+            return None;
+        }
+    }
+    let pre = match pre {
+        None => Vec::new(),
+        Some(pre) => {
+            // An empty pre-release ("1.2.3-") used to parse and sort
+            // before the plain release; it is not a version at all.
+            let ids: Vec<String> = pre.split('.').map(str::to_string).collect();
+            if ids.len() > 8
+                || ids.iter().any(|id| {
+                    id.is_empty()
+                        || id.len() > 32
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+            ids
+        }
+    };
+    Some(ParsedVersion { core: parts, pre })
+}
+
 /// Parse "v1.2.3" / "1.2" / "1.2.3-beta" into comparable parts.
 /// A pre-release suffix sorts before the plain release.
 pub fn parse_version(s: &str) -> Option<(Vec<u64>, bool)> {
-    let s = s.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (s, false),
-    };
-    let mut parts = Vec::new();
-    for p in core.split('.') {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+    let parsed = parse_version_full(s)?;
+    Some((parsed.core, !parsed.pre.is_empty()))
+}
+
+/// Semver pre-release order: numeric identifiers compare
+/// numerically and sort before alphanumeric ones; a shorter list
+/// sorts first when it is a prefix of the longer. The old
+/// bool-only compare called alpha and beta equal, so a beta cut
+/// after an alpha was never offered as newer.
+fn pre_cmp(a: &[String], b: &[String]) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x == y {
+            continue;
         }
-        parts.push(p.parse::<u64>().ok()?);
+        let x_num = x.bytes().all(|c| c.is_ascii_digit());
+        let y_num = y.bytes().all(|c| c.is_ascii_digit());
+        let ord = match (x_num, y_num) {
+            (true, true) => {
+                // Numeric compare without overflow, any length.
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    Some((parts, pre))
+    a.len().cmp(&b.len())
 }
 
 pub fn version_cmp(a: &str, b: &str) -> Option<Ordering> {
-    let (mut pa, prea) = parse_version(a)?;
-    let (mut pb, preb) = parse_version(b)?;
-    let n = pa.len().max(pb.len());
-    pa.resize(n, 0);
-    pb.resize(n, 0);
-    Some(match pa.cmp(&pb) {
-        Ordering::Equal => match (prea, preb) {
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            _ => Ordering::Equal,
-        },
+    let mut pa = parse_version_full(a)?;
+    let mut pb = parse_version_full(b)?;
+    let n = pa.core.len().max(pb.core.len());
+    pa.core.resize(n, 0);
+    pb.core.resize(n, 0);
+    Some(match pa.core.cmp(&pb.core) {
+        Ordering::Equal => pre_cmp(&pa.pre, &pb.pre),
         other => other,
     })
 }
@@ -83,9 +166,19 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// A .7z-only release cannot self-install standalone (no archiver is
 /// bundled or called), so it is reported honestly instead of faked.
 pub fn pick_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
-    assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("AetherMode.exe"))
+    // A usable exact exe wins over an earlier same-named entry
+    // with no digest or no size (case-variant duplicates): picking
+    // the first blindly failed the install despite a good asset
+    // sitting beside it. With none usable, the first exact exe is
+    // still reported so the UI can explain why it cannot install.
+    let exact = || {
+        assets
+            .iter()
+            .filter(|a| a.name.eq_ignore_ascii_case("AetherMode.exe"))
+    };
+    exact()
+        .find(|a| a.size > 0 && a.sha256.is_some())
+        .or_else(|| exact().next())
         .cloned()
 }
 
@@ -165,7 +258,11 @@ fn release_page_url_allowed(url: &str, tag: &str) -> bool {
 /// A redirect hop may go to GitHub's asset CDN (signed, opaque
 /// path), stay on the exact API URL, or stay on a bound asset URL
 /// of this repo. A hop to any other github.com path — another
-/// repo's release included — is refused.
+/// repo's release included — is refused. The hop is also bound to
+/// where it came from: the API check may not wander to the CDN
+/// (its body is parsed as release JSON), an asset download may
+/// not wander to the API, and a github.com asset hop must keep
+/// the exact tag it started from, not just any tag of this repo.
 fn redirect_allowed(current: &str, next: &str) -> bool {
     if next == current {
         return update_url_allowed(next);
@@ -174,19 +271,33 @@ fn redirect_allowed(current: &str, next: &str) -> bool {
         return false;
     };
     let host = rest.split('/').next().unwrap_or("");
+    let current_is_api = current == RELEASES_API;
     match host {
         "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
-            update_url_allowed(next)
+            !current_is_api && update_url_allowed(next)
         }
-        "api.github.com" => next == RELEASES_API,
-        "github.com" => url_segments(next, "github.com").is_some_and(|segments| {
-            segments.len() == 6
-                && segments[0].eq_ignore_ascii_case("iK4w4")
-                && segments[1].eq_ignore_ascii_case("AetherMode")
-                && segments[2] == "releases"
-                && segments[3] == "download"
-                && segments[5].eq_ignore_ascii_case("AetherMode.exe")
-        }),
+        "api.github.com" => current_is_api && next == RELEASES_API,
+        "github.com" => {
+            if current_is_api {
+                return false;
+            }
+            // Tag of the asset URL we are leaving, when it has one
+            // (a CDN hop back to github.com has none to bind to,
+            // so any tag of this repo's bound asset path is the
+            // best check available there; the digest still gates).
+            let current_tag = url_segments(current, "github.com")
+                .filter(|seg| seg.len() == 6)
+                .map(|seg| seg[4].to_string());
+            url_segments(next, "github.com").is_some_and(|segments| {
+                segments.len() == 6
+                    && segments[0].eq_ignore_ascii_case("iK4w4")
+                    && segments[1].eq_ignore_ascii_case("AetherMode")
+                    && segments[2] == "releases"
+                    && segments[3] == "download"
+                    && current_tag.as_deref().is_none_or(|tag| segments[4] == tag)
+                    && segments[5].eq_ignore_ascii_case("AetherMode.exe")
+            })
+        }
         _ => false,
     }
 }
@@ -197,21 +308,46 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
     if v.get("draft").and_then(|d| d.as_bool()) == Some(true) {
         return Err("latest release is a draft".into());
     }
+    // /releases/latest already excludes pre-releases; if one ever
+    // arrives here it is not the stable update this app installs.
+    if v.get("prerelease").and_then(|d| d.as_bool()) == Some(true) {
+        return Err("latest release is a pre-release".into());
+    }
     let tag = v
         .get("tag_name")
         .and_then(|t| t.as_str())
         .ok_or("release has no version tag")?;
-    if parse_version(tag).is_none() {
-        return Err(format!("release tag '{tag}' is not a version"));
+    // No surrounding whitespace, no controls, bounded length: the
+    // tag becomes the stored version, the banner text and the
+    // pending-marker line, and a padded tag used to parse yet
+    // never match its own asset URL. The tag itself is not echoed
+    // into the error, so a crafted one cannot inject log lines.
+    if tag != tag.trim() || tag.len() > 64 || parse_version(tag).is_none() {
+        return Err("release tag is not a version".into());
     }
-    let notes = v
+    // Notes are rendered as UI text: strip C0 controls (except
+    // newline/tab) and bidi overrides that could spoof the card,
+    // then cap. A cap that lands mid-line backs up to the last
+    // newline so it cannot slice a **bold** marker in half and
+    // leave raw markup on screen.
+    let mut notes: String = v
         .get("body")
         .and_then(|b| b.as_str())
         .unwrap_or("")
         .trim()
         .chars()
-        .take(12000)
-        .collect::<String>();
+        .filter(|c| {
+            !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                && (!c.is_control() || matches!(c, '\n' | '\t'))
+        })
+        .take(12001)
+        .collect();
+    if notes.chars().count() > 12000 {
+        notes = notes.chars().take(12000).collect();
+        if let Some(cut) = notes.rfind('\n') {
+            notes.truncate(cut);
+        }
+    }
     let mut assets = Vec::new();
     if let Some(list) = v.get("assets").and_then(|a| a.as_array()) {
         for a in list {
@@ -221,7 +357,11 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             ) else {
                 continue;
             };
-            if !release_asset_url_allowed(url, tag) {
+            // Only the exact exe is ever kept: storing every
+            // asset cloned unbounded names/URLs from the payload
+            // for files this app would never install.
+            if !name.eq_ignore_ascii_case("AetherMode.exe") || !release_asset_url_allowed(url, tag)
+            {
                 continue;
             }
             let sha256 = a
@@ -289,6 +429,12 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
     // Char before the current position, for the emphasis boundary
     // rule below: a mark inside a word is literal text.
     let mut prev: Option<char> = None;
+    // Once a link scan finds no "](" (or no ")" after it) in the
+    // remaining text, no later "[" can form a link either: rest
+    // only shrinks. Without this, notes full of unclosed "["
+    // rescanned to the end per bracket (quadratic: 14 ms at the
+    // 12k notes cap, x4 per doubling).
+    let mut link_dead = false;
     while !rest.is_empty() {
         let mut consumed = false;
         if let Some(after) = rest.strip_prefix("**") {
@@ -327,14 +473,18 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
                 rest = &after[end + 1..];
                 consumed = true;
             }
-        } else if rest.starts_with('[') {
-            if let Some(close) = rest.find("](") {
-                if let Some(end) = rest[close + 2..].find(')') {
-                    prev = rest[1..close].chars().last();
-                    plain.push_str(&rest[1..close]);
-                    rest = &rest[close + 2 + end + 1..];
-                    consumed = true;
-                }
+        } else if rest.starts_with('[') && !link_dead {
+            match rest.find("](") {
+                Some(close) => match rest[close + 2..].find(')') {
+                    Some(end) => {
+                        prev = rest[1..close].chars().last();
+                        plain.push_str(&rest[1..close]);
+                        rest = &rest[close + 2 + end + 1..];
+                        consumed = true;
+                    }
+                    None => link_dead = true,
+                },
+                None => link_dead = true,
             }
         } else if rest.starts_with('*') || rest.starts_with('_') {
             let mark = rest.chars().next().unwrap();
@@ -388,9 +538,14 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
 /// dropped. Heading text is plain (markup stripped).
 pub fn parse_notes(notes: &str) -> Vec<NoteBlock> {
     let mut blocks: Vec<NoteBlock> = Vec::new();
+    // A blank line (or rule) ends the block above: the old parser
+    // dropped blanks outright, so a plain paragraph after a blank
+    // line was glued onto the bullet above it as a "continuation".
+    let mut separated = true;
     for raw in notes.lines() {
         let line = raw.trim();
         if line.is_empty() || line == "---" || line == "***" || line.starts_with("<!--") {
+            separated = true;
             continue;
         }
         let plain_of = |t: &str| {
@@ -401,21 +556,61 @@ pub fn parse_notes(notes: &str) -> Vec<NoteBlock> {
                 .trim()
                 .to_string()
         };
-        if let Some(t) = line.strip_prefix("### ") {
-            blocks.push(NoteBlock::Section(plain_of(t)));
-        } else if let Some(t) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
-            blocks.push(NoteBlock::Heading(plain_of(t)));
-        } else if let Some(t) = line
+        // ATX headings of any level: "#### x" used to fall through
+        // to a paragraph with its hashes on screen.
+        let hashes = line.bytes().take_while(|b| *b == b'#').count();
+        let heading = if (1..=6).contains(&hashes) {
+            line[hashes..].strip_prefix(' ').map(|t| (hashes, t.trim()))
+        } else {
+            None
+        };
+        // "- [ ] task" / "- [x] task": the checkbox is markup.
+        let bullet_text = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("+ "))
-        {
-            blocks.push(NoteBlock::Bullet(parse_note_spans(t.trim())));
-        } else if let Some(last) = blocks.last_mut() {
-            // Continuation of the block above (wrapped bullet/para).
-            let extra = parse_note_spans(line);
-            match last {
-                NoteBlock::Bullet(spans) | NoteBlock::Para(spans) => {
+            .map(|t| {
+                let t = t.trim();
+                t.strip_prefix("[ ] ")
+                    .or_else(|| t.strip_prefix("[x] "))
+                    .or_else(|| t.strip_prefix("[X] "))
+                    .unwrap_or(t)
+            });
+        // "1. item" / "2) item" ordered lists are bullets too;
+        // before, they merged into the block above as prose.
+        let ordered_text = {
+            let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if (1..=3).contains(&digits) {
+                line[digits..]
+                    .strip_prefix(". ")
+                    .or_else(|| line[digits..].strip_prefix(") "))
+                    .map(str::trim)
+            } else {
+                None
+            }
+        };
+        if let Some((level, t)) = heading {
+            if level <= 2 {
+                blocks.push(NoteBlock::Heading(plain_of(t)));
+            } else {
+                blocks.push(NoteBlock::Section(plain_of(t)));
+            }
+        } else if let Some(t) = bullet_text.or(ordered_text) {
+            blocks.push(NoteBlock::Bullet(parse_note_spans(t)));
+        } else {
+            // Blockquote marker is markup, not text, and a quote
+            // is its own block, never a bullet continuation.
+            let (text, is_quote) = match line.strip_prefix("> ") {
+                Some(t) => (t, true),
+                None => (line, false),
+            };
+            let extra = parse_note_spans(text);
+            match blocks.last_mut() {
+                // Continuation of the block above (wrapped
+                // bullet/para) only with no blank line between.
+                Some(NoteBlock::Bullet(spans) | NoteBlock::Para(spans))
+                    if !separated && !is_quote =>
+                {
                     spans.push(NoteSpan {
                         text: " ".into(),
                         bold: false,
@@ -425,9 +620,8 @@ pub fn parse_notes(notes: &str) -> Vec<NoteBlock> {
                 }
                 _ => blocks.push(NoteBlock::Para(extra)),
             }
-        } else {
-            blocks.push(NoteBlock::Para(parse_note_spans(line)));
         }
+        separated = false;
     }
     blocks
 }
@@ -577,7 +771,11 @@ pub fn verify_download(bytes: &[u8], asset: &ReleaseAsset) -> Result<(), String>
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("download is not a Windows exe".into());
     }
-    if sha256_hex(bytes) != *want {
+    // Case-insensitive: the pre-download gate accepts any hex
+    // case, so an uppercase digest used to pass that gate, spend
+    // the whole download, then fail here against the lowercase
+    // computed hash.
+    if !sha256_hex(bytes).eq_ignore_ascii_case(want) {
         return Err("download SHA-256 does not match the release digest".into());
     }
     Ok(())
@@ -590,7 +788,11 @@ pub fn read_small_text(path: &Path, cap: usize) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+    // Saturating: cap == usize::MAX used to overflow the +1
+    // (panic in debug, wrap to take(0) in release).
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() > cap {
         return None;
     }
@@ -659,9 +861,19 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
         return Err(format!("could not move current exe aside: {e}"));
     }
     match std::fs::rename(new_exe, exe).or_else(|_| {
-        std::fs::copy(new_exe, exe)
-            .map(|_| ())
-            .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
+        // Cross-volume fallback: copy, then flush the copy to
+        // disk before the pending marker is written. A plain copy
+        // can sit in cache while the synced marker is durable, so
+        // a power cut left a truncated exe the rollback attempts
+        // could never run from (the loader fails before our code).
+        std::fs::copy(new_exe, exe).and_then(|_| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(exe)
+                .and_then(|f| f.sync_all())
+        })?;
+        let _ = std::fs::remove_file(new_exe);
+        Ok::<(), std::io::Error>(())
     }) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -739,14 +951,59 @@ fn cleanup_stale_staged_updates_at(
     now: std::time::SystemTime,
     min_age: std::time::Duration,
 ) {
+    let own_pid = std::process::id() as u64;
+    let aged = |meta: &std::fs::Metadata| {
+        meta.modified()
+            .is_ok_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age >= min_age))
+    };
+    // Marker temp files: write_atomic publishes through
+    // `<marker>.tmp-<pid>-<n>` beside the exe, and a crash or
+    // power cut mid-write leaves one behind. The platform sweep's
+    // known-name list does not cover the update markers, so they
+    // piled up beside the exe forever. Same age/pid rules as the
+    // staged exes; the scan is capped so a huge exe folder cannot
+    // stall the first frame.
+    if let (Some(parent), Some(exe_name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str()))
+    {
+        let prefixes = [
+            format!("{exe_name}.old.marker.tmp-"),
+            format!("{exe_name}.update-pending.tmp-"),
+        ];
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten().take(8192) {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(rest) = prefixes.iter().find_map(|pre| name.strip_prefix(pre)) else {
+                    continue;
+                };
+                let Some((pid_s, n_s)) = rest.split_once('-') else {
+                    continue;
+                };
+                let (Ok(pid), Ok(_n)) = (pid_s.parse::<u64>(), n_s.parse::<u64>()) else {
+                    continue;
+                };
+                if pid == own_pid {
+                    continue;
+                }
+                if entry.metadata().is_ok_and(|meta| aged(&meta)) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     let Some(dir) = exe.parent().map(|p| p.join("AetherMode-update")) else {
         return;
     };
+    // A symlink/junction at the staging folder points the sweep
+    // at some other folder's files: never follow it. (The install
+    // path refuses it too; see download_and_install_progress.)
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
-    let own_pid = std::process::id() as u64;
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(4096) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -777,10 +1034,7 @@ fn cleanup_stale_staged_updates_at(
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if !now.duration_since(mtime).is_ok_and(|age| age >= min_age) {
+        if !aged(&meta) {
             continue;
         }
         let _ = std::fs::remove_file(entry.path());
@@ -827,6 +1081,10 @@ fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
         return None;
     }
     let version = lines.next()?.trim().to_string();
+    // A marker naming no real version is garbled, not a pending
+    // update to count attempts against: route it through the
+    // corrupt-marker rollback instead.
+    parse_version(&version)?;
     let attempts = lines.next()?.trim().parse::<u32>().ok()?;
     let confirmed = lines.next().is_some_and(|l| l.trim() == "confirmed");
     Some((version, attempts, confirmed))
@@ -838,9 +1096,28 @@ fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
 /// exactly this behind, and it must not be mistaken for "no marker":
 /// that would silently disable the rollback safety net.
 fn pending_marker_is_ours(exe: &Path) -> bool {
-    read_small_text(&pending_marker_path(exe), 1024)
-        .and_then(|text| text.lines().next().map(|l| l.trim().to_string()))
-        .is_some_and(|first| first == "aethermode update pending")
+    // Read only the first bytes, as bytes: a marker padded past
+    // the 1024 cap or carrying invalid UTF-8 after our first line
+    // used to read as "not ours", silently disabling rollback
+    // while cleanup deleted the .old copy it would roll back to.
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(pending_marker_path(exe)) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(256).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let buf = buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf);
+    let first_line = buf.split(|b| *b == b'\n').next().unwrap_or(&[]);
+    // A first line longer than the window cannot be our prefix.
+    (buf.len() < 256 || buf.contains(&b'\n'))
+        && first_line
+            .iter()
+            .map(|b| *b as char)
+            .collect::<String>()
+            .trim()
+            == "aethermode update pending"
 }
 
 /// Called once per launch before the UI starts. Returns true when
@@ -1016,6 +1293,18 @@ pub fn check_latest() -> Result<Release, String> {
     parse_release_json(&text)
 }
 
+/// Read at most `cap + 1` bytes, so an oversized file is a size
+/// mismatch for verify_download, not an unbounded allocation.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 /// Download + verify + install, reporting real phases: bytes downloaded over the asset size,
 /// then verifying, then installing. The UI shows these instead of a
 /// dead "Downloading..." label with no end in sight.
@@ -1026,6 +1315,17 @@ pub fn download_and_install_progress(
     let asset = release.asset.as_ref().ok_or(
         "this release has no AetherMode.exe asset to install; use View release to download it by hand",
     )?;
+    // Defense in depth: the UI only offers newer releases, but
+    // the installer itself must never install the same or an
+    // older version over this copy (a stale Release held across
+    // a manual reinstall, or a caller bug, would downgrade).
+    if !is_newer(&release.version, crate::core::APP_VERSION) {
+        return Err(format!(
+            "release {} is not newer than this copy ({}); nothing was downloaded",
+            release.version,
+            crate::core::APP_VERSION
+        ));
+    }
     // Fail before any bytes move: an asset URL outside this
     // repo's release download for this version, a missing digest
     // or an implausible size is knowable from the release data,
@@ -1038,7 +1338,11 @@ pub fn download_and_install_progress(
                 .into(),
         );
     }
-    if asset.sha256.as_deref().is_none_or(|d| d.len() != 64) {
+    if asset
+        .sha256
+        .as_deref()
+        .is_none_or(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err(
             "this release asset carries no SHA-256 digest, so it cannot be installed safely; use View release to download it by hand"
                 .into(),
@@ -1062,36 +1366,69 @@ pub fn download_and_install_progress(
         .parent()
         .ok_or("own exe has no folder")?
         .join("AetherMode-update");
+    // A symlink/junction at the staging folder would stage the
+    // exe into some other folder (and the cleanup sweep would
+    // follow it too): refuse it instead of creating through it.
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "update folder {} is a link, not a folder; remove it, then retry. Nothing was changed",
+            dir.display()
+        ));
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("update folder: {e}"))?;
-    // Unique staging name, created exclusively: a pre-planted file or
-    // junction at a predictable path is never written through.
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "update folder {} is a link, not a folder; remove it, then retry. Nothing was changed",
+            dir.display()
+        ));
+    }
+    // Unique staging name, created exclusively: a pre-planted file
+    // at a predictable path is never written through. Retry the
+    // next counter value on a collision — a leftover staged file
+    // from a crashed copy whose pid was reused used to fail the
+    // whole install on the first click.
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let staged = dir.join(format!(
-        "AetherMode-new-{}-{}.exe",
-        std::process::id(),
-        STAGE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-    ));
-    let write_staged = (|| -> Result<(), String> {
-        let mut file = std::fs::OpenOptions::new()
+    let mut staged = PathBuf::new();
+    let mut write_staged: Result<(), String> = Err("write update: no staging name".into());
+    for _ in 0..64 {
+        staged = dir.join(format!(
+            "AetherMode-new-{}-{}.exe",
+            std::process::id(),
+            STAGE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)
-            .map_err(|e| format!("write update: {e}"))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("write update: {e}"))
-    })();
+        {
+            Ok(mut file) => {
+                write_staged = file
+                    .write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("write update: {e}"));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                write_staged = Err(format!("write update: {e}"));
+                break;
+            }
+        }
+    }
     if let Err(e) = write_staged {
         let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_dir(&dir);
         return Err(e);
     }
     // Re-verify the staged file from disk, not just the bytes in
     // memory, so what gets installed is what was checked. Every
     // failure from here removes the staged file: a failed install
     // must not leave a multi-MB exe beside the user's exe.
-    let staged_bytes = match std::fs::read(&staged) {
+    // Capped read: fs::read of a staged file swapped or grown
+    // after the write was an unbounded allocation.
+    let staged_bytes = match read_capped(&staged, asset.size) {
         Ok(bytes) => bytes,
         Err(e) => {
             let _ = std::fs::remove_file(&staged);
@@ -1133,9 +1470,11 @@ fn install_staged_update(
         }
         Ok(exe.to_path_buf())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(staged);
-    }
+    // Always: on the rename path the staged name is already gone,
+    // on the cross-volume copy path a leftover staged exe (its
+    // removal there is best-effort) must not sit beside the exe
+    // until the hour-old sweep.
+    let _ = std::fs::remove_file(staged);
     let _ = std::fs::remove_dir(dir);
     result
 }
@@ -1148,7 +1487,15 @@ fn install_staged_update(
 /// `redirect_allowed` before any request is made.
 pub fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
     let location = location.trim();
-    if location.is_empty() || location.contains("..") {
+    // Fragment, backslash and controls have no place in a redirect
+    // target: a fragment would be sent to the server as part of
+    // the signed CDN path, and a backslash is a path separator to
+    // Windows URL handling but not to the segment checks.
+    if location.is_empty()
+        || location.contains("..")
+        || location.contains(['#', '\\'])
+        || location.chars().any(|c| c.is_control())
+    {
         return None;
     }
     if let Some(rest) = location.strip_prefix("https://") {
@@ -1275,14 +1622,19 @@ fn https_get(
                 }
                 let mut status: u32 = 0;
                 let mut len = 4u32;
-                WinHttpQueryHeaders(
+                if WinHttpQueryHeaders(
                     request,
                     WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     std::ptr::null(),
                     &mut status as *mut u32 as *mut std::ffi::c_void,
                     &mut len,
                     std::ptr::null_mut(),
-                );
+                ) == 0
+                {
+                    // A failed status query used to read as
+                    // "HTTP 0", hiding the real failure.
+                    return Err("GitHub answer could not be read".into());
+                }
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
                     // Read the Location header, if any.
                     let mut loc_len = 0u32;
@@ -1294,6 +1646,13 @@ fn https_get(
                         &mut loc_len,
                         std::ptr::null_mut(),
                     );
+                    // Cap before allocating: loc_len comes from
+                    // the server, and a huge Location header was
+                    // an unbounded allocation. Real signed CDN
+                    // URLs are far under 16 KiB.
+                    if loc_len > 16 * 1024 {
+                        return Err("update redirect refused".into());
+                    }
                     let mut buf = vec![0u16; (loc_len as usize / 2).max(1)];
                     let mut got = loc_len;
                     let ok = WinHttpQueryHeaders(
@@ -1315,6 +1674,11 @@ fn https_get(
                 if status == 404 {
                     return Err("no GitHub release found yet".into());
                 }
+                if status == 403 || status == 429 {
+                    return Err(format!(
+                        "GitHub answered HTTP {status} (rate limit or refused); try again later"
+                    ));
+                }
                 if !(200..300).contains(&status) {
                     return Err(format!("GitHub answered HTTP {status}"));
                 }
@@ -1326,6 +1690,9 @@ fn https_get(
                 // very slow link.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
                 loop {
+                    if std::time::Instant::now() > deadline {
+                        return Err("download timed out".into());
+                    }
                     let mut read: u32 = 0;
                     if WinHttpReadData(
                         request,
@@ -1339,14 +1706,13 @@ fn https_get(
                     if read == 0 {
                         break;
                     }
-                    if std::time::Instant::now() > deadline {
-                        return Err("download timed out".into());
-                    }
                     out.extend_from_slice(&buf[..read as usize]);
-                    progress(out.len() as u64, expected_total);
+                    // Cap before progress: the UI must never be
+                    // told more bytes arrived than the asset has.
                     if out.len() > max_bytes {
                         return Err("download larger than allowed".into());
                     }
+                    progress(out.len() as u64, expected_total);
                 }
                 Ok(Ok(out))
             })();
@@ -1452,6 +1818,19 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn verify_download_accepts_uppercase_digest() {
+        let bytes = b"MZ fake exe bytes";
+        let asset = ReleaseAsset {
+            name: "AetherMode.exe".into(),
+            url: "https://github.com/iK4w4/AetherMode/releases/download/v9.9.9/AetherMode.exe"
+                .into(),
+            size: bytes.len() as u64,
+            sha256: Some(sha256_hex(bytes).to_ascii_uppercase()),
+        };
+        assert!(verify_download(bytes, &asset).is_ok());
     }
 
     #[test]
@@ -1673,6 +2052,78 @@ mod tests {
         // Unclosed or space-flanked marks stay literal.
         assert_eq!(joined("a *never closed"), "a *never closed");
         assert_eq!(joined("a * not italic * b"), "a * not italic * b");
+    }
+
+    #[test]
+    fn notes_unclosed_brackets_stay_literal_and_links_still_parse() {
+        let joined = |s: &str| {
+            parse_note_spans(s)
+                .into_iter()
+                .map(|sp| sp.text)
+                .collect::<String>()
+        };
+        // Unclosed link openers are literal text, however many: the
+        // dead-link shortcut must not eat or alter them.
+        assert_eq!(joined(&"[x".repeat(6000)), "[x".repeat(6000));
+        assert_eq!(joined(&"[a](".repeat(3000)), "[a](".repeat(3000));
+        // A real link before the unclosed tail still parses.
+        assert_eq!(joined("[a](https://x) [b [c"), "a [b [c");
+        // Existing greedy shape kept: the first "](" wins.
+        assert_eq!(joined("[b [a](https://x)"), "b [a");
+    }
+
+    #[test]
+    fn notes_and_version_parsers_never_panic_on_token_soup() {
+        // Deterministic fuzz-ish probe: seeded token soup through
+        // every notes/version entry point.
+        let tokens = [
+            "[",
+            "]",
+            "(",
+            ")",
+            "*",
+            "**",
+            "`",
+            "_",
+            "- ",
+            "# ",
+            "1. ",
+            "> ",
+            "[ ] ",
+            "<!--",
+            "v",
+            "V",
+            ".",
+            "-",
+            "+",
+            "alpha",
+            "1",
+            "999999999999",
+            "\u{202e}",
+            "\u{feff}",
+            "é",
+            "\u{0}",
+            "a b",
+            "snake_case",
+        ];
+        let mut state = 0x0123_4567_89ab_cdef_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let mut text = String::new();
+            for _ in 0..(next() % 40) {
+                text.push_str(tokens[(next() as usize) % tokens.len()]);
+            }
+            let _ = parse_notes(&text);
+            let _ = parse_note_spans(&text);
+            let _ = parse_version(&text);
+            let _ = version_cmp(&text, "0.3.5");
+            let _ = parse_release_json(&text);
+        }
     }
 
     #[test]
@@ -2068,5 +2519,288 @@ mod tests {
         cleanup_old_exe_at(&exe);
         assert!(old_marker_path(&exe).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn version_order_is_semver_not_bool() {
+        // Pre-release identifiers order among themselves.
+        assert!(is_newer("0.3.6-beta", "0.3.6-alpha"));
+        assert!(is_newer("0.3.6-alpha.1", "0.3.6-alpha"));
+        assert!(is_newer("0.3.6-alpha.beta", "0.3.6-alpha.1"));
+        assert!(is_newer("0.3.6-beta.11", "0.3.6-beta.2"));
+        assert!(is_newer("0.3.6", "0.3.6-rc.1"));
+        // Build metadata is ignored, not a parse failure.
+        assert_eq!(version_cmp("0.3.6+build5", "0.3.6"), Some(Ordering::Equal));
+        assert!(is_newer("v0.3.7+build", "0.3.6"));
+        // Malformed tags never parse: double v, empty pre-release,
+        // empty build, huge core, overflowing component.
+        for bad in [
+            "vv0.3.6",
+            "0.3.6-",
+            "0.3.6+",
+            "0.3.6-alpha..1",
+            "1.2.3.4.5.6.7",
+            "9999999999.0.0",
+            "0.3.6-alpha_beta",
+        ] {
+            assert!(parse_version(bad).is_none(), "{bad}");
+            assert!(!is_newer(bad, "0.3.5"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn release_json_rejects_prerelease_and_padded_tag() {
+        let pre = r#"{"tag_name":"v9.9.9","prerelease":true,"body":"x","assets":[]}"#;
+        assert!(parse_release_json(pre).is_err());
+        let padded = r#"{"tag_name":" v9.9.9 ","body":"x","assets":[]}"#;
+        assert!(parse_release_json(padded).is_err());
+        let double_v = r#"{"tag_name":"vv9.9.9","body":"x","assets":[]}"#;
+        assert!(parse_release_json(double_v).is_err());
+        // Bidi/control spoofing in notes is stripped before render.
+        let spoof = "{\"tag_name\":\"v9.9.9\",\"body\":\"safe\\u202eevil\\u0007\",\"assets\":[]}";
+        let r = parse_release_json(spoof).unwrap();
+        assert_eq!(r.notes, "safeevil");
+        // A cap landing mid-line backs up to the last newline, so
+        // no sliced ** marker is left on screen.
+        let body = format!("{}\n**{}", "x".repeat(11990), "y".repeat(100));
+        let text = format!(r#"{{"tag_name":"v9.9.9","body":{body:?},"assets":[]}}"#);
+        let r = parse_release_json(&text).unwrap();
+        assert_eq!(r.notes.chars().count(), 11990);
+        assert!(!r.notes.contains("**"));
+    }
+
+    #[test]
+    fn pick_asset_skips_unusable_duplicate() {
+        let mk = |name: &str, size: u64, sha: Option<String>| ReleaseAsset {
+            name: name.into(),
+            url: "https://github.com/iK4w4/AetherMode/releases/download/v9.9.9/AetherMode.exe"
+                .into(),
+            size,
+            sha256: sha,
+        };
+        let assets = vec![
+            mk("AETHERMODE.EXE", 0, None),
+            mk("AetherMode.exe", 10, Some("a".repeat(64))),
+        ];
+        let picked = pick_asset(&assets).unwrap();
+        assert_eq!(picked.size, 10);
+        assert!(picked.sha256.is_some());
+    }
+
+    #[test]
+    fn redirect_is_bound_to_origin_and_tag() {
+        let asset = "https://github.com/iK4w4/AetherMode/releases/download/v0.3.6/AetherMode.exe";
+        // API check cannot wander to the CDN or github.com.
+        assert!(!redirect_allowed(
+            RELEASES_API,
+            "https://objects.githubusercontent.com/abc"
+        ));
+        assert!(!redirect_allowed(RELEASES_API, asset));
+        // Asset download cannot wander to the API.
+        assert!(!redirect_allowed(asset, RELEASES_API));
+        // Same repo, different tag: refused from a bound asset URL.
+        assert!(!redirect_allowed(
+            asset,
+            "https://github.com/iK4w4/AetherMode/releases/download/v9.9.9/AetherMode.exe"
+        ));
+        assert!(redirect_allowed(asset, asset));
+        assert!(redirect_allowed(
+            asset,
+            "https://release-assets.githubusercontent.com/abc?sig=1"
+        ));
+        // Fragment / backslash / control in a Location: refused.
+        for bad in [
+            "https://objects.githubusercontent.com/a#frag",
+            "https://objects.githubusercontent.com\\@evil.invalid/",
+            "/iK4w4/AetherMode/releases/download/v0.3.6/AetherMode.exe#x",
+        ] {
+            assert!(resolve_redirect_url(asset, bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn notes_blank_line_separates_and_lists_parse() {
+        let notes = "### Added\n\n- first bullet\n  wrapped\n\nA separate paragraph.\n\n#### Details\n\n1. one\n2. two\n- [ ] todo item\n> quoted line\n";
+        let blocks = parse_notes(notes);
+        assert_eq!(blocks[0], NoteBlock::Section("Added".into()));
+        let NoteBlock::Bullet(spans) = &blocks[1] else {
+            panic!("bullet")
+        };
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "first bullet wrapped");
+        // Paragraph after a blank line is its own block, not glued
+        // onto the bullet above.
+        let NoteBlock::Para(spans) = &blocks[2] else {
+            panic!("para, got {:?}", blocks[2])
+        };
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "A separate paragraph.");
+        assert_eq!(blocks[3], NoteBlock::Section("Details".into()));
+        for (i, want) in [(4, "one"), (5, "two"), (6, "todo item")] {
+            let NoteBlock::Bullet(spans) = &blocks[i] else {
+                panic!("bullet {i}: {:?}", blocks[i])
+            };
+            let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(joined, want);
+        }
+        let NoteBlock::Para(spans) = &blocks[7] else {
+            panic!("quote para")
+        };
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "quoted line");
+    }
+
+    #[test]
+    fn sha256_padding_boundaries() {
+        // Known vectors at every padding edge (55/56/63/64/65,
+        // 119/120/127/128) plus a multi-block input.
+        for (n, want) in [
+            (
+                55,
+                "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+            ),
+            (
+                56,
+                "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+            ),
+            (
+                63,
+                "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+            ),
+            (
+                64,
+                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            ),
+            (
+                65,
+                "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0",
+            ),
+            (
+                119,
+                "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb",
+            ),
+            (
+                120,
+                "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c",
+            ),
+            (
+                128,
+                "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e",
+            ),
+            (
+                1000,
+                "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3",
+            ),
+        ] {
+            assert_eq!(sha256_hex(&vec![b'a'; n]), want, "len {n}");
+        }
+    }
+
+    #[test]
+    fn oversized_or_garbled_pending_marker_still_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("aethermode-big-pend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
+        // Our first line, then padding past the 1024 read cap:
+        // still ours, still rolls back.
+        let mut marker = b"aethermode update pending\n0.3.6\n0\n".to_vec();
+        marker.extend(vec![b'x'; 4096]);
+        std::fs::write(pending_marker_path(&exe), &marker).unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        // Garbled version line routes through corrupt rollback too.
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethermode update").unwrap();
+        std::fs::write(
+            pending_marker_path(&exe),
+            b"aethermode update pending\nnot-a-version\n0\n",
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_small_text_cap_never_overflows() {
+        let dir = std::env::temp_dir().join(format!("aethermode-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("marker");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(read_small_text(&file, usize::MAX).as_deref(), Some("hello"));
+        assert_eq!(read_small_text(&file, 5).as_deref(), Some("hello"));
+        assert!(read_small_text(&file, 4).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stale_sweep_never_follows_staging_symlink_and_clears_marker_temps() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-sweep-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        // Staging folder is a symlink to a folder holding an aged
+        // staged-pattern file: the sweep must not delete through it.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let victim = elsewhere.join("AetherMode-new-999999-0.exe");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("AetherMode-update")).unwrap();
+        // Aged marker temp from a dead pid goes; our own pid's stays.
+        let dead_tmp = dir.join("AetherMode.exe.update-pending.tmp-999999-0");
+        let own_tmp = dir.join(format!(
+            "AetherMode.exe.old.marker.tmp-{}-0",
+            std::process::id()
+        ));
+        std::fs::write(&dead_tmp, b"x").unwrap();
+        std::fs::write(&own_tmp, b"x").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600);
+        cleanup_stale_staged_updates_at(
+            &exe,
+            later,
+            std::time::Duration::from_secs(STAGED_UPDATE_MIN_AGE_SECS),
+        );
+        assert!(victim.exists());
+        assert!(!dead_tmp.exists());
+        assert!(own_tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_refuses_not_newer_and_bad_digest_before_download() {
+        // Same/older version and a non-hex digest are refused from
+        // the release data alone — no network is touched, which is
+        // what makes this testable off Windows.
+        let mk = |version: &str, sha: &str| {
+            Release {
+            version: version.into(),
+            notes: String::new(),
+            html_url: RELEASES_PAGE.into(),
+            asset: Some(ReleaseAsset {
+                name: "AetherMode.exe".into(),
+                url: format!(
+                    "https://github.com/iK4w4/AetherMode/releases/download/v{version}/AetherMode.exe"
+                ),
+                size: 1024,
+                sha256: Some(sha.into()),
+            }),
+        }
+        };
+        let err = download_and_install_progress(
+            &mk(crate::core::APP_VERSION, &"a".repeat(64)),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("not newer"), "{err}");
+        let err =
+            download_and_install_progress(&mk("99.0.0", &"z".repeat(64)), &mut |_| {}).unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
     }
 }
