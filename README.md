@@ -77,17 +77,21 @@ A desktop has no battery or lid, so those settings are never touched.
 
 ## Screenshots
 
+![Dashboard, light theme](screenshots/dashboard-light.jpg?v=20261230c)
+*Dashboard — Maximum and Efficient mode cards, live load, verified values.*
+
 ![Machine scan, light theme](screenshots/scan-light.jpg?v=20261230c)
-*Machine scan.*
+*Machine scan — hardware, display and battery found on this laptop.*
 
 ![Settings, light theme](screenshots/settings-light.jpg?v=20261230c)
-*Settings.*
+*Settings — presets, display, timers and per-app GPU choices.*
 
 ![Diagnostics, light theme](screenshots/diagnostics-light.jpg?v=20261230c)
-*Diagnostics.*
+*Diagnostics — problems found, with a copyable report.*
 
 ![Dashboard, light theme, alternate view](screenshots/dashboard-light-alt.jpg?v=20261230c)
-*Light theme. System and Dark are in the sidebar too.*
+*Dashboard again — Light theme. System and Dark are in the sidebar too.*
+
 
 ## Good to know
 
