@@ -24,7 +24,7 @@
   <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
 </p>
 
-![Dashboard, light theme](screenshots/dashboard-light.jpg?v=20261230c)
+![Dashboard, light theme](screenshots/dashboard-light.jpg?v=20261230h)
 *Dashboard — Maximum and Efficient mode cards, live load, verified values.*
 
 ## Download
@@ -77,20 +77,17 @@ A desktop has no battery or lid, so those settings are never touched.
 
 ## Screenshots
 
-![Dashboard, light theme](screenshots/dashboard-light.jpg?v=20261230c)
-*Dashboard — Maximum and Efficient mode cards, live load, verified values.*
-
-![Machine scan, light theme](screenshots/scan-light.jpg?v=20261230c)
+![Machine scan, light theme](screenshots/scan-light.jpg?v=20261230h)
 *Machine scan — hardware, display and battery found on this laptop.*
 
-![Settings, light theme](screenshots/settings-light.jpg?v=20261230c)
+![Settings, light theme](screenshots/settings-light.jpg?v=20261230h)
 *Settings — presets, display, timers and per-app GPU choices.*
 
-![Diagnostics, light theme](screenshots/diagnostics-light.jpg?v=20261230c)
-*Diagnostics — problems found, with a copyable report.*
+![Live log, light theme](screenshots/log-light.jpg?v=20261230h)
+*Live log — grouped scan, apply and verify steps, every value read back.*
 
-![Dashboard, light theme, alternate view](screenshots/dashboard-light-alt.jpg?v=20261230c)
-*Dashboard again — Light theme. System and Dark are in the sidebar too.*
+![Diagnostics, light theme](screenshots/diagnostics-light.jpg?v=20261230h)
+*Diagnostics — problems found, with a copyable report.*
 
 
 ## Good to know
