@@ -24,7 +24,7 @@
   <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
 </p>
 
-![Dashboard, light theme](screenshots/dashboard-light.jpg?v=20261230)
+![Dashboard, light theme](screenshots/dashboard-light.jpg?v=20261230c)
 *Dashboard — Maximum and Efficient mode cards, live load, verified values.*
 
 ## Download
@@ -77,16 +77,16 @@ A desktop has no battery or lid, so those settings are never touched.
 
 ## Screenshots
 
-![Machine scan, light theme](screenshots/scan-light.jpg?v=20261230)
+![Machine scan, light theme](screenshots/scan-light.jpg?v=20261230c)
 *Machine scan.*
 
-![Settings, light theme](screenshots/settings-light.jpg?v=20261230)
+![Settings, light theme](screenshots/settings-light.jpg?v=20261230c)
 *Settings.*
 
-![Diagnostics, light theme](screenshots/diagnostics-light.jpg?v=20261230)
+![Diagnostics, light theme](screenshots/diagnostics-light.jpg?v=20261230c)
 *Diagnostics.*
 
-![Dashboard, light theme, alternate view](screenshots/dashboard-light-alt.jpg?v=20261230)
+![Dashboard, light theme, alternate view](screenshots/dashboard-light-alt.jpg?v=20261230c)
 *Light theme. System and Dark are in the sidebar too.*
 
 ## Good to know
