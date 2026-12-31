@@ -14,6 +14,209 @@ use std::path::PathBuf;
 /// to %LOCALAPPDATA%\AetherMode instead of failing. The choice is
 /// probed once per process and cached, so config, backups and exports
 /// always agree on one home.
+/// Home choice, pure for tests: an existing fallback config wins
+/// (both-exist rule); otherwise an existing beside-exe config pins
+/// home beside the exe even when that folder is not writable, so a
+/// portable config on read-only media is loaded instead of being
+/// ignored for fallback defaults; writability only decides when no
+/// config exists anywhere yet.
+fn prefer_beside_home(beside_config: bool, fallback_config: bool, beside_writable: bool) -> bool {
+    !fallback_config && (beside_config || beside_writable)
+}
+
+/// Plan deletion fails closed: a candidate may be deleted only
+/// when the active plan was read and is a different plan. An
+/// unreadable active plan (None) is never treated as "not this
+/// one", so a failed read cannot turn into a deletion attempt
+/// against the plan the machine is running.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn plan_delete_allowed(active_guid: Option<&str>, candidate_guid: &str) -> bool {
+    // same_guid trims: a padded snapshot GUID naming the active
+    // plan is the active plan, never a deletable different one.
+    active_guid.is_some_and(|active| !same_guid(active, candidate_guid))
+}
+
+/// PDH rate counters average over the interval since the last
+/// collection. After polling paused (hidden dashboard, sleep), the
+/// first collection is a historical average over the whole gap, not
+/// live load: it only re-primes, and the next fresh-interval
+/// collection publishes the first real value.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pdh_gap_needs_reprime(gap: std::time::Duration) -> bool {
+    gap > std::time::Duration::from_secs(5)
+}
+
+/// Recorded GUIDs for the pre-cleanup snapshot: the surviving pair
+/// plus every duplicate about to be deleted, so a crash between
+/// publishing the snapshot and deleting cannot orphan a duplicate
+/// as an unrecorded plan nothing later touches. Deleted GUIDs are
+/// removed by the post-cleanup rewrite; keeping one whose deletion
+/// already happened is harmless (rollback checks existence).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pre_cleanup_recorded_guids(
+    pair: &[String],
+    delete_candidates: &[String],
+) -> (Vec<String>, usize) {
+    merge_failed_plan_deletes(pair, delete_candidates)
+}
+
+/// How many of the pending duplicate deletions may run in the next
+/// pre-cleanup batch: only as many as fit in the snapshot's
+/// 16-GUID record beside the surviving pair and the failures
+/// already recorded from earlier batches. A duplicate is never
+/// deleted while unrecorded, so a batch that cannot be recorded
+/// whole does not run at all; the caller names the remainder.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pre_cleanup_batch_len(pair_len: usize, failed_len: usize, pending_len: usize) -> usize {
+    pending_len.min(16usize.saturating_sub(pair_len + failed_len))
+}
+
+/// Recorded GUIDs eligible to delete to meet the snapshot's
+/// 16-GUID cap, oldest first: never the plan this apply just
+/// created, and never a plan that cannot be proven different
+/// from the active one (active itself, or active unreadable).
+/// GUIDs not returned stay recorded; if deleting every eligible
+/// one still leaves the record over the cap, the caller aborts
+/// instead of untracking a plan that still exists.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cap_prune_candidates(
+    recorded: &[String],
+    active_guid: Option<&str>,
+    new_guid: &str,
+) -> Vec<String> {
+    recorded
+        .iter()
+        .filter(|guid| !same_guid(guid, new_guid))
+        .filter(|guid| plan_delete_allowed(active_guid, guid))
+        .cloned()
+        .collect()
+}
+
+/// Which registry type a restored GPU string carries: the captured
+/// original's type when an original is present, else the current
+/// value's. Never the OR of both: an original REG_SZ restored over
+/// a current REG_EXPAND_SZ (or the reverse) must keep its own
+/// type, or %VAR% content silently changes meaning.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn restore_expand_type(
+    original_present: bool,
+    original_expand: bool,
+    current_expand: bool,
+) -> bool {
+    if original_present {
+        original_expand
+    } else {
+        current_expand
+    }
+}
+
+/// Registry type for the value a snapshot records, following the
+/// branch gpu_original_to_snapshot took rather than comparing
+/// texts (original and current can hold identical text under
+/// different types): the captured-original branches carry the
+/// original's type, the newer-manual-change branch carries the
+/// current value's type.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn snapshot_expand_type(
+    original: Option<&str>,
+    last_written: Option<&str>,
+    current: Option<&str>,
+    original_expand: bool,
+    current_expand: bool,
+) -> bool {
+    match last_written {
+        Some(written) if gpu_pref_token_matches(written, current) => {
+            // Restore value merges the original token into the
+            // current siblings; with no original present the
+            // result is the current string stripped, so its type
+            // is the current one.
+            restore_expand_type(original.is_some(), original_expand, current_expand)
+        }
+        Some(_) => current_expand,
+        None => restore_expand_type(original.is_some(), original_expand, current_expand),
+    }
+}
+
+/// STORAGE_BUS_TYPE labels. 8 is RAID and 16 is Storage Spaces;
+/// they were swapped, mislabeling both. Kind stays Unknown for
+/// both: neither says whether the media spins.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn storage_bus_label(bus_type: u32, incurs_seek: Option<bool>) -> (StorageKind, String) {
+    match bus_type {
+        17 => (StorageKind::Nvme, "NVMe".to_string()),
+        11 => (
+            match incurs_seek {
+                Some(true) => StorageKind::Hdd,
+                Some(false) => StorageKind::Sata,
+                None => StorageKind::Unknown,
+            },
+            "SATA".to_string(),
+        ),
+        3 => (
+            match incurs_seek {
+                Some(true) => StorageKind::Hdd,
+                Some(false) => StorageKind::Sata,
+                None => StorageKind::Unknown,
+            },
+            "ATA".to_string(),
+        ),
+        7 => (StorageKind::Unknown, "USB".to_string()),
+        10 => (StorageKind::Unknown, "SAS".to_string()),
+        8 => (StorageKind::Unknown, "RAID".to_string()),
+        16 => (StorageKind::Unknown, "Storage Spaces".to_string()),
+        _ => (StorageKind::Unknown, String::new()),
+    }
+}
+
+/// Exactly-two verdict for the mode-plan count: same-named plans
+/// this app must leave alone (unrecorded user plans, protected
+/// built-ins carrying a mode name) explain their share of the
+/// count, so the recorded pair being exact is not a cleanup
+/// failure. An unreadable count stays a failure.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mode_plan_count_ok(
+    maximum_count: Option<usize>,
+    efficient_count: Option<usize>,
+    explained_maximum: usize,
+    explained_efficient: usize,
+) -> bool {
+    maximum_count == Some(1 + explained_maximum) && efficient_count == Some(1 + explained_efficient)
+}
+
+/// A snapshot GPU entry under HKU\<SID> may be restored only when
+/// that SID matches a known user of this session: this process's
+/// user (HKCU owner) or the signed-in interactive user. The known
+/// SIDs are passed explicitly, never derived from the target-hive
+/// list: that list omits HKU exactly when both users are the same
+/// (or the interactive user is unknown), which used to read as
+/// "nobody known" and allow any other user's hive. Only when
+/// BOTH SIDs are unknown is the entry allowed (plausibility was
+/// already validated), so rollback is not stranded by a transient
+/// identification failure on both sides at once.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rollback_hive_allowed(
+    hive: &str,
+    current_sid: Option<&str>,
+    interactive_sid: Option<&str>,
+) -> bool {
+    let Some(sid) = hive.get(4..).filter(|_| {
+        hive.get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HKU\\"))
+    }) else {
+        return true;
+    };
+    let known: Vec<&str> = [current_sid, interactive_sid]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|known| !known.is_empty())
+        .collect();
+    known.is_empty()
+        || known
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(sid.trim()))
+}
+
 fn home_dir() -> PathBuf {
     use std::sync::OnceLock;
     static HOME: OnceLock<PathBuf> = OnceLock::new();
@@ -44,7 +247,8 @@ fn home_dir() -> PathBuf {
                 }
             }
         }
-        if dir_writable(&beside) {
+        let beside_config = beside.join(config_file_name()).is_file();
+        if prefer_beside_home(beside_config, fallback_config, dir_writable(&beside)) {
             return beside;
         }
         if let Some(fallback) = fallback {
@@ -409,7 +613,7 @@ pub fn load_config() -> (Config, Vec<String>) {
                 match copy_synced(&path, &bad) {
                     Ok(_) => {
                         let cfg = Config::default();
-                        match write_atomic(&path, &cfg.to_toml()) {
+                        match cfg.to_toml().and_then(|text| write_atomic(&path, &text)) {
                             Ok(()) => {
                                 notes.push(format!(
                                     "Config was broken ({e}). Backed up to {} and defaults restored.",
@@ -443,7 +647,7 @@ pub fn load_config() -> (Config, Vec<String>) {
             match copy_synced(&path, &bad) {
                 Ok(_) => {
                     let cfg = Config::default();
-                    match write_atomic(&path, &cfg.to_toml()) {
+                    match cfg.to_toml().and_then(|text| write_atomic(&path, &text)) {
                         Ok(()) => notes.push(format!(
                             "Config was not valid text ({e}). Backed up to {} and defaults restored.",
                             bad.display()
@@ -465,7 +669,7 @@ pub fn load_config() -> (Config, Vec<String>) {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = Config::default();
-            match write_atomic(&path, &cfg.to_toml()) {
+            match cfg.to_toml().and_then(|text| write_atomic(&path, &text)) {
                 Ok(()) => {
                     notes.push(format!("Created default config at {}", path.display()));
                     (cfg, notes)
@@ -596,7 +800,7 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
                 bad.display()
             )
         })?;
-        return write_atomic(&path, &cfg.to_toml());
+        return cfg.to_toml().and_then(|text| write_atomic(&path, &text));
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -626,7 +830,7 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
             ));
         }
     }
-    write_atomic(&path, &cfg.to_toml())
+    cfg.to_toml().and_then(|text| write_atomic(&path, &text))
 }
 
 /// Small persisted UI state: last applied mode, theme, open tab.
@@ -1438,16 +1642,23 @@ fn gpu_readback_from_entries(entries: &[(String, String, Option<String>)]) -> Op
 fn validate_scheme_list(schemes: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (guid, name) in schemes {
-        if parse_guid_parts(&guid).is_none_or(|parts| parts == (0, 0, 0, [0; 8])) {
+        // Identity is the parsed GUID, canonicalized once: the
+        // same plan spelled with different case or surrounding
+        // whitespace must collapse as a duplicate (or reject the
+        // list when the names differ), never slip past as two
+        // plans for dedup/rollback decisions.
+        let (d1, d2, d3, d4) = parse_guid_parts(&guid)?;
+        if (d1, d2, d3, d4) == (0, 0, 0, [0; 8]) {
             return None;
         }
-        match out
-            .iter()
-            .find(|(seen, _)| seen.eq_ignore_ascii_case(&guid))
-        {
+        let canonical = format!(
+            "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]
+        );
+        match out.iter().find(|(seen, _)| *seen == canonical) {
             Some((_, seen_name)) if *seen_name != name => return None,
             Some(_) => {}
-            None => out.push((guid, name)),
+            None => out.push((canonical, name)),
         }
     }
     Some(out)
@@ -1486,7 +1697,11 @@ fn decode_reg_value(ty: u32, buf: &[u8]) -> Result<RegVal, u32> {
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        let joined = String::from_utf16_lossy(&u16s);
+        // Strict, not lossy: an unpaired surrogate decoded with
+        // replacement characters would make the snapshot record
+        // data that never existed, and rollback would write that
+        // invention back over the original value.
+        let joined = String::from_utf16(&u16s).map_err(|_| ERROR_INVALID_DATA)?;
         Ok(joined.strip_suffix('\0').unwrap_or(&joined).to_string())
     };
     Ok(match ty {
@@ -1675,14 +1890,14 @@ fn merge_failed_plan_deletes(
 }
 
 /// One captured original: (original value, last value this app
-/// wrote). Legacy entries are a bare string/null with no
-/// last-written proof.
-#[cfg(windows)]
+/// wrote, original was REG_EXPAND_SZ). Legacy entries are a bare
+/// string/null with no last-written proof.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn original_entry(
     map: &serde_json::Map<String, serde_json::Value>,
     hive: &str,
     resolved: &str,
-) -> Option<(Option<String>, Option<String>)> {
+) -> Option<(Option<String>, Option<String>, bool)> {
     let keyed = format!(
         "{}|{}",
         hive.to_ascii_lowercase(),
@@ -1701,9 +1916,15 @@ fn original_entry(
             obj.get("last_written")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            // The captured value's registry type: a REG_EXPAND_SZ
+            // original restored as REG_SZ is not an exact restore.
+            // Legacy entries carry no flag and read as REG_SZ.
+            obj.get("original_expand")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         ),
-        serde_json::Value::String(text) => (Some(text.clone()), None),
-        _ => (None, None),
+        serde_json::Value::String(text) => (Some(text.clone()), None, false),
+        _ => (None, None, false),
     })
 }
 
@@ -1728,11 +1949,10 @@ fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
             continue;
         }
         #[cfg(windows)]
-        let old = match win::reg_read_ex(&hive, GPU_PREF_KEY, resolved) {
-            Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => {
-                serde_json::Value::String(text)
-            }
-            Ok(None) => serde_json::Value::Null,
+        let (old, old_expand) = match win::reg_read_ex(&hive, GPU_PREF_KEY, resolved) {
+            Ok(Some(RegVal::Str(text))) => (serde_json::Value::String(text), false),
+            Ok(Some(RegVal::ExpandStr(text))) => (serde_json::Value::String(text), true),
+            Ok(None) => (serde_json::Value::Null, false),
             Ok(Some(_)) => {
                 return Err(format!(
                     "GPU preference in {hive} holds a non-text value another tool wrote; nothing was written."
@@ -1745,7 +1965,7 @@ fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
             }
         };
         #[cfg(not(windows))]
-        let old = serde_json::Value::Null;
+        let (old, old_expand) = (serde_json::Value::Null, false);
         let key = format!(
             "{}|{}",
             hive.to_ascii_lowercase(),
@@ -1753,7 +1973,7 @@ fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
         );
         map.insert(
             key,
-            serde_json::json!({"original": old, "last_written": null}),
+            serde_json::json!({"original": old, "last_written": null, "original_expand": old_expand}),
         );
         changed = true;
     }
@@ -1769,7 +1989,8 @@ fn record_gpu_pref_original(resolved: &str) -> Result<(), String> {
 fn note_gpu_pref_written(hive: &str, resolved: &str, written: &str) -> Result<(), String> {
     let _guard = gpu_originals_lock();
     let mut map = load_gpu_pref_originals();
-    let (original, _) = original_entry(&map, hive, resolved).unwrap_or((None, None));
+    let (original, _, original_expand) =
+        original_entry(&map, hive, resolved).unwrap_or((None, None, false));
     let key = format!(
         "{}|{}",
         hive.to_ascii_lowercase(),
@@ -1777,7 +1998,7 @@ fn note_gpu_pref_written(hive: &str, resolved: &str, written: &str) -> Result<()
     );
     map.insert(
         key,
-        serde_json::json!({"original": original, "last_written": written}),
+        serde_json::json!({"original": original, "last_written": written, "original_expand": original_expand}),
     );
     save_gpu_pref_originals(&map)
 }
@@ -1792,10 +2013,13 @@ fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
         && !w.value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE)
     {
         let map = load_gpu_pref_originals();
-        if let Some((original, last_written)) = original_entry(&map, &w.hive, &w.value) {
-            let current = match win::reg_read_ex(&w.hive, &w.key, &w.value)? {
-                Some(RegVal::Str(text)) | Some(RegVal::ExpandStr(text)) => Some(text),
-                None => None,
+        if let Some((original, last_written, original_expand)) =
+            original_entry(&map, &w.hive, &w.value)
+        {
+            let (current, current_expand) = match win::reg_read_ex(&w.hive, &w.key, &w.value)? {
+                Some(RegVal::Str(text)) => (Some(text), false),
+                Some(RegVal::ExpandStr(text)) => (Some(text), true),
+                None => (None, false),
                 Some(_) => return Err(13),
             };
             // The core snapshot rule, pref-0-absent included: one
@@ -1805,7 +2029,23 @@ fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
                 last_written.as_deref(),
                 current.as_deref(),
             );
-            return Ok(snapshot.map(RegVal::Str));
+            // Type follows the branch the snapshot text came from,
+            // so a REG_EXPAND_SZ original stays expandable even
+            // when original and current hold identical text.
+            let expand = snapshot_expand_type(
+                original.as_deref(),
+                last_written.as_deref(),
+                current.as_deref(),
+                original_expand,
+                current_expand,
+            );
+            return Ok(snapshot.map(|text| {
+                if expand {
+                    RegVal::ExpandStr(text)
+                } else {
+                    RegVal::Str(text)
+                }
+            }));
         }
     }
     win::reg_read_ex(&w.hive, &w.key, &w.value)
@@ -1822,9 +2062,10 @@ fn snapshot_old_value(w: &RegWrite) -> Result<Option<RegVal>, u32> {
 /// merging against a guessed-absent value would erase siblings.
 #[cfg(windows)]
 pub fn write_gpu_pref_one_hive(hive: &str, resolved: &str, pref: u32) -> Result<(), String> {
-    let current = match win::reg_read_ex(hive, GPU_PREF_KEY, resolved) {
-        Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
-        Ok(None) => None,
+    let (current, current_expand) = match win::reg_read_ex(hive, GPU_PREF_KEY, resolved) {
+        Ok(Some(RegVal::Str(text))) => (Some(text), false),
+        Ok(Some(RegVal::ExpandStr(text))) => (Some(text), true),
+        Ok(None) => (None, false),
         Ok(Some(_)) => {
             return Err(format!(
                 "GPU preference in {hive} holds a non-text value another tool wrote; nothing was written there."
@@ -1837,7 +2078,15 @@ pub fn write_gpu_pref_one_hive(hive: &str, resolved: &str, pref: u32) -> Result<
         }
     };
     let merged = merge_gpu_pref_value(current.as_deref(), pref);
-    win::reg_write(hive, GPU_PREF_KEY, resolved, &RegVal::Str(merged.clone()))
+    // Keep the value's own registry type: rewriting a
+    // REG_EXPAND_SZ preference as REG_SZ changes what Windows
+    // does with any %VAR% sibling content.
+    let merged_val = if current_expand {
+        RegVal::ExpandStr(merged.clone())
+    } else {
+        RegVal::Str(merged.clone())
+    };
+    win::reg_write(hive, GPU_PREF_KEY, resolved, &merged_val)
         .map_err(|e| format!("Windows refused the GPU preference in {hive} (error {e})."))?;
     // Read back with errors distinguished: preference 0 is not
     // persisted by Windows, so absent proves it landed, while
@@ -1976,19 +2225,22 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
         let map = load_gpu_pref_originals();
         let mut left: Vec<String> = Vec::new();
         for hive in gpu_pref_target_hives() {
-            let current_now = match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
-                Ok(Some(RegVal::Str(text))) | Ok(Some(RegVal::ExpandStr(text))) => Some(text),
-                Ok(None) => None,
-                Ok(Some(_)) => {
-                    left.push(format!("{hive} holds a non-text value another tool wrote"));
-                    continue;
-                }
-                Err(e) => {
-                    return Err(format!(
+            let (current_now, current_expand) =
+                match win::reg_read_ex(&hive, GPU_PREF_KEY, &resolved) {
+                    Ok(Some(RegVal::Str(text))) => (Some(text), false),
+                    Ok(Some(RegVal::ExpandStr(text))) => (Some(text), true),
+                    Ok(None) => (None, false),
+                    Ok(Some(_)) => {
+                        left.push(format!("{hive} holds a non-text value another tool wrote"));
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!(
                         "GPU preference in {hive} could not be read (error {e}); it was left as is."
                     ))
-                }
-            };
+                    }
+                };
+            let mut restore_expand = current_expand;
             let restore = match original_entry(&map, &hive, &resolved) {
                 // A newer manual change wins over the captured
                 // original, same rule as snapshot rollback. When
@@ -1996,7 +2248,7 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
                 // left in place and reported, never silently
                 // claimed cleared; absent, or siblings only, means
                 // no preference remains there.
-                Some((_, Some(last)))
+                Some((_, Some(last), _))
                     if !gpu_last_written_still_ours(&last, current_now.as_deref()) =>
                 {
                     if current_now
@@ -2012,15 +2264,24 @@ pub fn clear_gpu_app_pref(path: &str) -> Result<(), String> {
                 }
                 // Restore only the preference token; sibling tokens
                 // changed since apply (Auto HDR etc.) stay.
-                Some((original, _)) => {
+                Some((original, _, original_expand)) => {
+                    restore_expand =
+                        restore_expand_type(original.is_some(), original_expand, current_expand);
                     gpu_pref_restore_value(original.as_deref(), current_now.as_deref())
                 }
                 None => strip_gpu_pref_value(current_now.as_deref()),
             };
             let rc = match &restore {
-                Some(text) => {
-                    win::reg_write(&hive, GPU_PREF_KEY, &resolved, &RegVal::Str(text.clone()))
-                }
+                Some(text) => win::reg_write(
+                    &hive,
+                    GPU_PREF_KEY,
+                    &resolved,
+                    &if restore_expand {
+                        RegVal::ExpandStr(text.clone())
+                    } else {
+                        RegVal::Str(text.clone())
+                    },
+                ),
                 None => win::reg_delete_value(&hive, GPU_PREF_KEY, &resolved),
             };
             rc.map_err(|e| {
@@ -2229,6 +2490,14 @@ pub fn apply(
         finished_at: now_string(),
         ..Default::default()
     }
+}
+
+/// Fresh AC/DC read for an immediate decision (GPU Smart choice):
+/// the cached hardware record can predate an unplug while sensor
+/// polling was paused on another page.
+#[cfg(not(windows))]
+pub fn power_source_now() -> Option<bool> {
+    None
 }
 
 /// Live sensors for the instrument strip. Non-Windows: CPU load and RAM
@@ -4327,29 +4596,8 @@ mod win {
                     } else {
                         None
                     };
-                    (kind, bus) = match bus_type {
-                        17 => (StorageKind::Nvme, "NVMe".to_string()),
-                        11 => (
-                            match incurs_seek {
-                                Some(true) => StorageKind::Hdd,
-                                Some(false) => StorageKind::Sata,
-                                None => StorageKind::Unknown,
-                            },
-                            "SATA".to_string(),
-                        ),
-                        3 => (
-                            match incurs_seek {
-                                Some(true) => StorageKind::Hdd,
-                                Some(false) => StorageKind::Sata,
-                                None => StorageKind::Unknown,
-                            },
-                            "ATA".to_string(),
-                        ),
-                        7 => (StorageKind::Unknown, "USB".to_string()),
-                        10 => (StorageKind::Unknown, "SAS".to_string()),
-                        16 => (StorageKind::Unknown, "RAID".to_string()),
-                        _ => (StorageKind::Unknown, String::new()),
-                    };
+                    (kind, bus) =
+                        storage_bus_label(u32::try_from(bus_type).unwrap_or(u32::MAX), incurs_seek);
                 }
                 let mut length: i64 = 0;
                 let mut got2: u32 = 0;
@@ -5149,7 +5397,23 @@ mod win {
         };
         let mut notes = Vec::new();
         let mut restored = 0usize;
+        let rollback_current_sid = current_user_sid();
+        let rollback_interactive_sid = interactive_user_sid();
         for (hive_name, key, value, old) in &snap.registry {
+            // A snapshot entry under another user's HKU hive is
+            // never restored into that user: when the signed-in
+            // SID is known and differs, keep the backup and name
+            // it instead of writing across users.
+            if !rollback_hive_allowed(
+                hive_name,
+                rollback_current_sid.as_deref(),
+                rollback_interactive_sid.as_deref(),
+            ) {
+                notes.push(format!(
+                    "registry {key}\\{value} targets a different user's hive ({hive_name}) and was not restored"
+                ));
+                continue;
+            }
             // Per-app GPU strings and the DirectX global string
             // carry sibling tokens (Auto HDR, flip model, VRR)
             // the user may have changed after apply: restore
@@ -5176,10 +5440,28 @@ mod win {
                                 }
                                 _ => None,
                             };
+                            // Type follows the captured value when
+                            // one is present, else the current one:
+                            // a REG_EXPAND_SZ string restored as
+                            // REG_SZ loses %VAR% expansion, and the
+                            // reverse invents expansion the
+                            // original never had.
+                            let expand = restore_expand_type(
+                                old_text.is_some(),
+                                matches!(old, Some(RegVal::ExpandStr(_))),
+                                matches!(&current, Some(RegVal::ExpandStr(_))),
+                            );
+                            let wrap = |text: String| {
+                                if expand {
+                                    RegVal::ExpandStr(text)
+                                } else {
+                                    RegVal::Str(text)
+                                }
+                            };
                             Ok(if value.eq_ignore_ascii_case(DIRECTX_GLOBAL_VALUE) {
-                                restore_directx_global(old_text, current_text).map(RegVal::Str)
+                                restore_directx_global(old_text, current_text).map(wrap)
                             } else {
-                                gpu_pref_restore_value(old_text, current_text).map(RegVal::Str)
+                                gpu_pref_restore_value(old_text, current_text).map(wrap)
                             })
                         }
                     }
@@ -5347,8 +5629,12 @@ mod win {
                         continue;
                     }
                 };
-                if active_scheme() == Some(created) {
-                    notes.push("created mode plan is still active and was not deleted".into());
+                let active = active_scheme().map(|g| g.to_string());
+                if !plan_delete_allowed(active.as_deref(), guid_text) {
+                    notes.push(
+                        "created mode plan was not deleted because the active plan could not be proven different"
+                            .into(),
+                    );
                 } else if exists && !delete_scheme_verified(&created) {
                     notes.push("delete created mode plan failed or it is still listed".into());
                 }
@@ -6047,12 +6333,17 @@ mod win {
                 };
                 Snapshot {
                     mode: mode.label().into(),
-                    prev_active_guid: target_guid,
+                    prev_active_guid: target_guid.clone(),
                     prev_active_name: target_name,
                     registry: snapshot_registry,
                     display_hz: hw.display_current_hz,
                     created_plan_guid: String::new(),
-                    created_plan_guids: Vec::new(),
+                    // The baseline is fresh, but plans a usable
+                    // earlier snapshot recorded creating are still
+                    // this app's: carry them so dedup keeps exactly
+                    // two instead of orphaning them as unrecorded
+                    // same-named plans after a manual plan switch.
+                    created_plan_guids: carry_created_guids(&created_guids, &target_guid),
                     overlay: overlay_snapshot,
                     recovered: recovery.is_some(),
                     recovery_note,
@@ -6124,9 +6415,20 @@ mod win {
                 // apply created, keep the current mode and backup.
                 let mut cleanup_note = String::new();
                 if let Some(created) = Guid::parse_checked(&report.plan_guid) {
-                    if active_scheme() != Some(created) && !delete_scheme_verified(&created) {
+                    // Fail closed: delete only when the active
+                    // plan was read and is a different plan. An
+                    // unreadable active plan must not turn into a
+                    // deletion attempt against the running plan.
+                    let active = active_scheme().map(|g| g.to_string());
+                    if plan_delete_allowed(active.as_deref(), &created.to_string()) {
+                        if !delete_scheme_verified(&created) {
+                            cleanup_note = format!(
+                                " The plan this apply created ({created}) could not be deleted; delete it in Windows power settings if it is still listed."
+                            );
+                        }
+                    } else {
                         cleanup_note = format!(
-                            " The plan this apply created ({created}) could not be deleted; delete it in Windows power settings if it is still listed."
+                            " The plan this apply created ({created}) was left in place because the active plan could not be proven different; delete it in Windows power settings if it is still listed."
                         );
                     }
                 }
@@ -6208,24 +6510,55 @@ mod win {
             // The loader caps created GUIDs at 16: past that, delete
             // the oldest recorded plans that are not active (they are
             // this app's own creations) instead of writing a snapshot
-            // its own loader would reject. Any that still cannot go
-            // are dropped from the list with a named step, because a
-            // valid snapshot with an orphan plan beats no rollback.
+            // its own loader would reject. A plan that cannot be
+            // deleted (it is active, the active plan is unreadable,
+            // or deletion fails) stays recorded: untracking a plan
+            // that still exists orphans it as an unrecorded
+            // duplicate nothing later touches. If deleting every
+            // eligible plan still cannot meet the cap, abort the
+            // apply with the record (and the earlier backup) intact
+            // rather than publish an invalid snapshot or drop a
+            // recorded plan. Plans already deleted above stay in
+            // the earlier backup, where rollback checks existence.
             while snap_now.created_plan_guids.len() > 16 {
-                let oldest = snap_now.created_plan_guids[0].clone();
-                let deleted = Guid::parse_checked(&oldest).is_some_and(|oldest_guid| {
-                    active_scheme() != Some(oldest_guid) && delete_scheme_verified(&oldest_guid)
-                });
-                snap_now.created_plan_guids.remove(0);
-                if !deleted {
+                let active = active_scheme().map(|g| g.to_string());
+                let candidates = cap_prune_candidates(
+                    &snap_now.created_plan_guids,
+                    active.as_deref(),
+                    &plan.to_string(),
+                );
+                let mut pruned = false;
+                for candidate in &candidates {
+                    // Re-prove against the active plan at deletion
+                    // time: it may have switched since the list was
+                    // built, and the candidate text may be padded.
+                    let active_now = active_scheme().map(|g| g.to_string());
+                    let deleted = plan_delete_allowed(active_now.as_deref(), candidate)
+                        && Guid::parse_checked(candidate)
+                            .is_some_and(|guid| delete_scheme_verified(&guid));
+                    if deleted {
+                        if let Some(position) = snap_now
+                            .created_plan_guids
+                            .iter()
+                            .position(|g| same_guid(g, candidate))
+                        {
+                            snap_now.created_plan_guids.remove(position);
+                        }
+                        pruned = true;
+                        break;
+                    }
+                }
+                if !pruned {
                     step(
                         &mut report,
                         "Remove old plan",
-                        true,
+                        false,
                         format!(
-                            "Old recorded mode plan {oldest} could not be deleted and is no longer tracked in the backup; delete it in Windows power settings if it is still listed."
+                            "{} recorded mode plans exceed the backup's 16-plan limit and none of the excess could be deleted (the active plan may be among them or unreadable). Nothing was untracked; delete duplicate mode plans in Windows power settings, then apply again.",
+                            snap_now.created_plan_guids.len()
                         ),
                     );
+                    abort!();
                 }
             }
             // Same gate as the first snapshot write: size + own-loader
@@ -6246,7 +6579,10 @@ mod win {
                 // The new plan is not recorded anywhere: delete it
                 // now rather than orphan an unnamed Balanced copy.
                 // The abort path retries and names it if it stays.
-                let _ = delete_scheme_verified(&plan);
+                let active = active_scheme().map(|g| g.to_string());
+                if plan_delete_allowed(active.as_deref(), &plan.to_string()) {
+                    let _ = delete_scheme_verified(&plan);
+                }
                 step(
                     &mut report,
                     "Backup snapshot",
@@ -6365,13 +6701,45 @@ mod win {
             abort!();
         }
         if active_scheme() != Some(plan) {
+            // PowerSetActiveScheme reported success, so the new
+            // plan may in fact be active and only the readback
+            // failed. That is not a pre-activation abort: restore
+            // the previous plan and verify it before claiming the
+            // current mode was kept. If that cannot be proven,
+            // keep the new plan and the backup and say so.
+            let restore_rc = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &prev) };
+            if restore_rc == 0 && active_scheme() == Some(prev) {
+                step(
+                    &mut report,
+                    "Activate plan",
+                    false,
+                    "Windows did not make the new plan active; the previous plan was restored and verified."
+                        .into(),
+                );
+                abort!();
+            }
+            // restore_rc == 0 here means the restore call succeeded
+            // and only the readback failed to confirm it: naming
+            // "(error 0)" would invent a failure code.
+            let restore_detail = if restore_rc == 0 {
+                "the restore reported success but the active plan could not be read back as the previous plan".to_string()
+            } else {
+                format!("restore error {restore_rc}")
+            };
             step(
                 &mut report,
                 "Activate plan",
                 false,
-                "Windows did not make the new plan active.".into(),
+                format!(
+                    "Windows did not confirm the new plan active, and the previous plan could not be restored and verified ({restore_detail}). The new plan and the backup were kept; check the active plan in Windows power settings, then apply a mode or roll back."
+                ),
             );
-            abort!();
+            report.rollback_detail =
+                "Activation could not be verified and the previous plan could not be restored and verified; the new plan and the backup were kept."
+                    .into();
+            report.finished_at = now_string();
+            progress("Activation unverified; backup kept".into(), 1.0);
+            return report;
         }
         step(
             &mut report,
@@ -6493,10 +6861,22 @@ mod win {
                     snap_final.created_plan_guids.push(keeper.to_string());
                 }
             }
-            let snapshot_result = if list_unreadable {
-                Err("power plan list unreadable".to_string())
-            } else {
-                serde_json::to_string_pretty(&snap_final)
+            // Pre-cleanup record, in batches: pair + failures so
+            // far + the next batch of duplicates about to be
+            // deleted, published before that batch runs. Publishing
+            // only the pair first orphaned the duplicates if the
+            // app died before deletion finished, and recording
+            // every duplicate at once overflowed the snapshot's
+            // 16-GUID cap past 14 duplicates, deleting the excess
+            // unrecorded. Batching with a snapshot rewrite between
+            // batches records every duplicate before its deletion,
+            // however many there are. Only when recorded failures
+            // fill the record beside the pair can a remainder not
+            // be recorded; those are left in place and named,
+            // never deleted unrecorded.
+            let recorded_pair = snap_final.created_plan_guids.clone();
+            let publish_snapshot = |snap: &Snapshot| -> Result<(), String> {
+                serde_json::to_string_pretty(snap)
                     .map_err(|e| e.to_string())
                     .and_then(|t| {
                         if t.len() > 1_000_000 {
@@ -6509,9 +6889,89 @@ mod win {
             };
             let mut deleted = 0usize;
             let mut failed_deletes: Vec<String> = Vec::new();
-            match snapshot_result {
-                Ok(()) => {
-                    for guid_text in &dedup.delete {
+            // Defensive identity filter: a candidate naming a
+            // surviving pair plan, or a repeat of an earlier
+            // candidate, is never a deletion target.
+            let mut pending_deletes: Vec<String> = Vec::new();
+            for guid in &dedup.delete {
+                if !recorded_pair.iter().any(|kept| same_guid(kept, guid))
+                    && !pending_deletes.iter().any(|seen| same_guid(seen, guid))
+                {
+                    pending_deletes.push(guid.clone());
+                }
+            }
+            let mut initial_publish_error: Option<String> = if list_unreadable {
+                Some("power plan list unreadable".to_string())
+            } else {
+                None
+            };
+            let mut published_once = false;
+            if initial_publish_error.is_none() {
+                loop {
+                    let batch_len = pre_cleanup_batch_len(
+                        recorded_pair.len(),
+                        failed_deletes.len(),
+                        pending_deletes.len(),
+                    );
+                    if batch_len == 0 && published_once {
+                        if !pending_deletes.is_empty() {
+                            // Recorded failures fill the 16-GUID
+                            // record beside the pair: the remainder
+                            // cannot be recorded, so it is not
+                            // deleted. Name every one for manual
+                            // removal instead of orphaning it
+                            // silently.
+                            cleanup_failed = true;
+                            notes.push(format!(
+                                "{} duplicate plan(s) could not be recorded beside the undeleted duplicates within the backup's 16-plan limit and were left in place, not deleted unrecorded: {}; delete them in Windows power settings",
+                                pending_deletes.len(),
+                                pending_deletes.join(", ")
+                            ));
+                            pending_deletes.clear();
+                        }
+                        break;
+                    }
+                    let batch: Vec<String> = pending_deletes.drain(..batch_len).collect();
+                    let candidates: Vec<String> =
+                        failed_deletes.iter().chain(batch.iter()).cloned().collect();
+                    let (recorded, overflow) =
+                        pre_cleanup_recorded_guids(&recorded_pair, &candidates);
+                    if overflow > 0 {
+                        // Unreachable by the batch sizing above;
+                        // fail closed rather than delete a plan
+                        // the record could not hold.
+                        cleanup_failed = true;
+                        let mut remainder = batch;
+                        remainder.append(&mut pending_deletes);
+                        notes.push(format!(
+                            "{} duplicate plan(s) could not be recorded within the backup's 16-plan limit and were left in place, not deleted unrecorded: {}; delete them in Windows power settings",
+                            remainder.len(),
+                            remainder.join(", ")
+                        ));
+                        break;
+                    }
+                    snap_final.created_plan_guids = recorded;
+                    if let Err(e) = publish_snapshot(&snap_final) {
+                        if published_once {
+                            // Earlier batches are recorded and
+                            // deleted; this batch and the rest stay
+                            // undeleted and are named. The companion
+                            // is already recorded, so it stays.
+                            cleanup_failed = true;
+                            let mut remainder = batch;
+                            remainder.append(&mut pending_deletes);
+                            notes.push(format!(
+                                "the backup could not be rewritten before the next duplicate batch ({e}), so {} duplicate plan(s) were left in place, not deleted unrecorded: {}",
+                                remainder.len(),
+                                remainder.join(", ")
+                            ));
+                        } else {
+                            initial_publish_error = Some(e);
+                        }
+                        break;
+                    }
+                    published_once = true;
+                    for guid_text in &batch {
                         let Some(duplicate) = Guid::parse_checked(guid_text) else {
                             cleanup_failed = true;
                             failed_deletes.push(guid_text.clone());
@@ -6522,12 +6982,15 @@ mod win {
                         };
                         // Never delete the active plan: the fresh plan
                         // is active, so this only fires if something
-                        // switched plans mid-apply.
-                        if active_scheme() == Some(duplicate) {
+                        // switched plans mid-apply. An unreadable
+                        // active plan also keeps the duplicate (and
+                        // its record, via failed_deletes) for retry.
+                        let active = active_scheme().map(|g| g.to_string());
+                        if !plan_delete_allowed(active.as_deref(), guid_text) {
                             cleanup_failed = true;
                             failed_deletes.push(guid_text.clone());
                             notes.push(format!(
-                                "duplicate plan {guid_text} is active and was left in place"
+                                "duplicate plan {guid_text} was left in place because the active plan could not be proven different"
                             ));
                             continue;
                         }
@@ -6541,115 +7004,120 @@ mod win {
                             ));
                         }
                     }
-                    if deleted > 0 {
-                        notes.push(format!("{deleted} duplicate plan(s) removed"));
+                    if pending_deletes.is_empty() {
+                        break;
                     }
-                    // A duplicate that could not be deleted stays
-                    // recorded as created, so rollback (or a later
-                    // apply) retries it instead of orphaning it as
-                    // an unrecorded same-named plan nothing touches.
-                    if !failed_deletes.is_empty() {
-                        let (created, overflow) = merge_failed_plan_deletes(
-                            &snap_final.created_plan_guids,
-                            &failed_deletes,
-                        );
-                        snap_final.created_plan_guids = created;
-                        let rewritten = serde_json::to_string_pretty(&snap_final)
-                            .map_err(|e| e.to_string())
-                            .and_then(|t| {
-                                if t.len() > 1_000_000 {
-                                    return Err(
-                                        "Backup snapshot is implausibly large and was rejected."
-                                            .to_string(),
-                                    );
-                                }
-                                parse_snapshot(&t).map(|_| t)
-                            })
-                            .and_then(|t| write_atomic(&backup_file, &t));
-                        match rewritten {
-                            Ok(()) => notes.push(
-                                "undeleted duplicate(s) stay recorded in the backup for rollback to retry"
-                                    .into(),
-                            ),
-                            Err(e) => notes.push(format!(
-                                "undeleted duplicate(s) could not be re-recorded in the backup ({e}); delete them in Windows power settings"
-                            )),
-                        }
-                        if overflow > 0 {
-                            notes.push(format!(
-                                "{overflow} undeleted duplicate(s) exceed the backup's recorded-plan limit and are not tracked; delete them in Windows power settings"
-                            ));
-                        }
-                    }
-                    // Keep the surviving other-mode plan current. A
-                    // keeper that is the rollback target keeps its
-                    // values exactly as found.
-                    if !companion_created {
-                        if let Some(keeper) = other_keeper {
-                            if keeper.to_string().eq_ignore_ascii_case(&final_prev_guid) {
-                                notes.push(format!(
-                                    "{} kept as the rollback target, values untouched",
-                                    other.plan_name()
-                                ));
-                            } else {
-                                let (written, failed) =
-                                    write_mode_values(&keeper, other, cfg, hw.machine_kind());
-                                notes.push(format!(
-                                    "{} values updated in place ({written} written{})",
-                                    other.plan_name(),
-                                    if failed > 0 {
-                                        format!(", {failed} could not be written")
-                                    } else {
-                                        String::new()
-                                    }
-                                ));
-                                if failed > 0 {
-                                    cleanup_failed = true;
-                                }
+                }
+            }
+            if published_once {
+                if deleted > 0 {
+                    notes.push(format!("{deleted} duplicate plan(s) removed"));
+                }
+                // A duplicate that could not be deleted stays
+                // recorded as created, so rollback (or a later
+                // apply) retries it instead of orphaning it as an
+                // unrecorded same-named plan nothing touches.
+                if deleted > 0 || !failed_deletes.is_empty() {
+                    // Drop proven-deleted GUIDs from the record;
+                    // undeleted duplicates stay recorded. The batch
+                    // sizing keeps pair + failures within the cap,
+                    // so nothing recorded is truncated here.
+                    let (created, overflow) =
+                        merge_failed_plan_deletes(&recorded_pair, &failed_deletes);
+                    snap_final.created_plan_guids = created;
+                    match publish_snapshot(&snap_final) {
+                        Ok(()) => {
+                            if !failed_deletes.is_empty() {
+                                notes.push(
+                                    "undeleted duplicate(s) stay recorded in the backup for rollback to retry"
+                                        .into(),
+                                );
                             }
                         }
+                        Err(e) => notes.push(format!(
+                            "the backup could not be rewritten after duplicate cleanup ({e}); recorded plans that were deleted are checked for existence on rollback"
+                        )),
                     }
-                    if dedup.rollback_target.is_some() {
+                    if overflow > 0 {
+                        cleanup_failed = true;
                         notes.push(format!(
-                            "the previous plan was a duplicate, so rollback now returns to '{final_prev_name}'"
+                            "{overflow} undeleted duplicate(s) exceed the backup's recorded-plan limit and are not tracked; delete them in Windows power settings"
                         ));
                     }
                 }
-                Err(e) => {
-                    // No valid snapshot, no deletions: the mode is
-                    // applied and the earlier backup still rolls back,
-                    // but duplicates stay until a later apply. A
-                    // companion created above is recorded nowhere
-                    // in that earlier backup, so remove it rather
-                    // than orphan an unrecorded mode-named plan
-                    // every later apply must leave untouched.
-                    cleanup_failed = true;
-                    notes.push(format!(
-                        "backup could not be rewritten ({e}), so duplicate plans were left in place"
-                    ));
-                    if companion_created {
-                        if let Some(keeper) = other_keeper {
-                            if delete_scheme_verified(&keeper) {
-                                notes.push(format!(
-                                    "the new {} plan was removed again because it could not be recorded",
-                                    other.plan_name()
-                                ));
-                            } else {
-                                notes.push(format!(
-                                    "the new {} plan ({keeper}) could not be removed or recorded; delete it in Windows power settings",
-                                    other.plan_name()
-                                ));
+                // Keep the surviving other-mode plan current. A
+                // keeper that is the rollback target keeps its
+                // values exactly as found.
+                if !companion_created {
+                    if let Some(keeper) = other_keeper {
+                        if keeper.to_string().eq_ignore_ascii_case(&final_prev_guid) {
+                            notes.push(format!(
+                                "{} kept as the rollback target, values untouched",
+                                other.plan_name()
+                            ));
+                        } else {
+                            let (written, failed) =
+                                write_mode_values(&keeper, other, cfg, hw.machine_kind());
+                            notes.push(format!(
+                                "{} values updated in place ({written} written{})",
+                                other.plan_name(),
+                                if failed > 0 {
+                                    format!(", {failed} could not be written")
+                                } else {
+                                    String::new()
+                                }
+                            ));
+                            if failed > 0 {
+                                cleanup_failed = true;
                             }
                         }
                     }
                 }
-            }
-            if !dedup.protected_mode_named.is_empty() {
+                if dedup.rollback_target.is_some() {
+                    notes.push(format!(
+                        "the previous plan was a duplicate, so rollback now returns to '{final_prev_name}'"
+                    ));
+                }
+            } else if let Some(e) = initial_publish_error {
+                // No valid snapshot, no deletions: the mode is
+                // applied and the earlier backup still rolls back,
+                // but duplicates stay until a later apply. A
+                // companion created above is recorded nowhere
+                // in that earlier backup, so remove it rather
+                // than orphan an unrecorded mode-named plan
+                // every later apply must leave untouched.
                 cleanup_failed = true;
+                notes.push(format!(
+                    "backup could not be rewritten ({e}), so duplicate plans were left in place"
+                ));
+                if companion_created {
+                    if let Some(keeper) = other_keeper {
+                        let active = active_scheme().map(|g| g.to_string());
+                        if plan_delete_allowed(active.as_deref(), &keeper.to_string())
+                            && delete_scheme_verified(&keeper)
+                        {
+                            notes.push(format!(
+                                "the new {} plan was removed again because it could not be recorded",
+                                other.plan_name()
+                            ));
+                        } else {
+                            notes.push(format!(
+                                "the new {} plan ({keeper}) could not be removed or recorded; delete it in Windows power settings",
+                                other.plan_name()
+                            ));
+                        }
+                    }
+                }
+            }
+            // Explained excess is not a cleanup failure: these
+            // plans are left alone on purpose and the count check
+            // below already accounts for their share. They are
+            // named in the notes (and the manual guidance), but
+            // the recorded pair being exact stays a success.
+            if !dedup.protected_mode_named.is_empty() {
                 notes.push("a built-in Windows plan carries a mode name and was left alone".into());
             }
             if !unrecorded_mode_named.is_empty() {
-                cleanup_failed = true;
                 let names: Vec<String> = unrecorded_mode_named
                     .iter()
                     .map(|(guid, name)| format!("'{name}' ({guid})"))
@@ -6667,13 +7135,41 @@ mod win {
             };
             let maximum_count = count_named(Mode::Maximum.plan_name());
             let efficient_count = count_named(Mode::Efficient.plan_name());
-            let exactly_two = maximum_count == Some(1) && efficient_count == Some(1);
+            // Same-named plans left alone on purpose (unrecorded
+            // user plans, protected built-ins) explain their share
+            // of the count: the recorded pair being exact is not a
+            // cleanup failure just because they also exist.
+            let explained = |name: String| {
+                let unrecorded = unrecorded_mode_named
+                    .iter()
+                    .filter(|(_, n)| *n == name)
+                    .count();
+                let protected = after.as_ref().map_or(0, |schemes| {
+                    schemes
+                        .iter()
+                        .filter(|(g, n)| {
+                            *n == name
+                                && dedup
+                                    .protected_mode_named
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(&g.to_string()))
+                        })
+                        .count()
+                });
+                unrecorded + protected
+            };
+            let exactly_two = mode_plan_count_ok(
+                maximum_count,
+                efficient_count,
+                explained(Mode::Maximum.plan_name()),
+                explained(Mode::Efficient.plan_name()),
+            );
             if !exactly_two {
                 cleanup_failed = true;
             }
             let headline = if exactly_two {
                 format!(
-                    "exactly one {} and one {}",
+                    "exactly one recorded {} and one recorded {}",
                     Mode::Maximum.plan_name(),
                     Mode::Efficient.plan_name()
                 )
@@ -7101,9 +7597,13 @@ mod win {
                         ));
                     }
                     None => {
-                        if !optional_absent(s) {
-                            mismatches.push(s.name.to_string());
-                        }
+                        // Everything in to_correct was checked (or
+                        // missing and rewritten): unreadable now is
+                        // a mismatch even for an optional row that
+                        // was present at the first read. Optional
+                        // rows absent at the first read never enter
+                        // to_correct, so this cannot false-fail them.
+                        mismatches.push(s.name.to_string());
                         report
                             .verify
                             .push(format!("{}: unreadable after write", s.name));
@@ -7448,7 +7948,7 @@ mod win {
         use std::sync::{Mutex, OnceLock};
         use windows_sys::Win32::System::Performance::*;
         // (query, counter, primed) as usize so the static is Send.
-        type PdhState = Mutex<Option<(usize, usize, bool)>>;
+        type PdhState = Mutex<Option<(usize, usize, bool, Option<std::time::Instant>)>>;
         type GpuCache =
             Mutex<Option<(std::time::Instant, (Option<f32>, Option<f32>, Option<f32>))>>;
         static PDH: OnceLock<PdhState> = OnceLock::new();
@@ -7466,7 +7966,7 @@ mod win {
             Ok(g) => g,
             Err(_) => return (None, None, None),
         };
-        let (query, counter, primed) = match *guard {
+        let (query, counter, primed, last_collect) = match *guard {
             Some(state) => state,
             None => unsafe {
                 let mut query: PDH_HQUERY = std::ptr::null_mut();
@@ -7481,7 +7981,7 @@ mod win {
                     PdhCloseQuery(query);
                     return (None, None, None);
                 }
-                let state = (query as usize, counter as usize, false);
+                let state = (query as usize, counter as usize, false, None);
                 *guard = Some(state);
                 state
             },
@@ -7495,12 +7995,26 @@ mod win {
                 *guard = None;
                 return (None, None, None);
             }
-            if !primed {
+            if !primed || last_collect.is_some_and(|at| pdh_gap_needs_reprime(at.elapsed())) {
                 // First collection only primes the rate; the next poll
                 // (1 s later) returns the first real value. No sleep.
-                *guard = Some((query as usize, counter as usize, true));
+                // Same after a long gap: that collection averaged the
+                // whole idle interval, so it re-primes instead of
+                // publishing a historical average as live load.
+                *guard = Some((
+                    query as usize,
+                    counter as usize,
+                    true,
+                    Some(std::time::Instant::now()),
+                ));
                 (None, None, None)
             } else {
+                *guard = Some((
+                    query as usize,
+                    counter as usize,
+                    true,
+                    Some(std::time::Instant::now()),
+                ));
                 match pdh_counter_instances(counter) {
                     Some(instances) => {
                         gpu_loads_from_instances(&instances, display_adapter_luids().as_deref())
@@ -7542,6 +8056,18 @@ mod win {
     /// load from system times, RAM from GlobalMemoryStatusEx, GPU loads
     /// from passive PDH counters split integrated/discrete. No
     /// nvidia-smi, no NVML, ever. A missing source leaves fields empty.
+    pub fn power_source_now() -> Option<bool> {
+        let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
+            return None;
+        }
+        match sps.ACLineStatus {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn read_sensors(gpu_poll: bool) -> Sensors {
         let mut s = Sensors::default();
         let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
@@ -7584,8 +8110,7 @@ mod win {
         // Renamed recorded plan: still this mode, check its values.
         // Same-named plan the snapshot never recorded: not ours.
         let (recorded, has_created, active_recorded) = recorded_plan_identity(&active);
-        let is_target = recorded == Some(mode)
-            || (name == mode.plan_name() && !(has_created && !active_recorded));
+        let is_target = drift_is_target(recorded, mode, &name, has_created, active_recorded);
         if !is_target {
             out.push(format!(
                 "Drift: {} is not active. Press Apply {} to self-correct.",
@@ -8516,8 +9041,8 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     already_running, apply, current_mode, detect_with_config, drift_check, init_window,
-    read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme, system_animations_enabled,
-    system_apps_use_light_theme,
+    power_source_now, read_sensors, relaunch_elevated, rollback_last, set_titlebar_theme,
+    system_animations_enabled, system_apps_use_light_theme,
 };
 
 #[cfg(test)]
@@ -8539,6 +9064,23 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn pdh_gap_reprime_threshold() {
+        assert!(!pdh_gap_needs_reprime(std::time::Duration::from_secs(1)));
+        assert!(!pdh_gap_needs_reprime(std::time::Duration::from_secs(5)));
+        assert!(pdh_gap_needs_reprime(std::time::Duration::from_secs(6)));
+        assert!(pdh_gap_needs_reprime(std::time::Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn pre_cleanup_record_keeps_duplicates_until_deleted() {
+        let pair = vec!["{AAAA}".to_string(), "{BBBB}".to_string()];
+        let delete = vec!["{CCCC}".to_string(), "{aaaa}".to_string()];
+        let (recorded, overflow) = pre_cleanup_recorded_guids(&pair, &delete);
+        assert_eq!(overflow, 0);
+        assert_eq!(recorded, vec!["{AAAA}", "{BBBB}", "{CCCC}"]);
     }
 
     #[test]
@@ -9398,5 +9940,252 @@ mod tests {
         assert!(!is_exe_path(r"C:\Apps\run.cmd"));
         assert!(!is_exe_path(r"C:\Apps\Discord"));
         assert!(!is_exe_path(r"C:\Apps\Discord.exe\evil"));
+    }
+
+    #[test]
+    fn home_choice_pins_existing_beside_config() {
+        // Beside config exists, no fallback config, beside not
+        // writable (read-only portable folder): beside still wins
+        // so the config is loaded, not ignored for defaults.
+        assert!(prefer_beside_home(true, false, false));
+        assert!(prefer_beside_home(true, false, true));
+        // Both exist: fallback wins either way (elevation flip).
+        assert!(!prefer_beside_home(true, true, true));
+        assert!(!prefer_beside_home(true, true, false));
+        // No config anywhere: writability decides.
+        assert!(prefer_beside_home(false, false, true));
+        assert!(!prefer_beside_home(false, false, false));
+    }
+
+    #[test]
+    fn plan_delete_fails_closed_on_unreadable_active() {
+        let candidate = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(!plan_delete_allowed(None, candidate));
+        assert!(!plan_delete_allowed(
+            Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"),
+            candidate
+        ));
+        assert!(plan_delete_allowed(Some(BALANCED_GUID), candidate));
+        // A padded snapshot GUID naming the active plan is the
+        // active plan: padding never makes it deletable.
+        assert!(!plan_delete_allowed(
+            Some(candidate),
+            &format!("  {}  ", candidate.to_ascii_uppercase())
+        ));
+        assert!(!plan_delete_allowed(
+            Some(&format!(" {candidate} ")),
+            candidate
+        ));
+    }
+
+    #[test]
+    fn storage_bus_labels_raid_and_spaces() {
+        assert_eq!(storage_bus_label(8, None).1, "RAID");
+        assert_eq!(storage_bus_label(16, None).1, "Storage Spaces");
+        assert_eq!(storage_bus_label(17, None).0, StorageKind::Nvme);
+        assert_eq!(storage_bus_label(11, Some(true)).0, StorageKind::Hdd);
+        assert_eq!(storage_bus_label(99, None).1, "");
+    }
+
+    #[test]
+    fn mode_plan_count_explained_excess_is_exact() {
+        assert!(mode_plan_count_ok(Some(1), Some(1), 0, 0));
+        // One unrecorded user Maximum beside the recorded pair.
+        assert!(mode_plan_count_ok(Some(2), Some(1), 1, 0));
+        // Unexplained duplicate still fails; unreadable fails.
+        assert!(!mode_plan_count_ok(Some(2), Some(1), 0, 0));
+        assert!(!mode_plan_count_ok(None, Some(1), 0, 0));
+        assert!(!mode_plan_count_ok(Some(0), Some(1), 0, 0));
+    }
+
+    #[test]
+    fn rollback_hive_rejects_proven_different_user() {
+        let current = Some("S-1-5-21-1-2-3-1001");
+        let interactive = Some("S-1-5-21-1-2-3-1003");
+        assert!(rollback_hive_allowed("HKCU", current, interactive));
+        assert!(rollback_hive_allowed("HKLM", current, interactive));
+        // Either known user of this session may be restored.
+        assert!(rollback_hive_allowed(
+            r"HKU\S-1-5-21-1-2-3-1001",
+            current,
+            interactive
+        ));
+        assert!(rollback_hive_allowed(
+            r"hku\s-1-5-21-1-2-3-1003",
+            current,
+            interactive
+        ));
+        assert!(!rollback_hive_allowed(
+            r"HKU\S-1-5-21-1-2-3-1002",
+            current,
+            interactive
+        ));
+        // Same user both sides (target-hive list would omit HKU):
+        // another user's hive is still refused.
+        assert!(!rollback_hive_allowed(
+            r"HKU\S-1-5-21-1-2-3-1002",
+            current,
+            current
+        ));
+        // One SID known is enough to refuse a non-matching hive.
+        assert!(!rollback_hive_allowed(
+            r"HKU\S-1-5-21-1-2-3-1002",
+            current,
+            None
+        ));
+        assert!(!rollback_hive_allowed(
+            r"HKU\S-1-5-21-1-2-3-1002",
+            None,
+            interactive
+        ));
+        // Both unknown: not stranded.
+        assert!(rollback_hive_allowed(
+            r"HKU\S-1-5-21-1-2-3-1002",
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn cap_prune_never_untracks_active_or_new_plan() {
+        let recorded: Vec<String> = (0..18)
+            .map(|i| format!("{{00000000-0000-0000-0000-{i:012}}}"))
+            .collect();
+        let active = recorded[0].clone();
+        let new = recorded[17].clone();
+        // Oldest is active: it is skipped, the next oldest go
+        // first, and the just-created plan is never a candidate.
+        let candidates = cap_prune_candidates(&recorded, Some(&active), &new);
+        assert_eq!(candidates.len(), 16);
+        assert_eq!(candidates[0], recorded[1]);
+        assert!(!candidates.contains(&active));
+        assert!(!candidates.contains(&new));
+        // Active unreadable: nothing may be pruned, so the caller
+        // aborts with every plan still recorded.
+        assert!(cap_prune_candidates(&recorded, None, &new).is_empty());
+        // Padded active GUID still protects its plan.
+        let padded = format!("  {active}  ");
+        assert!(!cap_prune_candidates(&recorded, Some(&padded), &new).contains(&active));
+    }
+
+    #[test]
+    fn pre_cleanup_batches_never_delete_unrecorded() {
+        // Pair of 2: 14 duplicates fit the first recorded batch.
+        assert_eq!(pre_cleanup_batch_len(2, 0, 30), 14);
+        // All 14 deleted: the next batch records the rest.
+        assert_eq!(pre_cleanup_batch_len(2, 0, 16), 14);
+        assert_eq!(pre_cleanup_batch_len(2, 0, 2), 2);
+        // Failures stay recorded and shrink the next batch.
+        assert_eq!(pre_cleanup_batch_len(2, 10, 30), 4);
+        // Failures fill the record: no further deletion may run.
+        assert_eq!(pre_cleanup_batch_len(2, 14, 30), 0);
+        assert_eq!(pre_cleanup_batch_len(1, 15, 30), 0);
+        assert_eq!(pre_cleanup_batch_len(2, 0, 0), 0);
+    }
+
+    #[test]
+    fn expand_type_follows_source_not_or() {
+        // Original present: its type wins both ways.
+        assert!(restore_expand_type(true, true, false));
+        assert!(!restore_expand_type(true, false, true));
+        // No original: the current value's type stands.
+        assert!(restore_expand_type(false, true, true));
+        assert!(!restore_expand_type(false, true, false));
+        // Snapshot branches: still-ours carries the original type
+        // even when current text is identical under the other
+        // type; a newer manual change carries the current type;
+        // no last-written proof carries the original type.
+        let text = Some("GpuPreference=1;");
+        assert!(snapshot_expand_type(
+            text,
+            Some("GpuPreference=2;"),
+            Some("GpuPreference=2;"),
+            true,
+            false
+        ));
+        assert!(!snapshot_expand_type(
+            text,
+            Some("GpuPreference=2;"),
+            Some("GpuPreference=2;"),
+            false,
+            true
+        ));
+        assert!(snapshot_expand_type(
+            text,
+            Some("GpuPreference=2;"),
+            Some("GpuPreference=1;"),
+            false,
+            true
+        ));
+        assert!(snapshot_expand_type(text, None, None, true, false));
+        // No original captured: stripped current keeps its type.
+        assert!(snapshot_expand_type(
+            None,
+            Some("GpuPreference=2;"),
+            Some("GpuPreference=2;AutoHDR=1;"),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn decode_reg_value_refuses_unpaired_surrogate() {
+        // "A" + unpaired high surrogate + NUL, REG_SZ.
+        let buf: Vec<u8> = [0x41u16, 0xD800, 0x0000]
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert!(decode_reg_value(1, &buf).is_err());
+        assert!(decode_reg_value(2, &buf).is_err());
+        assert!(decode_reg_value(7, &buf).is_err());
+        // Valid pair still decodes exactly.
+        let ok: Vec<u8> = "A\u{1F600}\0"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(
+            decode_reg_value(1, &ok).unwrap(),
+            RegVal::Str("A\u{1F600}".to_string())
+        );
+    }
+
+    #[test]
+    fn scheme_list_canonicalizes_guid_identity() {
+        let guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        // Same plan, different case/whitespace, same name: one plan.
+        let out = validate_scheme_list(vec![
+            (guid.to_string(), "Maximum".to_string()),
+            (
+                format!("  {}  ", guid.to_ascii_uppercase()),
+                "Maximum".to_string(),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(out, vec![(guid.to_string(), "Maximum".to_string())]);
+        // Same plan under two names: list untrustworthy.
+        assert!(validate_scheme_list(vec![
+            (guid.to_string(), "Maximum".to_string()),
+            (guid.to_ascii_uppercase(), "Efficient".to_string()),
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn gpu_original_expand_flag_round_trips() {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            r"hkcu|c:\apps\game.exe".to_string(),
+            serde_json::json!({"original": "GpuPreference=1;", "last_written": "GpuPreference=2;", "original_expand": true}),
+        );
+        let (original, last, expand) = original_entry(&map, "HKCU", r"C:\Apps\Game.exe").unwrap();
+        assert_eq!(original.as_deref(), Some("GpuPreference=1;"));
+        assert_eq!(last.as_deref(), Some("GpuPreference=2;"));
+        assert!(expand);
+        // Legacy entry without the flag reads as REG_SZ.
+        map.insert(
+            r"hkcu|c:\apps\old.exe".to_string(),
+            serde_json::json!({"original": "GpuPreference=1;", "last_written": null}),
+        );
+        assert!(!original_entry(&map, "HKCU", r"C:\Apps\Old.exe").unwrap().2);
     }
 }

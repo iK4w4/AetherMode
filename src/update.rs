@@ -825,11 +825,53 @@ pub fn old_exe_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Why replacing the exe failed, typed so callers never string-
+/// match the message to learn whether the original survived.
+#[derive(Debug)]
+pub enum ReplaceExeError {
+    /// Nothing was changed, or the original was restored: the exe
+    /// at the original path is intact.
+    Intact(String),
+    /// The new exe could not be installed AND the original could
+    /// not be restored: the previous exe sits at the .old path
+    /// and the rollback marker must stay for the next launch.
+    RestoreFailed(String),
+}
+
+impl ReplaceExeError {
+    pub fn message(&self) -> &str {
+        match self {
+            ReplaceExeError::Intact(message) | ReplaceExeError::RestoreFailed(message) => message,
+        }
+    }
+
+    pub fn exe_intact(&self) -> bool {
+        matches!(self, ReplaceExeError::Intact(_))
+    }
+}
+
+impl std::fmt::Display for ReplaceExeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 /// Replace `exe` with `new_exe`: running exe -> .old, new -> exe.
 /// On any failure the original is restored. Caller restarts afterwards;
 /// the .old file is cleaned on next launch (it is the running image
 /// until then, so it cannot be deleted now).
-pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
+pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), ReplaceExeError> {
+    replace_exe_with_restore(exe, new_exe, |old, exe| std::fs::rename(old, exe))
+}
+
+/// replace_exe with the restore step injectable, so the restore-
+/// failure path (original stranded at .old) is testable without
+/// racing filesystem permissions mid-swap.
+fn replace_exe_with_restore(
+    exe: &Path,
+    new_exe: &Path,
+    restore: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ReplaceExeError> {
     let old = old_exe_path(exe);
     let marker = old_marker_path(exe);
     let marker_ours =
@@ -837,28 +879,30 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
     // An unmarked .old file is not ours to delete: it may be the
     // user's own copy. Stop before touching anything and name it.
     if old.exists() && !marker_ours {
-        return Err(format!(
+        return Err(ReplaceExeError::Intact(format!(
             "{} already exists and was not left by an update; move or delete it, then retry. Nothing was changed",
             old.display()
-        ));
+        )));
     }
     if old.exists() {
         std::fs::remove_file(&old).map_err(|e| {
-            format!(
+            ReplaceExeError::Intact(format!(
                 "could not remove previous update copy {}: {e}",
                 old.display()
-            )
+            ))
         })?;
     }
     // Marker first, so a crash after the rename still proves the
     // .old file is ours; a marker failure aborts before the exe
     // moves, never after.
-    write_marker(&marker, "aethermode update")?;
+    write_marker(&marker, "aethermode update").map_err(ReplaceExeError::Intact)?;
     if let Err(e) = std::fs::rename(exe, &old) {
         if !marker_ours {
             let _ = std::fs::remove_file(&marker);
         }
-        return Err(format!("could not move current exe aside: {e}"));
+        return Err(ReplaceExeError::Intact(format!(
+            "could not move current exe aside: {e}"
+        )));
     }
     match std::fs::rename(new_exe, exe).or_else(|_| {
         // Cross-volume fallback: copy, then flush the copy to
@@ -880,16 +924,18 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
             // Restore, and say plainly if the restore itself failed
             // instead of claiming the original is back.
             let _ = std::fs::remove_file(exe);
-            match std::fs::rename(&old, exe) {
+            match restore(&old, exe) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&marker);
-                    Err(format!("could not install new exe, original restored: {e}"))
+                    Err(ReplaceExeError::Intact(format!(
+                        "could not install new exe, original restored: {e}"
+                    )))
                 }
-                Err(restore) => Err(format!(
+                Err(restore) => Err(ReplaceExeError::RestoreFailed(format!(
                     "could not install new exe ({e}) and could not restore the original ({restore}); the previous exe is at {} - rename it back to {}",
                     old.display(),
                     exe.display()
-                )),
+                ))),
             }
         }
     }
@@ -1044,8 +1090,8 @@ fn cleanup_stale_staged_updates_at(
 }
 
 // --- Update relaunch: pending marker + rollback ---
-// Sequence: old copy downloads, verifies, swaps exe (old -> .old,
-// new -> exe), writes this marker, spawns the new exe with
+// Sequence: old copy downloads, verifies, writes this marker,
+// swaps exe (old -> .old, new -> exe), spawns the new exe with
 // UPDATED_ARG, then closes cleanly. The new copy waits for the
 // single-instance mutex (platform::already_running), starts, and on
 // its first rendered frame clears the marker and deletes .old. If
@@ -1120,6 +1166,38 @@ fn pending_marker_is_ours(exe: &Path) -> bool {
             == "aethermode update pending"
 }
 
+/// Rollback backup state, distinguishing "provably nothing to roll
+/// back to" from "could not tell" (locked/unreadable marker, metadata
+/// error). Only the former may clear the pending marker; treating a
+/// transient read failure as absence abandoned a valid marked backup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RollbackBackup {
+    Ours,
+    Absent,
+    Unknown,
+}
+
+fn rollback_backup_state(exe: &Path) -> RollbackBackup {
+    let old = old_exe_path(exe);
+    let marker = old_marker_path(exe);
+    match old.try_exists() {
+        Ok(false) => return RollbackBackup::Absent,
+        Ok(true) => {}
+        Err(_) => return RollbackBackup::Unknown,
+    }
+    match read_small_text(&marker, 1024) {
+        Some(text) if text.trim() == "aethermode update" => RollbackBackup::Ours,
+        Some(_) => RollbackBackup::Absent,
+        None => match marker.try_exists() {
+            // Marker file exists but could not be read (locked,
+            // oversized, invalid UTF-8): unknown, keep the guard.
+            Ok(true) => RollbackBackup::Unknown,
+            Ok(false) => RollbackBackup::Absent,
+            Err(_) => RollbackBackup::Unknown,
+        },
+    }
+}
+
 /// Called once per launch before the UI starts. Returns true when
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
@@ -1134,10 +1212,7 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
             if rollback_to_old(exe) {
                 return true;
             }
-            if !old_exe_path(exe).exists()
-                || !read_small_text(&old_marker_path(exe), 1024)
-                    .is_some_and(|text| text.trim() == "aethermode update")
-            {
+            if rollback_backup_state(exe) == RollbackBackup::Absent {
                 let _ = std::fs::remove_file(pending_marker_path(exe));
             }
         }
@@ -1150,11 +1225,7 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
         return false;
     }
     let attempts = attempts.saturating_add(1);
-    if attempts > MAX_UPDATE_ATTEMPTS
-        && (!old_exe_path(exe).exists()
-            || !read_small_text(&old_marker_path(exe), 1024)
-                .is_some_and(|text| text.trim() == "aethermode update"))
-    {
+    if attempts > MAX_UPDATE_ATTEMPTS && rollback_backup_state(exe) == RollbackBackup::Absent {
         // Nothing left to roll back to: clear the stale marker
         // instead of bumping it forever.
         let _ = std::fs::remove_file(pending_marker_path(exe));
@@ -1391,6 +1462,7 @@ pub fn download_and_install_progress(
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut staged = PathBuf::new();
+    let mut staged_created = false;
     let mut write_staged: Result<(), String> = Err("write update: no staging name".into());
     for _ in 0..64 {
         staged = dir.join(format!(
@@ -1404,6 +1476,7 @@ pub fn download_and_install_progress(
             .open(&staged)
         {
             Ok(mut file) => {
+                staged_created = true;
                 write_staged = file
                     .write_all(&bytes)
                     .and_then(|()| file.sync_all())
@@ -1418,7 +1491,12 @@ pub fn download_and_install_progress(
         }
     }
     if let Err(e) = write_staged {
-        let _ = std::fs::remove_file(&staged);
+        // Only a file this process created is removed: when all
+        // staging names collided, `staged` names a pre-existing
+        // file that is not ours to delete.
+        if staged_created {
+            let _ = std::fs::remove_file(&staged);
+        }
         let _ = std::fs::remove_dir(&dir);
         return Err(e);
     }
@@ -1455,18 +1533,28 @@ fn install_staged_update(
     version: &str,
 ) -> Result<PathBuf, String> {
     let result = (|| -> Result<PathBuf, String> {
-        replace_exe(exe, staged)?;
         // The pending marker is what rolls back a new exe that
-        // cannot start: if it cannot be written, say the update
-        // IS installed but unguarded, never that nothing changed.
-        // Installed-but-marker-failed must never read as a plain
-        // failure: retrying would replace the exe again and
-        // destroy the .old rollback copy of the previous version.
-        // The "installed:" prefix tells the UI to reopen only.
-        if let Err(e) = write_pending_marker(exe, version) {
-            return Err(format!(
-                "installed:the update is installed, but its rollback marker could not be written ({e}); reopening it now"
-            ));
+        // cannot start, so it is written BEFORE the swap: a crash
+        // or power cut between swap and marker used to leave the
+        // new exe installed with no rollback guard. A marker
+        // failure now aborts before anything moves, and a crash
+        // before the swap is harmless: the old exe's first frame
+        // confirms and clears the marker, and with no marked .old
+        // copy there is nothing to roll back to.
+        write_pending_marker(exe, version).map_err(|e| {
+            format!("the update rollback marker could not be written ({e}); nothing was changed")
+        })?;
+        if let Err(e) = replace_exe(exe, staged) {
+            // Clear the marker only when the original is provably
+            // back: no marked .old copy remains. A restore failure
+            // leaves the marked .old beside a missing/partial exe,
+            // and deleting the marker there disabled the rollback
+            // that could still rescue it on the next launch.
+            let exe_intact = matches!(exe.try_exists(), Ok(true)) && e.exe_intact();
+            if exe_intact {
+                let _ = std::fs::remove_file(pending_marker_path(exe));
+            }
+            return Err(e.message().to_string());
         }
         Ok(exe.to_path_buf())
     })();
@@ -1923,6 +2011,28 @@ mod tests {
     }
 
     #[test]
+    fn rollback_backup_state_distinguishes_unknown_from_absent() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-backup-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert_eq!(rollback_backup_state(&exe), RollbackBackup::Absent);
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        // .old with no marker: not ours, provably absent as a backup.
+        assert_eq!(rollback_backup_state(&exe), RollbackBackup::Absent);
+        // Marker exists but unreadable as text (a directory): unknown,
+        // never treated as proof there is nothing to roll back to.
+        std::fs::create_dir_all(old_marker_path(&exe)).unwrap();
+        assert_eq!(rollback_backup_state(&exe), RollbackBackup::Unknown);
+        std::fs::remove_dir_all(old_marker_path(&exe)).unwrap();
+        std::fs::write(old_marker_path(&exe), "aethermode update").unwrap();
+        assert_eq!(rollback_backup_state(&exe), RollbackBackup::Ours);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn failed_install_removes_staged_file() {
         let dir =
             std::env::temp_dir().join(format!("aethermode-stage-fail-{}", std::process::id()));
@@ -1940,6 +2050,9 @@ mod tests {
         assert!(!staged.exists());
         assert!(!stage.exists());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        // The pre-swap marker does not survive a failed install:
+        // it must not count launches against the original exe.
+        assert!(!pending_marker_path(&exe).exists());
         // Success path installs and writes the pending marker.
         std::fs::remove_file(old_exe_path(&exe)).unwrap();
         std::fs::create_dir_all(&stage).unwrap();
@@ -1951,6 +2064,14 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         assert!(pending_marker_path(&exe).exists());
         assert!(!stage.exists());
+        // Marker path blocked: install aborts before the swap, so
+        // the exe is untouched and a retry is safe.
+        std::fs::remove_file(pending_marker_path(&exe)).unwrap();
+        std::fs::create_dir(pending_marker_path(&exe)).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(&staged, b"MZ-newer").unwrap();
+        assert!(install_staged_update(&exe, &staged, &stage, "0.3.6").is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2333,9 +2454,36 @@ mod tests {
         replace_exe(&exe, &new).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-old");
-        // Missing staged file: original must come back.
-        assert!(replace_exe(&exe, &dir.join("missing.exe")).is_err());
+        // Missing staged file: original must come back, typed
+        // intact so the caller may clear the rollback marker.
+        let err = replace_exe(&exe, &dir.join("missing.exe")).unwrap_err();
+        assert!(err.exe_intact(), "{err}");
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_exe_restore_failure_is_typed_not_intact() {
+        let dir =
+            std::env::temp_dir().join(format!("aethermode-upd-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherMode.exe");
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        // Missing staged file forces the restore step; the
+        // injected restore fails, stranding the original at .old.
+        let err = replace_exe_with_restore(&exe, &dir.join("missing.exe"), |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected restore failure",
+            ))
+        })
+        .unwrap_err();
+        assert!(!err.exe_intact(), "{err}");
+        assert!(matches!(err, ReplaceExeError::RestoreFailed(_)));
+        assert!(err.message().contains("rename it back"), "{err}");
+        assert!(!exe.exists());
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

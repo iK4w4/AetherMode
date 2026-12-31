@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.7
+
+### Changed
+
+- **Close dialog says what happens** — closing with unsaved edits while a task runs now states the edits will be saved before closing, and a failed save keeps the app open instead of discarding them silently.
+- **Settings glance is current** — the At a glance rows are built after the editing cards in the same frame, so the first edit shows at once without repainting continuously while settings are unsaved.
+
+### Fixed
+
+- **Plan deletion fails closed** — an unreadable active plan blocks every deletion path (apply abort, cap pruning, dedup, rollback, companion cleanup), a padded recorded GUID still matches the active plan, recorded plans are carried into a fresh snapshot instead of orphaning, the recorded-plan cap deletes only recorded eligible plans in recorded batches and aborts rather than untracking one, and a crash during duplicate cleanup can no longer orphan duplicates as unrecorded.
+- **Exactly-two counting is honest** — unrecorded or protected same-named plans explain the excess in the headline instead of failing cleanup, and a rollback retarget is validated like a backup target so it can never land on an overlay or malformed plan.
+- **Rollback hive gate** — a snapshot GPU pin under another user's hive is refused when either the current or signed-in user is known, and only an unknown signed-in user is never stranded.
+- **Registry type preserved** — `REG_EXPAND_SZ` values restore as expandable strings through write, clear, rollback and snapshot, including merged GPU preferences, and malformed UTF-16 registry text is refused instead of decoding lossily.
+- **Config home pinned** — an existing beside-exe config stays the config home even when its folder is unwritable, instead of silently switching to the per-user copy.
+- **Storage bus labels** — bus 8 reads RAID and bus 16 reads Storage Spaces.
+- **Edge Maximum sleeping tabs** — Maximum disables sleeping tabs on both Edge generations instead of leaving them on.
+- **Update swap guarded** — the rollback marker is armed before the exe swap and a marker failure aborts before swapping, a colliding pre-existing staging file is never deleted, a failed relaunch falls through to running instead of exiting silently, reopen is blocked only while an update is actually ready or restarting and never while an app restart is running, and a failed restore of the original exe is reported by type instead of guessed from message text.
+- **Verify and drift honesty** — an optional row that becomes unreadable after rewrite counts as a mismatch, drift follows the recorded plan identity over a renamed plan, a failed or panicked apply retires the saved Verified claim, and a read-only scan or drift panic reports that nothing changed instead of looping respawns.
+- **GPU verdict and Smart choice** — a hung GPU verdict worker times out and clears stale verdicts in normal use, Smart resolves from the current mode and a fresh plugged-in/battery reading, app add/choice/remove log any validation corrections, and a background app restart gates the GPU card controls.
+- **Sensor retry cap** — hung sensor polls stop auto-retrying after five timeouts and only a manual Re-scan re-arms them, not an automatic re-detect after apply or rollback.
+- **Config save cannot truncate** — a serialization failure aborts the save instead of overwriting the config with a header-only file, and a malformed legacy vendor key no longer shadows the valid one.
+- **GPU load after a gap** — counter collection after a gap over five seconds re-primes instead of showing a historical average as live load.
+
 ## 0.3.6
 
 ### Changed

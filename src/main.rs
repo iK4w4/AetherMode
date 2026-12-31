@@ -164,6 +164,85 @@ enum CloseAction {
 /// Backoff after consecutive hung sensor polls: 30 s, 60 s, then
 /// 120 s cap. Abandoned hung threads stay bounded instead of one
 /// new thread every 10 s for a whole session.
+/// Consecutive hung sensor polls before auto-retry stops: each
+/// abandoned worker may stay blocked in a hung driver forever, so
+/// retrying every 120 s for a whole session leaks threads without
+/// bound. A manual re-scan (detect) resets the count.
+fn sensor_retry_allowed(timeouts: u32) -> bool {
+    timeouts < 5
+}
+
+/// May the installed-update reopen proceed? Never while an apply/
+/// rollback/detect worker or a background app restart runs
+/// (closing mid-switch strands unknown state, and closing during
+/// an app restart strands that app closed) and never twice once
+/// restarting.
+fn reopen_update_allowed(
+    busy: bool,
+    detecting: bool,
+    notice_running: bool,
+    phase: &UpdatePhase,
+) -> bool {
+    !busy && !detecting && !notice_running && !matches!(phase, UpdatePhase::Restarting)
+}
+
+/// Which worker owns the shared message channel. Apply and
+/// Rollback mutate power settings; Detect and Drift only read.
+/// Panic/disconnect recovery differs by kind, so the kind is
+/// tracked typed instead of guessed from busy/detecting flags.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorkerJob {
+    Detect,
+    Apply,
+    Drift,
+    Rollback,
+}
+
+impl WorkerJob {
+    fn mutates(self) -> bool {
+        matches!(self, WorkerJob::Apply | WorkerJob::Rollback)
+    }
+
+    /// What a panic in this job honestly means. A read-only job
+    /// changed nothing and must not claim it may have, nor
+    /// re-detect in a loop when detection itself died.
+    fn panic_message(self) -> &'static str {
+        match self {
+            WorkerJob::Apply | WorkerJob::Rollback => {
+                "A background task stopped unexpectedly. It may have partly changed power settings; re-detecting the current state."
+            }
+            WorkerJob::Detect => {
+                "The background scan stopped unexpectedly. Nothing was changed. Press Re-scan to try again."
+            }
+            WorkerJob::Drift => {
+                "The background drift check stopped unexpectedly. Nothing was changed."
+            }
+        }
+    }
+
+    fn disconnected_message(self) -> &'static str {
+        match self {
+            WorkerJob::Apply | WorkerJob::Rollback => {
+                "Background task ended unexpectedly. It may have partly changed power settings; re-detecting the current state."
+            }
+            WorkerJob::Detect => {
+                "The background scan ended unexpectedly. Nothing was changed. Press Re-scan to try again."
+            }
+            WorkerJob::Drift => {
+                "The background drift check ended unexpectedly. Nothing was changed."
+            }
+        }
+    }
+}
+
+/// Recovery after a worker panic/disconnect: only a mutating job
+/// (Apply/Rollback) retires the verified claim and re-detects.
+/// Detect/Drift report and stop. An unknown job while busy or
+/// detecting fails closed as mutating.
+fn worker_recovery_redetects(job: Option<WorkerJob>) -> bool {
+    job.is_none_or(|job| job.mutates())
+}
+
 fn sensor_timeout_backoff(timeouts: u32) -> Duration {
     match timeouts {
         0 | 1 => Duration::from_secs(30),
@@ -600,6 +679,79 @@ fn update_confirm_due(frames_completed: u8, already_confirmed: bool) -> bool {
     !already_confirmed && frames_completed >= 1
 }
 
+/// At-a-glance rows from the config as it stands when the card
+/// renders. Built at render time, after the cards that edit these
+/// fields have run in the same frame, so a slider or segmented
+/// change shows in the glance at once: no repaint-every-frame
+/// while settings are dirty, and no first-edit lag.
+fn glance_rows(cfg: &Config) -> Vec<(&'static str, String)> {
+    // Five rows on one label/value grid. Values wrap whole:
+    // nothing elides, so the glance never hides a number.
+    vec![
+        (
+            "Maximum",
+            format!(
+                "{}% plugged in \u{b7} {}% battery \u{b7} {}",
+                cfg.maximum_brightness,
+                cfg.maximum_brightness_battery,
+                if cfg.maximum_refresh_hz == 0 {
+                    "display max".to_string()
+                } else {
+                    format!("{} Hz", cfg.maximum_refresh_hz)
+                }
+            ),
+        ),
+        (
+            "Efficient",
+            format!(
+                "{}% plugged in \u{b7} {}% battery \u{b7} {}",
+                cfg.efficient_brightness_plugged,
+                cfg.efficient_brightness,
+                if cfg.efficient_refresh_hz == 0 {
+                    "smart refresh".to_string()
+                } else {
+                    format!("{} Hz", cfg.efficient_refresh_hz)
+                }
+            ),
+        ),
+        (
+            "Timers",
+            format!(
+                "Maximum sleep {}/{} \u{b7} screen {}/{} \u{b7} Efficient sleep {}/{} \u{b7} screen {}/{} min (plugged in/battery)",
+                cfg.maximum_standby_minutes,
+                cfg.maximum_standby_battery_minutes,
+                cfg.maximum_monitor_minutes,
+                cfg.maximum_monitor_battery_minutes,
+                cfg.efficient_standby_plugged_minutes,
+                cfg.efficient_standby_minutes,
+                cfg.efficient_monitor_plugged_minutes,
+                cfg.efficient_monitor_minutes
+            ),
+        ),
+        (
+            "Battery",
+            format!(
+                "Energy Saver {}% Efficient \u{b7} {}% Maximum guard \u{b7} warning {}% \u{b7} idle dim {}%",
+                cfg.efficient_energy_saver_percent,
+                cfg.maximum_energy_saver_percent,
+                cfg.low_battery_warning_percent,
+                cfg.efficient_dimmed_brightness_percent
+            ),
+        ),
+        (
+            "Browser",
+            format!(
+                "GPU {} \u{b7} saver {} \u{b7} {}",
+                ["Smart", "Discrete", "Integrated"]
+                    [cfg.browser_gpu_preference.min(2) as usize],
+                ["Moderate", "Balanced", "Maximum"]
+                    [cfg.efficient_memory_saver_level.min(2) as usize],
+                fan_boost_label()
+            ),
+        ),
+    ]
+}
+
 struct App {
     ctx: egui::Context,
     hw: Option<Hardware>,
@@ -691,6 +843,7 @@ struct App {
     gpu_verdicts: Vec<(String, AppGpuVerdict)>,
     gpu_verdict_at: Option<Instant>,
     gpu_verdict_rx: Option<Receiver<Vec<(String, AppGpuVerdict)>>>,
+    gpu_verdict_started: Option<Instant>,
     /// Per-app GPU status (exists, running, Windows readback),
     /// refreshed at most every 2 s per app: app_running enumerates
     /// every process, so reading it, the registry readback and
@@ -702,6 +855,8 @@ struct App {
     /// Result of a background app restart, for the toast.
     notice_rx: Option<Receiver<(String, bool)>>,
     rx: Option<Receiver<Msg>>,
+    /// Kind of worker that owns `rx`, for panic/disconnect recovery.
+    worker_job: Option<WorkerJob>,
     /// Latest live sensor snapshot (real values only, fields may be empty).
     sensors: Sensors,
     sensor_rx: Option<Receiver<Sensors>>,
@@ -848,6 +1003,7 @@ impl App {
             gpu_verdicts: Vec::new(),
             gpu_verdict_at: None,
             gpu_verdict_rx: None,
+            gpu_verdict_started: None,
             gpu_app_status: std::collections::HashMap::new(),
             restart_target: None,
             notice_rx: None,
@@ -893,6 +1049,7 @@ impl App {
             already_running,
             close_confirmed: false,
             rx: None,
+            worker_job: None,
             sensors: Sensors::default(),
             sensor_rx: None,
             sensor_inflight: false,
@@ -1446,25 +1603,37 @@ impl App {
     /// Run a job on a worker thread. Panics are caught and reported, the
     /// channel always gets a terminal message, and the UI is repainted on
     /// every send so progress never waits for the next input event.
-    fn spawn<F>(&mut self, job: F)
+    fn spawn<F>(&mut self, kind: WorkerJob, job: F)
     where
         F: FnOnce(Sender<Msg>, egui::Context) + Send + 'static,
     {
         let (tx, rx) = channel();
         self.rx = Some(rx);
+        self.worker_job = Some(kind);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let tx_panic = tx.clone();
             let ctx_panic = ctx.clone();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(tx, ctx)));
             if result.is_err() {
-                let _ = tx_panic.send(Msg::Panicked(
-                    "A background task stopped unexpectedly. Nothing else was changed by that task."
-                        .into(),
-                ));
+                let _ = tx_panic.send(Msg::Panicked(kind.panic_message().into()));
                 ctx_panic.request_repaint();
             }
         });
+    }
+
+    /// Manual Re-scan (button or F5/Ctrl+R): the user's explicit
+    /// retry, so it also resets the hung-sensor-poll cap. Auto
+    /// re-detects after apply/rollback/panic must not: they would
+    /// silently re-arm sensor polling into a hung driver the cap
+    /// had already stopped, leaking abandoned threads again.
+    fn rescan_async(&mut self) {
+        if self.detecting || self.busy {
+            return;
+        }
+        self.sensor_timeouts = 0;
+        self.sensor_retry_after = None;
+        self.detect_async();
     }
 
     fn detect_async(&mut self) {
@@ -1473,7 +1642,7 @@ impl App {
         }
         self.detecting = true;
         let cfg = self.cfg.clone();
-        self.spawn(move |tx, ctx| {
+        self.spawn(WorkerJob::Detect, move |tx, ctx| {
             let hw = platform::detect_with_config(&cfg);
             let current = platform::current_mode(&cfg, hw.machine_kind());
             let _ = tx.send(Msg::Detected(Box::new(hw), current));
@@ -1559,15 +1728,24 @@ impl App {
                         self.sensor_started = None;
                         self.sensor_rx = None;
                         self.sensor_timeouts = self.sensor_timeouts.saturating_add(1);
-                        let backoff = sensor_timeout_backoff(self.sensor_timeouts);
-                        self.sensor_retry_after = Some(Instant::now() + backoff);
-                        self.push_log(
-                            format!(
-                                "Sensor poll timed out; retrying in {} s.",
-                                backoff.as_secs()
-                            ),
-                            LogLevel::Warn,
-                        );
+                        if sensor_retry_allowed(self.sensor_timeouts) {
+                            let backoff = sensor_timeout_backoff(self.sensor_timeouts);
+                            self.sensor_retry_after = Some(Instant::now() + backoff);
+                            self.push_log(
+                                format!(
+                                    "Sensor poll timed out; retrying in {} s.",
+                                    backoff.as_secs()
+                                ),
+                                LogLevel::Warn,
+                            );
+                        } else {
+                            // Stop spawning workers into a hung driver:
+                            // each abandoned thread may never return.
+                            self.push_log(
+                                "Sensor polls keep timing out, so live polling stopped. Press Re-scan to try again.".into(),
+                                LogLevel::Warn,
+                            );
+                        }
                     }
                 }
             }
@@ -1590,10 +1768,11 @@ impl App {
             return;
         };
         let age = self.last_sensor_poll.map(|t| t.elapsed());
-        let retry_blocked = self
-            .sensor_retry_after
-            .map(|at| Instant::now() < at)
-            .unwrap_or(false);
+        let retry_blocked = !sensor_retry_allowed(self.sensor_timeouts)
+            || self
+                .sensor_retry_after
+                .map(|at| Instant::now() < at)
+                .unwrap_or(false);
         if !retry_blocked && poll_due(age, cadence, self.sensor_inflight) {
             self.sensor_inflight = true;
             self.sensor_started = Some(Instant::now());
@@ -1688,6 +1867,12 @@ impl App {
 
     /// Save with the same words everywhere: the Settings save bar and
     /// Ctrl+S share this, so the result never reads two ways.
+    fn log_corrections(&mut self, corrections: &[String]) {
+        for c in corrections {
+            self.push_log(format!("Settings corrected: {c}"), LogLevel::Warn);
+        }
+    }
+
     fn save_settings_ui(&mut self) {
         if self.update_phase.installing() {
             self.toast("Update is installing. Save when it finishes.".into(), false);
@@ -1715,10 +1900,18 @@ impl App {
     /// preference lands at once (HKCU, no admin), settings save
     /// themselves, and the toast names the resolved value.
     fn apply_gpu_app_now(&mut self, app: &GpuApp) -> (String, bool) {
-        let mode = match self.state.last_mode.as_deref() {
-            Some("Efficient") => Mode::Efficient,
-            Some("Maximum") => Mode::Maximum,
-            _ => self.target,
+        // Resolve Smart against the mode actually running, not the
+        // last verified one: an external plan switch makes the
+        // historical mode the wrong answer. Mixed/Unknown fall back
+        // to the last verified mode, then the picked target.
+        let mode = match self.current {
+            CurrentMode::Maximum => Mode::Maximum,
+            CurrentMode::Efficient => Mode::Efficient,
+            _ => match self.state.last_mode.as_deref() {
+                Some("Efficient") => Mode::Efficient,
+                Some("Maximum") => Mode::Maximum,
+                _ => self.target,
+            },
         };
         let (on_ac, hybrid, has_discrete) = match &self.hw {
             Some(hw) => {
@@ -1727,7 +1920,11 @@ impl App {
                     && real
                         .iter()
                         .any(|g| is_discrete_gpu(g) || !is_integrated_gpu(g));
-                (hw.on_ac, hybrid, hw.has_discrete_gpu())
+                (
+                    platform::power_source_now().or(hw.on_ac),
+                    hybrid,
+                    hw.has_discrete_gpu(),
+                )
             }
             None => (None, true, true),
         };
@@ -1827,9 +2024,12 @@ impl App {
             preference: 0,
         };
         self.cfg.gpu_apps.push(app.clone());
-        if let Err(e) = self.save_settings() {
-            self.toast(format!("Save failed: {e}"), false);
-            return;
+        match self.save_settings() {
+            Ok(corrections) => self.log_corrections(&corrections),
+            Err(e) => {
+                self.toast(format!("Save failed: {e}"), false);
+                return;
+            }
         }
         let (msg, ok) = self.apply_gpu_app_now(&app);
         self.toast(msg, ok);
@@ -1927,7 +2127,7 @@ impl App {
         );
         let cfg = self.cfg.clone();
         let hw = self.hw.clone().unwrap_or_default();
-        self.spawn(move |tx, ctx| {
+        self.spawn(WorkerJob::Apply, move |tx, ctx| {
             let tx_progress = tx.clone();
             let ctx_progress = ctx.clone();
             let mut progress = move |label: String, frac: f32| {
@@ -1965,7 +2165,7 @@ impl App {
         self.progress_label = format!("Checking {} drift...", self.target.label());
         let cfg = self.cfg.clone();
         let mode = self.target;
-        self.spawn(move |tx, ctx| {
+        self.spawn(WorkerJob::Drift, move |tx, ctx| {
             let lines = platform::drift_check(mode, &cfg);
             let _ = tx.send(Msg::Drift(lines));
             ctx.request_repaint();
@@ -1983,7 +2183,7 @@ impl App {
         self.progress = 0.0;
         self.progress_label = "Rolling back...".into();
         self.push_log("--- Roll back ---".into(), LogLevel::Info);
-        self.spawn(move |tx, ctx| {
+        self.spawn(WorkerJob::Rollback, move |tx, ctx| {
             let result = platform::rollback_last();
             let _ = tx.send(Msg::RolledBack(result));
             ctx.request_repaint();
@@ -2068,23 +2268,6 @@ impl App {
                     self.update_progress_rx = None;
                     self.update_ready_exe = Some(exe);
                     self.reopen_updated(ctx);
-                }
-                Ok(Err(e)) if e.starts_with("installed:") => {
-                    // Exe already replaced; only reopen. A retry
-                    // that reinstalled would destroy the .old
-                    // rollback copy of the previous version.
-                    self.update_install_rx = None;
-                    self.update_progress_rx = None;
-                    self.push_log(
-                        format!("Update {}.", e.trim_start_matches("installed:")),
-                        LogLevel::Warn,
-                    );
-                    if let Ok(exe) = std::env::current_exe() {
-                        self.update_ready_exe = Some(exe);
-                        self.reopen_updated(ctx);
-                    } else {
-                        self.update_phase = UpdatePhase::Failed(e);
-                    }
                 }
                 Ok(Err(e)) => {
                     self.update_install_rx = None;
@@ -2183,6 +2366,22 @@ impl App {
     /// mutex, so it can never land on "already running". A failed
     /// spawn keeps this window open with a retry that only reopens.
     fn reopen_updated(&mut self, ctx: &egui::Context) {
+        if !reopen_update_allowed(
+            self.busy,
+            self.detecting,
+            self.notice_rx.is_some(),
+            &self.update_phase,
+        ) {
+            if self.update_ready_exe.is_some()
+                && !matches!(self.update_phase, UpdatePhase::Restarting)
+            {
+                self.update_phase = UpdatePhase::Failed(
+                    "the update is installed; reopen it from About when the current task finishes"
+                        .into(),
+                );
+            }
+            return;
+        }
         let Some(exe) = self.update_ready_exe.clone() else {
             return;
         };
@@ -2218,10 +2417,41 @@ impl App {
     }
 
     fn install_update(&mut self) {
+        // The reopen guard applies only to reopening an installed
+        // update. A fresh download may start while a scan or an
+        // app restart runs; reopen_updated re-checks the guard
+        // when the install lands and defers the reopen honestly.
+        let reopening =
+            self.update_ready_exe.is_some() || matches!(self.update_phase, UpdatePhase::Restarting);
+        if reopening
+            && !reopen_update_allowed(
+                self.busy,
+                self.detecting,
+                self.notice_rx.is_some(),
+                &self.update_phase,
+            )
+        {
+            self.toast(
+                if matches!(self.update_phase, UpdatePhase::Restarting) {
+                    "The updated app is already reopening.".into()
+                } else if self.notice_rx.is_some() && !self.busy && !self.detecting {
+                    "Wait for the app restart to finish before reopening the updated app.".into()
+                } else {
+                    "Wait for the current task to finish before reopening the updated app.".into()
+                },
+                false,
+            );
+            return;
+        }
         // Retry after a failed reopen only reopens; no re-download.
+        // Already restarting with nothing to reopen: never fall
+        // through into a fresh download mid-restart.
         if self.update_ready_exe.is_some() {
             let ctx = self.ctx.clone();
             self.reopen_updated(&ctx);
+            return;
+        }
+        if matches!(self.update_phase, UpdatePhase::Restarting) {
             return;
         }
         let Some(release) = self.update_release.clone() else {
@@ -2352,6 +2582,15 @@ impl App {
                         self.push_log_group(m.clone(), LogLevel::Info, group);
                     }
                     let ok = report.fully_verified() && !report.aborted_before_changes();
+                    if !ok && !report.aborted_before_changes() {
+                        // A partly-applied mode replaces the verified
+                        // one: the saved green claim must not survive
+                        // it. last_mode stays as history; verify_ok
+                        // is the claim, and it retires here.
+                        self.state.verify_ok = false;
+                        self.drift.clear();
+                        self.save_state_logged();
+                    }
                     if ok {
                         self.state.last_mode = Some(report.mode.clone());
                         self.state.last_apply_time = report.finished_at.clone();
@@ -2369,12 +2608,14 @@ impl App {
                     // Re-detect on a fresh channel. The old receiver is
                     // finished; keeping it would report a phantom crash.
                     self.rx = None;
+                    self.worker_job = None;
                     self.detect_async();
                     spawned_new = self.rx.is_some();
                     break;
                 }
                 Ok(Msg::Detected(mut hw, current)) => {
                     self.detecting = false;
+                    self.worker_job = None;
                     self.current = current;
                     if !self.first_detect_done {
                         self.first_detect_done = true;
@@ -2422,6 +2663,7 @@ impl App {
                 Ok(Msg::Drift(lines)) => {
                     self.busy = false;
                     self.busy_since = None;
+                    self.worker_job = None;
                     for line in &lines {
                         let level = drift_log_level(line);
                         self.push_log_group(line.clone(), level, LogGroup::Apply);
@@ -2470,6 +2712,7 @@ impl App {
                     }
                     self.diag_dirty = true;
                     self.rx = None;
+                    self.worker_job = None;
                     self.detect_async();
                     spawned_new = self.rx.is_some();
                     break;
@@ -2478,8 +2721,30 @@ impl App {
                     self.busy = false;
                     self.busy_since = None;
                     self.detecting = false;
+                    let job = self.worker_job.take();
+                    if worker_recovery_redetects(job) {
+                        // A mutating worker may have changed/
+                        // activated plans before dying: retire the
+                        // verified claim and re-read the machine
+                        // instead of presenting the pre-crash plan
+                        // as current.
+                        self.state.verify_ok = false;
+                        self.drift.clear();
+                        self.save_state_logged();
+                    }
+                    // Detect/Drift changed nothing: report and
+                    // stop. Re-detecting after a Detect panic
+                    // loops on the same failure, and retiring
+                    // the verified claim for a read-only job
+                    // throws away a claim nothing invalidated.
                     self.push_log(msg.clone(), LogLevel::Error);
                     self.toast(msg, false);
+                    self.rx = None;
+                    if worker_recovery_redetects(job) {
+                        self.detect_async();
+                        spawned_new = self.rx.is_some();
+                    }
+                    break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -2492,16 +2757,42 @@ impl App {
             // A follow-up job (re-detect) already owns self.rx.
         } else if disconnected {
             if self.busy || self.detecting {
-                // Worker ended without a terminal message.
+                // Worker ended without a terminal message: same
+                // handling as a panic, by job kind. Only a
+                // mutating job retires the verified claim and
+                // re-detects; Detect/Drift report and stop.
                 self.busy = false;
                 self.busy_since = None;
                 self.detecting = false;
-                let msg =
-                    "Background task ended unexpectedly. Check the log and try again.".to_string();
+                let job = self.worker_job.take();
+                if worker_recovery_redetects(job) {
+                    self.state.verify_ok = false;
+                    self.drift.clear();
+                    self.save_state_logged();
+                }
+                let msg = job
+                    .map(|job| job.disconnected_message())
+                    .unwrap_or(
+                        "Background task ended unexpectedly. It may have partly changed power settings; re-detecting the current state.",
+                    )
+                    .to_string();
                 self.push_log(msg.clone(), LogLevel::Error);
                 self.toast(msg, false);
+                // Mirror the Panicked branch: clear the dead
+                // receiver BEFORE detect_async installs the new
+                // one, and keep the new receiver. Clearing after
+                // wedged detecting=true with no receiver, so
+                // polling and Re-scan both dead-ended.
+                self.rx = None;
+                if worker_recovery_redetects(job) {
+                    // The re-detect owns the new self.rx and
+                    // detecting; nothing after this clears either.
+                    self.detect_async();
+                }
+            } else {
+                self.worker_job = None;
+                self.rx = None;
             }
-            self.rx = None;
         } else {
             self.rx = Some(rx);
         }
@@ -3412,7 +3703,7 @@ impl App {
                 if self.tab != Tab::Scan {
                     self.go_to_tab(Tab::Scan);
                 }
-                self.detect_async();
+                self.rescan_async();
             }
             RefreshKeyAction::AlreadyScanning => {
                 self.toast("Already scanning this machine.".into(), true)
@@ -4179,13 +4470,27 @@ impl App {
             }
             Modal::CloseBusy if !self.busy && self.update_phase.busy() => (
                 "Update still running",
-                "An update is downloading right now. Closing now cancels it; nothing is installed until the download verifies. Wait for it to finish, or close anyway.".to_string(),
+                format!(
+                    "An update is downloading right now. Closing now cancels it; nothing is installed until the download verifies. Wait for it to finish, or close anyway.{}",
+                    if self.settings_dirty() {
+                        " Any unsaved settings edits will be saved before closing; if saving fails, the app stays open."
+                    } else {
+                        ""
+                    }
+                ),
                 "Close anyway",
                 BtnKind::DangerFilled,
             ),
             Modal::CloseBusy => (
                 "Apply still running",
-                "A mode is being applied right now. Closing now can leave settings half-applied. Wait for it to finish, or close anyway.".to_string(),
+                format!(
+                    "A mode is being applied right now. Closing now can leave settings half-applied. Wait for it to finish, or close anyway.{}",
+                    if self.settings_dirty() {
+                        " Any unsaved settings edits will be saved before closing; if saving fails, the app stays open."
+                    } else {
+                        ""
+                    }
+                ),
                 "Close anyway",
                 BtnKind::DangerFilled,
             ),
@@ -4540,7 +4845,10 @@ impl App {
                                     .into(),
                                 false,
                             );
-                        } else {
+                        } else if self.save_before_exit() {
+                            // Unsaved edits are saved, never silently
+                            // discarded by the busy-close path; a
+                            // failed save keeps the app open.
                             self.close_confirmed = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -5420,7 +5728,7 @@ impl App {
             )
             .clicked()
             {
-                self.detect_async();
+                self.rescan_async();
             }
             if theme::button_icon(
                 ui,
@@ -6151,7 +6459,7 @@ impl App {
             .clicked()
             {
                 self.go_to_tab(Tab::Scan);
-                self.detect_async();
+                self.rescan_async();
             }
         });
 
@@ -8159,14 +8467,33 @@ impl App {
                     self.gpu_verdicts = verdicts;
                     self.gpu_verdict_at = Some(Instant::now());
                     self.gpu_verdict_rx = None;
+                    self.gpu_verdict_started = None;
                 }
                 Err(TryRecvError::Disconnected) => {
                     // Worker died: clear so refresh can retry in
                     // 10 s instead of wedging stale for the session.
                     self.gpu_verdict_at = Some(Instant::now());
                     self.gpu_verdict_rx = None;
+                    self.gpu_verdict_started = None;
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => {
+                    // Hung verdict worker: abandon it after 15 s and
+                    // clear the displayed verdicts instead of showing
+                    // a pre-transition GPU as current forever. The
+                    // late result lands on a dropped receiver. This
+                    // lives with the verdict poll itself: it used to
+                    // sit in poll_update's install-empty arm, where
+                    // it only ran during an update download.
+                    if self
+                        .gpu_verdict_started
+                        .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
+                    {
+                        self.gpu_verdict_rx = None;
+                        self.gpu_verdict_started = None;
+                        self.gpu_verdicts.clear();
+                        self.gpu_verdict_at = Some(Instant::now());
+                    }
+                }
             }
         }
         let stale = self
@@ -8177,6 +8504,7 @@ impl App {
             let apps = self.cfg.gpu_apps.clone();
             let (tx, rx) = channel();
             self.gpu_verdict_rx = Some(rx);
+            self.gpu_verdict_started = Some(Instant::now());
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
                 let verdicts = apps
@@ -8196,7 +8524,10 @@ impl App {
         // Mutations wait while an update is installing/reopening:
         // the exe is mid-swap and settings saved now would race
         // the relaunched copy.
-        let busy = self.busy || self.update_phase.installing();
+        // A background app restart also gates Launch/Restart: the
+        // worker closing the target must not race a manual launch
+        // into duplicate starts.
+        let busy = self.busy || self.update_phase.installing() || self.notice_rx.is_some();
         let has_discrete = self.hw.as_ref().map(|h| h.has_discrete_gpu());
         let mut add_clicked = false;
         let mut remove_at: Option<usize> = None;
@@ -8485,7 +8816,8 @@ impl App {
         if let Some(index) = choice_at {
             if let Some(app) = self.cfg.gpu_apps.get(index).cloned() {
                 match self.save_settings() {
-                    Ok(_) => {
+                    Ok(corrections) => {
+                        self.log_corrections(&corrections);
                         let (msg, ok) = self.apply_gpu_app_now(&app);
                         self.gpu_app_status.remove(&app.path);
                         self.toast(msg, ok);
@@ -8502,7 +8834,8 @@ impl App {
                 // of a success toast over a removal that returns on
                 // next launch with its preference already cleared.
                 match self.save_settings() {
-                    Ok(_) => {
+                    Ok(corrections) => {
+                        self.log_corrections(&corrections);
                         self.gpu_app_icons.remove(&removed.path);
                         self.gpu_app_status.remove(&removed.path);
                         match platform::clear_gpu_app_pref(&removed.path) {
@@ -8782,9 +9115,12 @@ impl App {
         // the exe is mid-swap and settings saved now would race
         // the relaunched copy.
         let busy = self.busy || self.update_phase.installing();
-        if self.settings_dirty() {
-            self.diag_dirty = true;
-        }
+        // No repaint request here: the At-a-glance rows are built
+        // from cfg when the card renders, after the editing cards
+        // in the same frame, so they never lag an edit. Asking for
+        // a repaint whenever settings were dirty spun the UI at
+        // full frame rate for the whole unsaved session, and the
+        // dirty check at the top still missed the first edit.
         let width = ui.available_width();
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         ui.label(theme::rt(
@@ -9176,72 +9512,8 @@ impl App {
             });
             picked_speed
         };
-        // Five rows on one label/value grid. Values wrap whole:
-        // nothing elides, so the glance never hides a number.
-        let glance: Vec<(&str, String)> = vec![
-            (
-                "Maximum",
-                format!(
-                    "{}% plugged in \u{b7} {}% battery \u{b7} {}",
-                    self.cfg.maximum_brightness,
-                    self.cfg.maximum_brightness_battery,
-                    if self.cfg.maximum_refresh_hz == 0 {
-                        "display max".to_string()
-                    } else {
-                        format!("{} Hz", self.cfg.maximum_refresh_hz)
-                    }
-                ),
-            ),
-            (
-                "Efficient",
-                format!(
-                    "{}% plugged in \u{b7} {}% battery \u{b7} {}",
-                    self.cfg.efficient_brightness_plugged,
-                    self.cfg.efficient_brightness,
-                    if self.cfg.efficient_refresh_hz == 0 {
-                        "smart refresh".to_string()
-                    } else {
-                        format!("{} Hz", self.cfg.efficient_refresh_hz)
-                    }
-                ),
-            ),
-            (
-                "Timers",
-                format!(
-                    "Maximum sleep {}/{} \u{b7} screen {}/{} \u{b7} Efficient sleep {}/{} \u{b7} screen {}/{} min (plugged in/battery)",
-                    self.cfg.maximum_standby_minutes,
-                    self.cfg.maximum_standby_battery_minutes,
-                    self.cfg.maximum_monitor_minutes,
-                    self.cfg.maximum_monitor_battery_minutes,
-                    self.cfg.efficient_standby_plugged_minutes,
-                    self.cfg.efficient_standby_minutes,
-                    self.cfg.efficient_monitor_plugged_minutes,
-                    self.cfg.efficient_monitor_minutes
-                ),
-            ),
-            (
-                "Battery",
-                format!(
-                    "Energy Saver {}% Efficient \u{b7} {}% Maximum guard \u{b7} warning {}% \u{b7} idle dim {}%",
-                    self.cfg.efficient_energy_saver_percent,
-                    self.cfg.maximum_energy_saver_percent,
-                    self.cfg.low_battery_warning_percent,
-                    self.cfg.efficient_dimmed_brightness_percent
-                ),
-            ),
-            (
-                "Browser",
-                format!(
-                    "GPU {} \u{b7} saver {} \u{b7} {}",
-                    ["Smart", "Discrete", "Integrated"]
-                        [self.cfg.browser_gpu_preference.min(2) as usize],
-                    ["Moderate", "Balanced", "Maximum"]
-                        [self.cfg.efficient_memory_saver_level.min(2) as usize],
-                    self.fan_label()
-                ),
-            ),
-        ];
-        let glance_card = |ui: &mut egui::Ui| {
+        let glance_card = |ui: &mut egui::Ui, cfg: &Config| {
+            let glance = glance_rows(cfg);
             theme::card(ui, &p, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 theme::card_title(
@@ -9337,7 +9609,7 @@ impl App {
                     ui.add_space(CARD_GAP);
                     self.gpu_apps_card(ui);
                     ui.add_space(CARD_GAP);
-                    glance_card(ui);
+                    glance_card(ui, &self.cfg);
                     ui.add_space(CARD_GAP);
                     if let Some(speed) = policies_card(ui, &mut self.cfg) {
                         picked_live_speed = Some(speed);
@@ -9387,7 +9659,7 @@ impl App {
             ui.add_space(CARD_GAP);
             self.gpu_apps_card(ui);
             ui.add_space(CARD_GAP);
-            glance_card(ui);
+            glance_card(ui, &self.cfg);
             ui.add_space(CARD_GAP);
             if let Some(speed) = policies_card(ui, &mut self.cfg) {
                 picked_live_speed = Some(speed);
@@ -9633,6 +9905,13 @@ impl App {
                     self.gpu_text = list_to_text(&self.cfg.high_performance_gpu_apps);
                 }
             });
+        }
+        // Dirty check at the end, after every control ran: the
+        // first edit of a session marks diagnostics stale in the
+        // same frame it happens. No repaint is requested; the
+        // glance already rendered from the edited cfg above.
+        if self.settings_dirty() {
+            self.diag_dirty = true;
         }
     }
 }
@@ -10315,7 +10594,7 @@ impl App {
                     .clicked()
                     {
                         self.go_to_tab(Tab::Scan);
-                        self.detect_async();
+                        self.rescan_async();
                     }
                 });
             });
@@ -10891,8 +11170,13 @@ fn main() -> eframe::Result<()> {
         // reopens that instead of opening a broken window.
         if let Ok(exe) = std::env::current_exe() {
             if update::update_launch_attempt(&exe) {
-                let _ = update::relaunch_updated(&exe);
-                return Ok(());
+                match update::relaunch_updated(&exe) {
+                    Ok(()) => return Ok(()),
+                    // The restored exe is this same path: if
+                    // spawning it failed, open the window here
+                    // instead of exiting silently with no app.
+                    Err(e) => eprintln!("AetherMode update: {e}; opening here instead"),
+                }
             }
         }
     }
@@ -11179,6 +11463,85 @@ mod nav_tests {
         // A modal wins over everything.
         assert_eq!(save_key_action(true, false, true), SaveKeyAction::Ignore);
         assert_eq!(save_key_action(true, true, true), SaveKeyAction::Ignore);
+    }
+
+    #[test]
+    fn reopen_update_never_races_a_worker_or_itself() {
+        assert!(reopen_update_allowed(
+            false,
+            false,
+            false,
+            &UpdatePhase::Failed("x".into())
+        ));
+        assert!(!reopen_update_allowed(
+            true,
+            false,
+            false,
+            &UpdatePhase::Failed("x".into())
+        ));
+        assert!(!reopen_update_allowed(
+            false,
+            true,
+            false,
+            &UpdatePhase::Installing
+        ));
+        // A background app restart blocks the reopen too: closing
+        // mid-restart strands that app closed.
+        assert!(!reopen_update_allowed(
+            false,
+            false,
+            true,
+            &UpdatePhase::Failed("x".into())
+        ));
+        assert!(!reopen_update_allowed(
+            false,
+            false,
+            false,
+            &UpdatePhase::Restarting
+        ));
+    }
+
+    #[test]
+    fn worker_panic_recovery_only_for_mutating_jobs() {
+        // Apply/Rollback may have changed settings: retire the
+        // verified claim and re-detect.
+        assert!(worker_recovery_redetects(Some(WorkerJob::Apply)));
+        assert!(worker_recovery_redetects(Some(WorkerJob::Rollback)));
+        // Detect/Drift are read-only: report and stop, no loop,
+        // no false "may have changed" claim.
+        assert!(!worker_recovery_redetects(Some(WorkerJob::Detect)));
+        assert!(!worker_recovery_redetects(Some(WorkerJob::Drift)));
+        assert!(WorkerJob::Detect
+            .panic_message()
+            .contains("Nothing was changed"));
+        assert!(WorkerJob::Drift
+            .disconnected_message()
+            .contains("Nothing was changed"));
+        assert!(WorkerJob::Apply.panic_message().contains("partly changed"));
+        // Unknown job fails closed as mutating.
+        assert!(worker_recovery_redetects(None));
+    }
+
+    #[test]
+    fn glance_rows_read_live_config() {
+        let mut cfg = Config {
+            maximum_brightness: 77,
+            ..Config::default()
+        };
+        let rows = glance_rows(&cfg);
+        assert_eq!(rows.len(), 5);
+        assert!(rows[0].1.starts_with("77% plugged in"), "{}", rows[0].1);
+        // An edit is visible in the very next build, same frame.
+        cfg.maximum_brightness = 42;
+        assert!(glance_rows(&cfg)[0].1.starts_with("42% plugged in"));
+    }
+
+    #[test]
+    fn sensor_retry_stops_after_repeated_hangs() {
+        assert!(sensor_retry_allowed(0));
+        assert!(sensor_retry_allowed(4));
+        assert!(!sensor_retry_allowed(5));
+        assert!(!sensor_retry_allowed(100));
     }
 
     #[test]

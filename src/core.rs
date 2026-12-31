@@ -557,6 +557,25 @@ pub fn classify_current_recorded(
     }
 }
 
+/// Is the active plan the drift-check target for `mode`? A recorded
+/// identity wins over the display name: a recorded Maximum plan
+/// renamed to Efficient's plan name is still Maximum, never the
+/// Efficient target. The name fallback applies only when no recorded
+/// mode identity exists and the snapshot does not prove the active
+/// plan is unrecorded.
+pub fn drift_is_target(
+    recorded: Option<Mode>,
+    mode: Mode,
+    active_name: &str,
+    has_created: bool,
+    active_recorded: bool,
+) -> bool {
+    recorded == Some(mode)
+        || (recorded.is_none()
+            && active_name == mode.plan_name()
+            && !(has_created && !active_recorded))
+}
+
 /// Parse "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" into GUID parts.
 /// Strict: exact group lengths, hex only. Anything else returns None
 /// instead of panicking on a short or malformed string.
@@ -2797,7 +2816,7 @@ pub fn registry_plan(
             EdgeGen::Absent => {}
             EdgeGen::Legacy => {
                 for (value, v) in [
-                    ("SleepingTabsEnabled", saver),
+                    ("SleepingTabsEnabled", if max { 0 } else { saver }),
                     ("SleepingTabsTimeout", if max { 7200 } else { 300 }),
                     ("StartupBoostEnabled", if max { 1 } else { 0 }),
                     ("BackgroundModeEnabled", bg),
@@ -2844,7 +2863,7 @@ pub fn registry_plan(
             }
             EdgeGen::Modern => {
                 for (value, v) in [
-                    ("SleepingTabsEnabled", saver),
+                    ("SleepingTabsEnabled", if max { 0 } else { saver }),
                     ("SleepingTabsTimeout", if max { 7200 } else { 300 }),
                     ("StartupBoostEnabled", if max { 1 } else { 0 }),
                     ("BackgroundModeEnabled", bg),
@@ -4647,17 +4666,22 @@ impl Config {
             .collect()
     }
 
-    pub fn to_toml(&self) -> String {
+    /// Serialize for saving. An error must abort the save: the old
+    /// header-only fallback overwrote the config with defaults and
+    /// silently reset every setting, preserved unknown keys included.
+    pub fn to_toml(&self) -> Result<String, String> {
         let file = config_file_name();
         let header = format!(
             "# {APP_NAME} rules - edit freely, then reopen the app or press Reload in Settings.\n\
              # Out-of-range values are clamped to safe ranges, never applied raw.\n\
              # A broken file is backed up as {file}.bad and defaults return.\n\n"
         );
-        format!(
-            "{header}{}",
-            toml::to_string_pretty(self).unwrap_or_default()
-        )
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| format!("settings could not be serialized ({e}); nothing was saved"))?;
+        if body.trim().is_empty() {
+            return Err("settings serialized to an empty document; nothing was saved".into());
+        }
+        Ok(format!("{header}{body}"))
     }
 
     pub fn from_toml(text: &str) -> Result<(Config, Vec<String>), String> {
@@ -4816,7 +4840,13 @@ impl Config {
         field!("show_vendor_guidance", cfg.show_vendor_guidance);
         field!("check_updates", cfg.check_updates);
         // Older builds used this name for the same switch.
-        if table.get("show_vendor_guidance").is_none() {
+        // A malformed new key must not shadow a usable legacy value:
+        // the field salvage above fell back to the default, so let a
+        // valid legacy alias replace it before the next save drops it.
+        if table
+            .get("show_vendor_guidance")
+            .is_none_or(|v| v.as_bool().is_none())
+        {
             field!("apply_vendor_profile", cfg.show_vendor_guidance);
         }
         // Lists salvage per element: one bad entry must not drop
@@ -5438,6 +5468,35 @@ pub fn is_protected_plan_guid(guid: &str) -> bool {
         .any(|protected| same_guid(guid, protected))
 }
 
+/// Recorded created-plan GUIDs carried into a fresh snapshot.
+/// When the user manually switched to a non-mode plan and applies
+/// again, the old snapshot is discarded as the rollback baseline,
+/// but its recorded plans are still this app's creations: dropping
+/// them orphaned them as unrecorded same-named plans that cleanup
+/// must never touch, so every manual-switch cycle added two more
+/// plans. Filtered to what a snapshot may hold: parseable,
+/// non-zero, never the rollback target, never a built-in/overlay,
+/// deduplicated case-insensitively (a repeat refreshes recency),
+/// capped at the loader's 16 keeping the most recent.
+pub fn carry_created_guids(candidates: &[String], rollback_target: &str) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for candidate in candidates {
+        if candidate.trim().is_empty()
+            || same_guid(candidate, rollback_target)
+            || is_protected_plan_guid(candidate)
+            || parse_guid_parts(candidate).is_none_or(|parts| parts == (0, 0, 0, [0; 8]))
+        {
+            continue;
+        }
+        if let Some(position) = kept.iter().position(|old| same_guid(old, candidate)) {
+            kept.remove(position);
+        }
+        kept.push(candidate.trim().to_ascii_lowercase());
+    }
+    let first = kept.len().saturating_sub(16);
+    kept.split_off(first)
+}
+
 /// The duplicate cleanup one apply performs, decided purely so the
 /// selection rules are unit-testable without Windows. Exactly one
 /// plan per mode survives: the freshly built plan for the applied
@@ -5594,7 +5653,15 @@ pub fn plan_dedup(
         let mode_named =
             |name: &str| name == Mode::Maximum.plan_name() || name == Mode::Efficient.plan_name();
         let surviving = |scheme: &&(String, String)| {
-            !delete.iter().any(|guid| same(guid, &scheme.0)) && !same(&scheme.0, new_plan_guid)
+            // A retarget must be a real, activatable plan, same
+            // rule as plan_backup: parseable, non-zero, never a
+            // power-mode overlay. Retargeting onto an overlay or
+            // a malformed GUID would strand rollback.
+            parse_guid_parts(&scheme.0).is_some_and(|parts| parts != (0, 0, 0, [0; 8]))
+                && !same(&scheme.0, POWER_MODE_BEST_PERFORMANCE)
+                && !same(&scheme.0, POWER_MODE_BEST_EFFICIENCY)
+                && !delete.iter().any(|guid| same(guid, &scheme.0))
+                && !same(&scheme.0, new_plan_guid)
         };
         let target = schemes
             .iter()
@@ -9979,7 +10046,10 @@ pub fn diagnostic_full(
         );
     }
     out.push_str("```toml\n");
-    out.push_str(&cfg.to_toml());
+    out.push_str(
+        &cfg.to_toml()
+            .unwrap_or_else(|e| format!("[config not serializable: {e}]\n")),
+    );
     out.push_str("```\n");
     if let Some(r) = report {
         out.push_str(&format!("\n## Last apply: {}\n{}\n", r.mode, r.headline()));
@@ -13895,6 +13965,62 @@ mod tests {
     }
 
     #[test]
+    fn drift_target_recorded_identity_beats_renamed_plan() {
+        let eff_name = Mode::Efficient.plan_name();
+        // Recorded Maximum renamed to Efficient's name: not Efficient.
+        assert!(!drift_is_target(
+            Some(Mode::Maximum),
+            Mode::Efficient,
+            &eff_name,
+            true,
+            true
+        ));
+        assert!(drift_is_target(
+            Some(Mode::Maximum),
+            Mode::Maximum,
+            &eff_name,
+            true,
+            true
+        ));
+        // No recorded identity: name fallback, unless snapshot proves
+        // the active same-named plan is unrecorded.
+        assert!(drift_is_target(
+            None,
+            Mode::Efficient,
+            &eff_name,
+            false,
+            false
+        ));
+        assert!(!drift_is_target(
+            None,
+            Mode::Efficient,
+            &eff_name,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn malformed_new_vendor_key_falls_back_to_legacy_alias() {
+        let (cfg, _notes) =
+            Config::from_toml("show_vendor_guidance = \"yes\"\napply_vendor_profile = false\n")
+                .unwrap();
+        assert!(!cfg.show_vendor_guidance);
+        // A valid new key still wins over the legacy alias.
+        let (cfg, _) =
+            Config::from_toml("show_vendor_guidance = true\napply_vendor_profile = false\n")
+                .unwrap();
+        assert!(cfg.show_vendor_guidance);
+    }
+
+    #[test]
+    fn to_toml_never_returns_header_only_document() {
+        let text = Config::default().to_toml().unwrap();
+        assert!(text.contains("apply_browser_policies"), "{text}");
+        assert!(text.lines().count() > 10);
+    }
+
+    #[test]
     fn edge_generation_never_sets_both_generations() {
         let cfg = Config::default();
         for (major, legacy, modern) in [
@@ -14310,7 +14436,7 @@ mod tests {
         assert_eq!(cfg.gpu_apps.len(), 1);
         assert_eq!(cfg.gpu_apps[0].preference, 1);
         assert_eq!(cfg.gpu_apps[0].display_name(), "Editor");
-        let saved = cfg.to_toml();
+        let saved = cfg.to_toml().unwrap();
         let (again, _) = Config::from_toml(&saved).unwrap();
         assert_eq!(again.gpu_apps, cfg.gpu_apps);
         // Rollback snapshot accepts the exact-path GPU value, so the
@@ -17786,7 +17912,7 @@ mod tests {
     #[test]
     fn config_round_trips_through_toml() {
         let cfg = Config::default();
-        let text = cfg.to_toml();
+        let text = cfg.to_toml().unwrap();
         let (back, notes) = Config::from_toml(&text).unwrap();
         assert_eq!(back, cfg);
         assert!(notes.is_empty(), "{notes:?}");
@@ -17813,7 +17939,7 @@ mod tests {
         assert!(cfg.useful_startup_apps.is_empty());
         assert!(cfg.junk_startup_apps.is_empty());
         assert!(cfg.high_performance_gpu_apps.is_empty());
-        let text = cfg.to_toml();
+        let text = cfg.to_toml().unwrap();
         assert!(text.contains("useful_startup_apps = []"));
         assert!(text.contains("junk_startup_apps = []"));
         assert!(text.contains("high_performance_gpu_apps = []"));
@@ -20240,11 +20366,11 @@ mod tests {
         assert_eq!(cfg.efficient_brightness, 55);
         assert!(notes.iter().any(|n| n.contains("maximum_brightness")));
         assert!(notes.iter().any(|n| n.contains("future_option")));
-        let written = cfg.to_toml();
+        let written = cfg.to_toml().unwrap();
         assert!(written.contains("future_option = 7"), "{written}");
         let (again, _) = Config::from_toml(&written).unwrap();
         assert_eq!(again.efficient_brightness, 55);
-        assert!(again.to_toml().contains("future_option = 7"));
+        assert!(again.to_toml().unwrap().contains("future_option = 7"));
     }
 
     #[test]
@@ -28752,5 +28878,84 @@ mod tests {
         assert_eq!(cfg.gpu_apps.len(), 1, "{:?}", cfg.gpu_apps);
         assert_eq!(cfg.gpu_apps[0].path, r"C:\Games\app.exe");
         assert_eq!(cfg.gpu_apps[0].preference, 1);
+    }
+
+    #[test]
+    fn edge_sleeping_tabs_off_in_maximum_on_in_efficient() {
+        let cfg = Config::default();
+        for major in [Some(120u32), Some(200)] {
+            let max = registry_plan(Mode::Maximum, &cfg, major, BrowserPresence::default());
+            let eff = registry_plan(Mode::Efficient, &cfg, major, BrowserPresence::default());
+            assert_eq!(
+                find(&max, "SleepingTabsEnabled").val,
+                Some(RegVal::Dword(0)),
+                "major {major:?}: Maximum keeps Edge tabs awake"
+            );
+            assert_eq!(
+                find(&eff, "SleepingTabsEnabled").val,
+                Some(RegVal::Dword(1)),
+                "major {major:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn carry_created_guids_filters_dedups_and_caps() {
+        let kept_plan = "11111111-2222-3333-4444-555555555555";
+        let input: Vec<String> = [
+            kept_plan.to_string(),
+            BALANCED_GUID.to_string(),
+            POWER_MODE_BEST_PERFORMANCE.to_string(),
+            "not-a-guid".to_string(),
+            "00000000-0000-0000-0000-000000000000".to_string(),
+            kept_plan.to_ascii_uppercase(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+        ]
+        .into();
+        assert_eq!(
+            carry_created_guids(&input, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            vec![kept_plan.to_string()],
+            "rollback target, protected, malformed and zero GUIDs never carry; case duplicates collapse"
+        );
+        let many: Vec<String> = (0..18)
+            .map(|n| format!("00000000-0000-4000-8000-{n:012}"))
+            .collect();
+        let carried = carry_created_guids(&many, BALANCED_GUID);
+        assert_eq!(carried.len(), 16);
+        assert_eq!(carried.first(), many.get(2));
+        assert_eq!(carried.last(), many.last());
+    }
+
+    #[test]
+    fn plan_dedup_never_retargets_rollback_onto_overlay() {
+        // Rollback target is a recorded duplicate being deleted;
+        // the only surviving non-mode entries are an overlay and a
+        // malformed GUID, so the duplicate must be kept instead of
+        // retargeting rollback onto a non-activatable scheme.
+        let fresh = "11111111-2222-3333-4444-555555555555";
+        let dup = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let schemes = vec![
+            (fresh.to_string(), Mode::Maximum.plan_name()),
+            (dup.to_string(), Mode::Maximum.plan_name()),
+            (
+                POWER_MODE_BEST_PERFORMANCE.to_string(),
+                "Best performance".to_string(),
+            ),
+            ("not-a-guid".to_string(), "Broken".to_string()),
+        ];
+        let dedup = plan_dedup(
+            &schemes,
+            Mode::Maximum,
+            fresh,
+            Some(fresh),
+            &[dup.to_string()],
+            dup,
+        );
+        assert_eq!(dedup.rollback_target, None);
+        assert!(
+            !dedup.delete.iter().any(|g| same_guid(g, dup)),
+            "duplicate kept when no valid retarget exists: {:?}",
+            dedup.delete
+        );
     }
 }
